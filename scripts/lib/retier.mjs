@@ -55,6 +55,7 @@ import { applyPlan, acquireLock, globalLockPath, isPinned, lockLostHead, lockLef
 import { resolveArchiveDir, appendIndexRow } from './estate-archive.mjs';
 import { buildPrefixIndex, countNonOverlapping, PREFIX_K, INDEX_MIN_NEEDLES } from './text-index.mjs';
 import { anchorDiff, anchorDiffLine } from './anchor-diff.mjs';
+import { offRefusal, offRefusalPrint } from './off-gate.mjs';
 import { escapeRawControls } from './receipt.mjs'; // the printed store label goes through the room's one escaper
 
 export const OVERFLOW_BASENAME = 'retier-overflow.md';
@@ -874,6 +875,9 @@ export function runRetier({
   projectRoot = process.cwd(), home = os.homedir(), retier, estate,
   now = Date.now(), sessionId, gzip = zlib.gzipSync,
 } = {}) {
+  // T-29TC-1 (BB-643): `coalwashMode: off` stops a RE-TIER run too, before the platform gate, the lock and any move.
+  const off = offRefusal({ cwd: projectRoot, home });
+  if (off) return off;
   const env = envelopeFor(retier);
   // Platform gate (armor #2): a non-Claude-Code home has no CC memory-store
   // layout to re-tier — conservative no-op BEFORE the lock, nothing
@@ -1212,6 +1216,7 @@ export function runRetierReport(res) {
 
 function retierReportBody(res) {
   if (!res) return '[CoalWash] RE-TIER: no result';
+  if (res.off) return offRefusalPrint(res);
   if (res.refused) return `[CoalWash] RE-TIER refused: ${res.reason}`;
   if (res.deferred) return `[CoalWash] RE-TIER deferred: ${res.error || 'lock held'} — nothing touched`;
   if (!res.ok) {

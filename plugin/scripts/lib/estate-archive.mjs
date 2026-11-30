@@ -74,6 +74,7 @@ import { buildPrefixIndex, hasNeedle, PREFIX_K, INDEX_MIN_NEEDLES } from './text
 // safe. Advisory-only — this NEVER blocks a dig/restore.
 import { loadKeeps, loadGlobalKeeps } from './keeps.mjs';
 import { readDeathLog, FAT_BIN_NAME, STORE_OLD_NAME } from './tailings.mjs';
+import { offRefusal, offRefusalPrint } from './off-gate.mjs';
 import { escapeRawControls } from './receipt.mjs'; // 29n F470-a: the room's printed-line escape, Cc/Cf/Zl/Zp, for every keep- or index-derived field
 
 export const ESTATE_ARCHIVE_DIRNAME = 'estate-archive';
@@ -1213,6 +1214,9 @@ export function ultraBillLine(scan) {
 // index is a cross-project shared file); lock held elsewhere -> deferred,
 // nothing touched (`deferred: true`, applyPlan's own contract).
 export function runEstate({ projectRoot = process.cwd(), home = os.homedir(), now = Date.now(), estate, currentSessionId = null, gzip = zlib.gzipSync, bounds = RESTORE_BOUNDS } = {}) {
+  // T-29TC-1 (BB-643): `coalwashMode: off` stops an estate run too, before the platform gate, the lock and any archive move.
+  const off = offRefusal({ cwd: projectRoot, home });
+  if (off) return off;
   // Platform gate (armor #2): a non-Claude-Code home has no CC session estate to
   // touch — conservative no-op BEFORE the lock, nothing mutated (mirrors
   // discoverClassB / estateUltraScan). ok:true = "correctly did nothing".
@@ -1360,6 +1364,7 @@ export function readGenerationRefusals(archiveDir, projectSlug = null) {
 
 // Plain-text run report (program-built; the receipt-style deliverable).
 export function runEstateReport(res) {
+  if (res && res.off) return offRefusalPrint(res);
   if (!res || res.deferred) return `[CoalWash] ULTRA estate deferred: ${res && res.error ? res.error : 'lock held'}`;
   const lines = [];
   lines.push(`[CoalWash] ULTRA estate — ${res.archived.length} session(s) archived (${mb(res.bytesFreed)} freed from the live tree), ${res.activeSkipped} active skipped`);
