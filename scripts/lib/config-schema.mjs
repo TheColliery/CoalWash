@@ -70,8 +70,9 @@ export const CONFIG_SCHEMA = [
   // cross-AI Tier-1 memory-index cap median (CC 6250 hard · Letta 10000 hard ·
   // Zep 625 default · LangChain-legacy 2000 default; WHATSNEW-LEDGER row 27,
   // 2026-07-16) and independently ~2% of the 200k binding envelope. Max 6250 =
-  // the CC hard cap. The envelope decides TIER PLACEMENT ONLY — it may never
-  // choose or escalate a treatment (retier.mjs's core rail).
+  // the CC hard cap (25,000 index characters / 4: the unit is characters, not bytes,
+  // CWK2-067). The envelope decides TIER PLACEMENT ONLY — it may never choose or
+  // escalate a treatment (retier.mjs's core rail).
   { key: 'retier', type: 'object', fields: {
     targetTokens: { type: 'int', min: 500, max: 6250, def: 4125 },
     armPct: { type: 'int', min: 5, max: 50, def: 20 },
@@ -114,6 +115,7 @@ export const CONFIG_SCHEMA = [
     deleteCold: { type: 'bool', def: false },
     archiveDir: { type: 'string', def: '' },
     indexEnabled: { type: 'bool', def: true },
+    maxGenerations: { type: 'int', min: 0, max: 1000, def: 10 },
     digCrush: { type: 'object', fields: {
       singleFileTok: { type: 'int', min: 20000, max: 200000, def: 35000 },
       pileTok: { type: 'int', min: 40000, max: 200000, def: 58000 },
@@ -123,7 +125,7 @@ export const CONFIG_SCHEMA = [
       maxSessionsPerRun: { type: 'int', min: 1, max: 100000, def: 25 },
       maxBytesPerRun: { type: 'int', min: 1048576, max: 1099511627776, def: 524288000 },
     }, def: { maxSessionsPerRun: 25, maxBytesPerRun: 524288000 } },
-  }, def: { compressAfterDays: 14, purgeAfterDays: 180, deleteCold: false, archiveDir: '', indexEnabled: true, digCrush: { singleFileTok: 35000, pileTok: 58000, fileCount: 6 }, runBudget: { maxSessionsPerRun: 25, maxBytesPerRun: 524288000 } }, help: 'ULTRA estate tier (wizard-only): compressAfterDays = WARM age before a transcript is gzip-archived (copy-verify-then-delete); purgeAfterDays = COLD age (0 = never; cold is report-only unless deleteCold is explicitly true = archive-then-delete, death-certified); archiveDir = absolute path, "" = the default under ~/.claude/coal/coalwash/ (read from the GLOBAL config only: a project value is ignored); indexEnabled = write dig-index rows; digCrush = the dig-gauge PRE-READ crush thresholds (singleFileTok 20000-200000 / pileTok 40000-200000 / fileCount 3-50 — CRUSHING if any one holds); runBudget = the per-run ULTRA work-limit (maxSessionsPerRun 1-100000 / maxBytesPerRun 1MiB-1TiB — the session loop stops at a unit boundary once either is reached, run again for the rest) (default: {14, 180, false, "", true, {35000, 58000, 6}, {25, 524288000}})' },
+  }, def: { compressAfterDays: 14, purgeAfterDays: 180, deleteCold: false, archiveDir: '', indexEnabled: true, maxGenerations: 10, digCrush: { singleFileTok: 35000, pileTok: 58000, fileCount: 6 }, runBudget: { maxSessionsPerRun: 25, maxBytesPerRun: 524288000 } }, help: 'ULTRA estate tier (wizard-only): compressAfterDays = WARM age before a transcript is gzip-archived (copy-verify-then-delete); purgeAfterDays = COLD age (0 = never; cold is report-only unless deleteCold is explicitly true = archive-then-delete, death-certified); archiveDir = absolute path, "" = the default under ~/.claude/coal/coalwash/ (read from the GLOBAL config only: a project value is ignored); indexEnabled = write dig-index rows; maxGenerations = how many earlier copies (generations) one archived session may keep when a re-archive finds an edited, non-appended session (0-1000; 0 keeps none, so every such re-archive is refused; reaching the bound never deletes or merges a kept copy: the session is refused, left live and counted; a project value may only lower it); digCrush = the dig-gauge PRE-READ crush thresholds (singleFileTok 20000-200000 / pileTok 40000-200000 / fileCount 3-50 — CRUSHING if any one holds); runBudget = the per-run ULTRA work-limit (maxSessionsPerRun 1-100000 / maxBytesPerRun 1MiB-1TiB — the session loop stops at a unit boundary once either is reached, run again for the rest) (default: {14, 180, false, "", true, 10, {35000, 58000, 6}, {25, 524288000}})' },
 ];
 
 // 0m tombstone — "FORCE IS A DICTATOR, NO OFF SWITCH" (USER 2026-07-11:
@@ -133,8 +135,8 @@ export const CONFIG_SCHEMA = [
 // UNDO, not pre-approval; the receipt is the surfacing, so no-silent-branch
 // holds). The only full stop is `coalwashMode: off` — the skill's own power
 // switch, a whole-skill choice, never a force veto. A LEGACY config still
-// carrying a retired key is read-TOLERATED and ignored: never a validation
-// error, never warning noise (clampedRead has no spec for it, so no consumer
+// carrying a retired key is read-TOLERATED and ignored: validation accepts it
+// and prints nothing about it (clampedRead has no spec for it, so no consumer
 // can ever read it). Do NOT re-add an off switch.
 export const RETIRED_KEYS = Object.freeze(['forceMode']);
 
@@ -278,7 +280,7 @@ export function resolveRetierCfg(retier) {
   // not at one call site, keeps the CLI and the hook agreeing (cli.mjs's own header names that invariant).
   const num = (v, def, min, max) => (Number.isInteger(v) && v >= min && v <= max ? v : def);
   return {
-    targetTokens: num(r.targetTokens, 4125, 500, 6250), // 6250 = the CC hard cap (25 KB index / 4)
+    targetTokens: num(r.targetTokens, 4125, 500, 6250), // 6250 = the CC hard cap (25,000 index characters / 4)
     armPct: num(r.armPct, 20, 5, 50),
     disarmPct: num(r.disarmPct, 10, 5, 50),
     headroomPct: num(r.headroomPct, 10, 5, 50),

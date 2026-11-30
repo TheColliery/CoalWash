@@ -33,7 +33,7 @@
 //   Stop         -> the ENFORCEMENT/delivery channel: an unconsumed
 //                   edge-crossing surfaces as ONE of (per 0d/0f/0g/0m,
 //                   MEMORY.md): the wizard-escalation ask (FULL after a
-//                   force-run's Quick proved insufficient — the SOLE ask
+//                   force-run's Quick proved insufficient — one of two ask sites (the return ask is the other)
 //                   site, 0f), the UNCONDITIONAL FULL force directive (0m —
 //                   economic AND absolute-cap, no proof gate, no off
 //                   switch), the OBESE auto-Quick directive (0d — standing
@@ -227,15 +227,17 @@ function updateDue(cfg, clampedRead, caliper) {
   } catch { return false; }
 }
 
-async function handleSessionStart(input) {
-  const [{ loadMergedConfigReport, unreadableNotice, findProjectRoot, discoverIgnoredConfigs }, { clampedRead, envelopeForConfig }, classB, caliper] = await Promise.all([
+async function handleSessionStart(input, opts = {}) {
+  // opts.emit: the sanctioned-channel writer (default: CC's plain-stdout injection). opts.updateNudge: false skips the self-update schedule entirely, so no stamp is written for a host whose context channel cannot carry it.
+  const emit = opts.emit || ((text) => console.log(text));
+  const [{ loadMergedConfigReport, unreadableNotice, projectRootFor, discoverIgnoredConfigs }, { clampedRead, envelopeForConfig }, classB, caliper] = await Promise.all([
     import(lib('config-load.mjs')),
     import(lib('config-schema.mjs')),
     import(lib('class-b.mjs')),
     import(lib('caliper.mjs')),
   ]);
 
-  const { cfg, unreadable } = loadMergedConfigReport();
+  const { cfg, unreadable } = loadMergedConfigReport({ platform: opts.platform });
   // UMB-174 (b) + CWK-135 (a): a config that EXISTS where the walk reads but could not be used is REPORTED, once,
   // on this sanctioned channel (Phoenix #13) -- the walk's SELECTION is unchanged, only the silence goes. ONE flock
   // string, built by the lib (the global tier names its own path). Only the two paths the merge already read.
@@ -247,7 +249,7 @@ async function handleSessionStart(input) {
     // readable `off` stays fully silent, and so does an unreadable PROJECT config beneath it (nothing to report to
     // someone who switched the skill off).
     const failSafe = unreadable.filter((u) => u.tier === 'global').map((u) => `[CoalWash] ${unreadableNotice(u)}`);
-    if (failSafe.length) console.log(failSafe.join('\n')); // sanctioned SessionStart context-injection channel (Phoenix #13)
+    if (failSafe.length) emit(failSafe.join('\n')); // sanctioned SessionStart context-injection channel (Phoenix #13)
     return;
   }
   const language = clampedRead(cfg, 'language');
@@ -260,7 +262,7 @@ async function handleSessionStart(input) {
   const envelope = envelopeForConfig(cfg);
 
   const home = os.homedir();
-  const projectRoot = findProjectRoot(process.cwd(), home);
+  const projectRoot = projectRootFor(process.cwd(), home, opts);
   const out = [];
   for (const n of notices) out.push(n);
 
@@ -317,7 +319,7 @@ async function handleSessionStart(input) {
   // hook kills the whole gauge in silence. Hoisting is about SCOPE only: it
   // never decides whether the disclosure fires (see its own gate below).
   const scanEverything = clampedRead(cfg, 'scanEverything') === true;
-  const disc = mode === 'auto' ? classB.discoverClassB({ projectRoot, home, managedPaths }) : { entries: [] };
+  const disc = mode === 'auto' ? classB.discoverClassB({ projectRoot, home, managedPaths, platform: opts.platform, cwd: process.cwd() }) : { entries: [] };
   if (disc.entries.length) {
     // CWK-057: ON lifts the read budget on the gauge path too. Phoenix #3 is
     // NOT breached and is not being quietly stretched: the LETTER of #3 binds
@@ -361,7 +363,7 @@ async function handleSessionStart(input) {
     // SessionStart already pays for a full discovery+measure, so one small
     // in-sandbox JSON read rides along free; the Stop hot path never calls it
     // (Phoenix #3), it renders the cached number instead.
-    const gv = caliper.gaugeVerdict({ measure: m, wasOver, wasEconLatched, stamps: proj.stamps, envelope, capacity: caliper.discoverCapacity({ home }) });
+    const gv = caliper.gaugeVerdict({ measure: m, wasOver, wasEconLatched, stamps: proj.stamps, envelope, capacity: caliper.discoverCapacity({ home, platform: opts.platform }) });
     const { verdict, fatTokens, economical, perDay, breakEvenDays } = gv;
 
     // WARP-HOLE (beta.13 item 3): the always-loaded path list + byte total —
@@ -427,13 +429,13 @@ async function handleSessionStart(input) {
     out.push('[CoalWash] Scan scope: scanEverything is ON — both SCAN-scope cuts were bypassed for the gauge that just ran: (1) the always-loaded READ BUDGET (262144 B) is lifted, so no always-loaded entry is skipped for budget and its certain fat is measured instead of counting as muscle by default (an entry whose read FAILS still contributes nothing — that path is unchanged); (2) the 200-path cap on the Stop hook\'s cheap re-stat baseline is not applied. It widens only what is SEEN: keeps.json, the KEEPS-GATE, every other delete gate, localOnly and every consent gate are untouched — nothing is deleted, merged or mutated that would not have been. Still narrower than "everything": recall-tier entries are sized from stat bytes and never read, and a file the platform never surfaced as class-B is not here. Costs more than a normal gauge by design. Set scanEverything to false to restore the normal scan scope.');
   }
 
-  if (updateDue(cfg, clampedRead, caliper)) {
+  if (opts.updateNudge !== false && updateDue(cfg, clampedRead, caliper)) {
     out.push('[CoalWash] [self-update due] Offer the /coalwash:update check: web-check the latest CoalWash tag vs the installed plugin.json version; if newer, OFFER `claude plugin update coalwash@coalwash`; if current, say "up to date"; if git/network is unavailable, say so and suggest updating manually later (never assume). Consent-gated; the hook only scheduled it.');
   }
 
   if (out.length) {
     if (language !== 'auto') out.push(`[CoalWash] (language=${language} — deliver user-facing prose in that language; keep technical terms, commands, and paths verbatim)`);
-    console.log(out.join('\n')); // sanctioned SessionStart context-injection channel (Phoenix #13)
+    emit(out.join('\n')); // sanctioned SessionStart context-injection channel (Phoenix #13)
   }
 }
 
@@ -465,16 +467,20 @@ async function handleSessionStart(input) {
 // (the saving-guarantee floor). Post-0m the FULL surfacing is the forced
 // run's own receipt numbers (oneLineResult) — the user always sees what
 // happened; the wizard-escalation ask remains the only question ever asked.
-async function handleStop(input) {
+async function handleStop(input, opts = {}) {
+  // opts.emit receives the block reason. Default writes CC's structured block object, byte-for-byte as before.
+  const emit = opts.emit || ((reason) => process.stdout.write(JSON.stringify({ decision: 'block', reason })));
+  // 707: the user-facing channel for a return nobody can answer (hooks-safety §4). Default writes the systemMessage object.
+  const emitSystem = opts.emitSystem || ((message) => process.stdout.write(JSON.stringify({ systemMessage: message })));
   if (input && input.stop_hook_active) return; // avoid the block-decision retrigger loop
-  const [{ loadMergedConfig, findProjectRoot }, { clampedRead, envelopeForConfig }, caliper, ask, classB] = await Promise.all([
+  const [{ loadMergedConfig, projectRootFor }, { clampedRead, envelopeForConfig }, caliper, ask, classB] = await Promise.all([
     import(lib('config-load.mjs')),
     import(lib('config-schema.mjs')),
     import(lib('caliper.mjs')),
     import(lib('ask.mjs')),
     import(lib('class-b.mjs')),
   ]);
-  const cfg = loadMergedConfig();
+  const cfg = loadMergedConfig({ platform: opts.platform });
   // coalwashMode:off = the skill's whole power switch — and the ONLY stop
   // (0m: force itself has no off switch; a legacy forceMode key in a config
   // is read-tolerated and ignored, see config-schema.mjs RETIRED_KEYS).
@@ -482,13 +488,15 @@ async function handleStop(input) {
   const managedPaths = clampedRead(cfg, 'managedPaths');
 
   const home = os.homedir();
-  const projectRoot = findProjectRoot(process.cwd(), home);
+  const projectRoot = projectRootFor(process.cwd(), home, opts);
   let proj = caliper.loadState(projectRoot, home);
   const now = Date.now();
   let lastVerdict = (proj.lastVerdict && typeof proj.lastVerdict === 'object') ? proj.lastVerdict : {};
   let crossing = caliper.sanitizeCrossing(proj.lastCrossing);
 
-  if (!crossing) {
+  // 733 (T8): the stat-gated re-gauge runs whether or not a crossing is pending, so a pending crossing is delivered with the
+  // store's fat as it is now. A fresh LEAN reading clears the crossing (recordCrossing), so a store that went lean gets no directive.
+  {
     // WARP-HOLE (beta.13 item 3, MEMORY.md "WARP-HOLE + WARM COST"): a
     // within-session spike (e.g. a MEMORY.md crystallize write) sits
     // uncaught under the pure-cache read above until the NEXT SessionStart.
@@ -525,7 +533,7 @@ async function handleStop(input) {
       const freshBytes = caliper.statOnlyFootprintBytes(cachedPaths);
       const deltaTokens = caliper.tokensEstFromBytes(Math.abs(freshBytes - cachedBytes));
       if (deltaTokens > caliper.REGAUGE_DELTA_TOKENS) {
-        const disc = classB.discoverClassB({ projectRoot, home, managedPaths });
+        const disc = classB.discoverClassB({ projectRoot, home, managedPaths, platform: opts.platform, cwd: process.cwd() });
         const scanEverything = clampedRead(cfg, 'scanEverything') === true; // CWK-057, same clamped cascade
         const m = caliper.measureEntries(disc.entries, { readBudgetBytes: caliper.readBudgetFor(scanEverything, READ_BUDGET_BYTES), withGzip: false });
         // task #4: same measured-not-stamped gauge as SessionStart — fat and
@@ -534,7 +542,7 @@ async function handleStop(input) {
         // the floor-driven band. The reorg envelope resolves via
         // config-schema's envelope resolver (see the SessionStart site's
         // comment for why it does NOT live in the RE-TIER module).
-        const gv = caliper.gaugeVerdict({ measure: m, wasOver: !!lastVerdict.overCeiling, wasEconLatched: !!lastVerdict.econLatched, stamps: proj.stamps, envelope: envelopeForConfig(cfg), capacity: caliper.discoverCapacity({ home }) }); // CWK-081: the gated re-gauge is the OTHER full-measure site, so the adapter rides it too
+        const gv = caliper.gaugeVerdict({ measure: m, wasOver: !!lastVerdict.overCeiling, wasEconLatched: !!lastVerdict.econLatched, stamps: proj.stamps, envelope: envelopeForConfig(cfg), capacity: caliper.discoverCapacity({ home, platform: opts.platform }) }); // CWK-081: the gated re-gauge is the OTHER full-measure site, so the adapter rides it too
         const alwaysLoadedPaths = disc.entries.filter((e) => e.alwaysLoaded).map((e) => e.path);
         const externalizable = caliper.externalizableResidue(disc.entries); // CWK-082 L2, same as the SessionStart gauge
         caliper.recordVerdict(home, projectRoot, {
@@ -552,8 +560,21 @@ async function handleStop(input) {
         crossing = caliper.sanitizeCrossing(proj.lastCrossing);
       }
     }
-    if (!crossing) return; // still nothing pending -> silent (Phoenix #13)
   }
+  // 711 (F708-1): THE ONE RETURN CHECK, read-only, before any delivery that could run a pass. A washed file back at its
+  // pre-wash bytes is a return, whichever branch armed the crossing and whenever the bytes came back. A return with no
+  // crossing pending arms one here, so it reaches the same delivery below. Growth leaves postWash standing.
+  let returned = false;
+  // 719 row 9: no `returnAsk` gate here. An asked-but-unanswered return is paced by the session stamp at the delivery, never closed.
+  if (proj.postWash && caliper.returnMatches(proj)) {
+    if (!crossing) {
+      caliper.armReturn(home, projectRoot, now, input && input.session_id);
+      proj = caliper.loadState(projectRoot, home);
+      crossing = caliper.sanitizeCrossing(proj.lastCrossing);
+    }
+    returned = !!crossing;
+  }
+  if (!crossing) return; // still nothing pending -> silent (Phoenix #13)
 
   const fatTokens = Number.isFinite(lastVerdict.fatTokens) ? Math.round(lastVerdict.fatTokens) : 0;
   const breakEven = {
@@ -612,11 +633,36 @@ async function handleStop(input) {
     // invariant's forbidden "wash harder on muscle" move), the INELIGIBLE side
     // is a two-button consent. reason==='externalize' is still checked FIRST,
     // so this branch remains the only route either can take.
+  } else if (returned) {
+    // 707 (BB-469, LANE FIX): a store found back at the content it had before the last wash is ASKED about, never
+    // washed by itself, on EVERY band: the OBESE auto-Quick, the FULL force and the wizard ask below all run a pass
+    // the return must not reach. This hook decides presence from the platform's attended flag and emits the decided
+    // instruction. Unattended: one systemMessage saying nothing was washed, once per session; the crossing stays armed.
+    if (process.env.CLAUDE_CODE_SESSION_ATTENDED === '1') {
+      // 719 row 9: an unanswered ask is asked again at the next SESSION's look, never at every Stop inside this one. Only the
+      // user's answer closes the episode: return-leave, or a wash.
+      const session = input && input.session_id;
+      // 725 (F712-1): the crossing is consumed even when this look stays silent. An unconsumed crossing blocks the OBESE/FULL
+      // re-loop arms (they arm only on a consumed one), so growth in the same session could never re-ask.
+      if (caliper.returnAskedThisSession(projectRoot, home, session)) { caliper.consumeCrossing(home, projectRoot, now); return; }
+      caliper.markReturnAsked(home, projectRoot, session);
+      reason = ask.returnAsk({ fatTokens, breakEven });
+    } else {
+      // 709 (ruling 2): unattended, nothing is washed and the ask stays ARMED for the next attended look, growth or not. The crossing is
+      // not consumed and returnAsk is not set. The line is said once per session, keyed by session_id in project state.
+      if (caliper.returnSaidThisSession(home, projectRoot, input && input.session_id)) return;
+      caliper.markReturnSaid(home, projectRoot, input && input.session_id);
+      let note = ask.returnUnattended({ fatTokens });
+      const language = clampedRead(cfg, 'language');
+      if (language !== 'auto') note += `\n[CoalWash] (language=${language} — deliver user-facing prose in that language; keep technical terms, commands, paths, numbers, and units verbatim)`;
+      emitSystem(note);
+      return;
+    }
   } else if (crossing.band === 'FULL' && crossing.escalation) {
     // case (c) — 0f "AUTHORITATIVE 3-FLOW": a force-run already tried Quick
     // this episode and the store is STILL over FULL — only the wizard's
-    // semantic tier can help now; this IS a real ask, the ONE ask site in
-    // the whole system (0d: OBESE is auto-Quick-silent, it never asks).
+    // semantic tier can help now; this IS a real ask. The other ask site is the
+    // return branch above (0d: a plain OBESE crossing is auto-Quick-silent and never asks).
     // Checked BEFORE the force branch below so an armed escalation crossing
     // can never be re-swallowed into another silent force-Quick loop.
     reason = ask.wizardEscalation({ fatTokens, breakEven, reorg, spawns });
@@ -663,7 +709,7 @@ async function handleStop(input) {
   }
 
   caliper.consumeCrossing(home, projectRoot, now); // once per crossing (consume-at-emission)
-  process.stdout.write(JSON.stringify({ decision: 'block', reason })); // sanctioned Stop blocking-feedback channel (Phoenix #13; mirrors rot-canary-stop.js)
+  emit(reason); // sanctioned Stop blocking-feedback channel (Phoenix #13; mirrors rot-canary-stop.js)
 }
 
 // 0o "SUBAGENT BLIND SPOT" — the TRUE-BILL COUNTER (spawn meter). The
@@ -766,22 +812,23 @@ function touchedPath(input) {
 // own failure must never block the write). The cheap prefilter
 // (isGuardedTarget) runs inside snapshotOnFirstWrite so a source-code edit
 // skips after one realpath — no discovery walk EVER on the write path.
-async function handleAirbag(input) {
+// opts.extraBasenames: the AG route's own project rule file names (29g fire 412); the CC route passes none, so its guard set is unchanged.
+async function handleAirbag(input, opts = {}) {
   try {
     if (!input || !WRITE_TOOLS.has(input.tool_name)) return; // belt: pre-import, ~free
     const p = touchedPath(input);
     if (!p) return;
-    const [{ loadMergedConfig, findProjectRoot }, { clampedRead }, writeguard] = await Promise.all([
+    const [{ loadMergedConfig, projectRootFor }, { clampedRead }, writeguard] = await Promise.all([
       import(lib('config-load.mjs')),
       import(lib('config-schema.mjs')),
       import(lib('writeguard.mjs')),
     ]);
-    const cfg = loadMergedConfig();
+    const cfg = loadMergedConfig({ platform: opts.platform });
     if (clampedRead(cfg, 'coalwashMode') === 'off') return; // master kill
     if (clampedRead(cfg, 'writeGuard') === 'off') return;   // its own off switch
     const home = os.homedir();
-    const projectRoot = findProjectRoot(process.cwd(), home);
-    writeguard.snapshotOnFirstWrite(projectRoot, input.session_id, p, { home });
+    const projectRoot = projectRootFor(process.cwd(), home, opts);
+    writeguard.snapshotOnFirstWrite(projectRoot, input.session_id, p, { home, extraBasenames: opts.extraBasenames, platform: opts.platform });
     // NOTHING emitted (airbag is write-only) — Phoenix #13.
   } catch { /* fail-silent — never block a write */ }
 }
@@ -843,7 +890,11 @@ async function main() {
   // shape. (Formerly an unconditional `return handleSessionStart(input);`.)
 }
 
-main().catch(() => {
-  // Phoenix #4: fail-silent, never throw, never crash the parent agent.
-});
+// Run only as the hook entry. A require() (the AG transport, or a test) gets the handlers and nothing else.
+if (require.main === module) {
+  main().catch(() => {
+    // Phoenix #4: fail-silent, never throw, never crash the parent agent.
+  });
+}
+module.exports = { readStdinJson, handleSessionStart, handleStop, handleAirbag, lib };
 // No process.exit() — Phoenix #4 (would truncate the sanctioned stdout write above).

@@ -45,6 +45,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { claudeBaseDir, canonicalOrNull, pathExists, isCanonicalShape, repoEntryKind, repoReadOutcome, readRepoBytesBounded, volumeCaseFolds, MAX_DOC_BYTES } from './config-load.mjs';
+import { escapesRoot } from './repo-fs.mjs';
 
 const IMPORT_DEPTH_MAX = 5; // CC @import recursion cap (docs: max 5 hops)
 // CWK-162 (AI Deep Scan A3): the closure had a DEPTH cap and no visited set, so one CLAUDE.md of 8 self-imports was read
@@ -198,11 +199,11 @@ function refusalFlag(what, label, code) {
 // sandbox-invariant, so a flag can never carry a tmpdir or a drive letter into
 // a surface an equivalence test compares across two roots. Purely lexical, so
 // it works on the unresolved path that just refused to canonicalize.
-function relLabel(candidate, roots) {
+export function relLabel(candidate, roots) {
   for (const r of roots) {
     if (!r) continue;
     const rel = path.relative(r, candidate);
-    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) return rel.split(path.sep).join('/');
+    if (rel && !escapesRoot(rel)) return rel.split(path.sep).join('/');
   }
   return path.basename(candidate) || String(candidate);
 }
@@ -232,6 +233,9 @@ export function physicalOrNull(p) {
 // canonical path. This also explains why the lab found no reachable exploit — all
 // 26 non-test call sites already canonicalize, so the contract was always real and
 // merely unenforced; this makes the code say what the callers already do.
+function isLinkAt(p) {
+  try { return fs.lstatSync(p).isSymbolicLink(); } catch { return false; }
+}
 export function containedIn(p, roots) {
   if (!p) return false;
   if (!isCanonicalShape(p)) return false; // fail-closed: the caller must canonicalize
@@ -239,8 +243,17 @@ export function containedIn(p, roots) {
     // A non-canonical ROOT is skipped rather than trusted — it cannot legitimately
     // admit anything, and an all-non-canonical root set therefore returns false.
     if (!root || !isCanonicalShape(root)) continue;
-    const rel = path.relative(root, p);
-    if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) return true;
+    // A link at the root names another folder, so it is refused before the probe: volumeCaseFolds stats its argument, which
+    // follows a link, so probing a swapped held folder would stat its target (row 19, 976). Realpathed roots are never links.
+    if (isLinkAt(root)) continue;
+    // Case is the FOLDER's, measured by volumeCaseFolds (the probe shape explode.mjs uses), never the platform:
+    // path.relative folds case on every win32 folder, so a case-variant sibling of a case-SENSITIVE folder read as
+    // inside (lab 1202 F1, 29qg). A probe miss (the root is absent) takes the refusing side, no fold (foldOnMiss false).
+    const fold = volumeCaseFolds(root, false);
+    const norm = (s) => (fold ? s.toLowerCase() : s);
+    const r = norm(root);
+    const q = norm(p);
+    if (q === r || q.startsWith(r.endsWith(path.sep) ? r : r + path.sep)) return true;
   }
   return false;
 }
@@ -273,6 +286,56 @@ export function physicalForCreate(p) {
     if (parent === cur) return null;
     tail.push(path.basename(cur));
     cur = parent;
+  }
+}
+
+// 29pt fire 963, THE ROW ROOT (main's c209 ruling; the signed root table, scratchpad/29oy/root-table-962.md). A row's root is the
+// deepest folder its act reads, writes or deletes in. It is HAND-JOINED: `rootPhys` is a trusted root the caller resolved once (the
+// Claude base, the archive root, the project root), `names` are the literal names below it down to that folder (a listed name is one
+// of them), and the joined folder is NEVER resolved: resolving it would let a link at one of those names move the expectation with it
+// (node/runtime.md section 4, the ownership rule). Only the candidate the act will use is resolved (physicalForCreate: the deepest
+// existing ancestor of a path that does not exist yet). Without `read`, the answer is the candidate's real path when it lies inside the
+// hand-joined folder, else null. With `read` ({ maxBytes, prefixOnly }), the answer is the contained reader's outcome for that candidate
+// held to the same folder ({ buf, ... } or { why }), and a candidate outside it reads { why: 'outside-root' }. Any error answers the
+// refusal (fail closed). A caller that writes or deletes calls this in the same function as the act, right before it (main's c196
+// ruling 1); a swap between this check and the act still reaches the act (the table's stated limit 1).
+// The cause a refused entry's flag names: a path that resolves outside its held folder is a link; one that does not resolve is unreadable.
+function heldWhy(p, folder) {
+  return physicalOrNull(p) ? `not inside ${folder} (a folder or file that is a link, or was swapped for one)` : 'unreadable or unresolvable';
+}
+// 29qh fire 974 (round 6, lab 1202 F2): THE THIRD ANSWER. An entry that EXISTS, is no link (lstat: not a symbolic link, which in Node
+// covers a junction), and whose own real path throws (a deny-read ACE makes realpathSync.native fail EPERM before any open) is neither
+// inside nor outside to physicalForCreate: it answered null, the same as a link out, so a caller dropped the entry in silence. Here the
+// proof of containment rests on the PARENT, which resolves and lies inside the held folder; a non-link entry cannot point anywhere else.
+// The answer is { unreadable: <code> }, given only to a caller that asks for it ({ unreadable: true }), so every other caller keeps the
+// refusal it had. A caller that takes it goes on to open the entry, and that open's own error names the file.
+function unreadableEntry(held, candidate) {
+  const p = path.resolve(candidate);
+  let st;
+  try { st = fs.lstatSync(p); } catch { return null; }
+  if (st.isSymbolicLink()) return null;
+  let code;
+  try { fs.realpathSync.native(p); return null; } catch (e) { code = (e && e.code) || 'EUNKNOWN'; } // it resolves: refused for another reason
+  const parent = physicalOrNull(path.dirname(p));
+  if (!parent || !containedIn(path.join(parent, path.basename(p)), [held])) return null;
+  return { unreadable: code };
+}
+export function heldPath(rootPhys, names, candidate, read = null, opts = null) {
+  const refuse = read ? { why: 'outside-root' } : null;
+  try {
+    if (typeof rootPhys !== 'string' || !isCanonicalShape(rootPhys) || !Array.isArray(names) || typeof candidate !== 'string') return refuse;
+    // Each name is ONE segment: a separator, `.`, `..` or an empty name could walk the hand-joined folder somewhere else.
+    if (names.some((n) => typeof n !== 'string' || n === '' || n === '.' || n === '..' || /[\\/]/.test(n))) return refuse;
+    const held = path.join(rootPhys, ...names);
+    const phys = physicalForCreate(candidate);
+    if (!phys) return !read && opts && opts.unreadable === true ? unreadableEntry(held, candidate) : refuse;
+    if (!containedIn(phys, [held])) return refuse;
+    if (!read) return phys;
+    // The reader re-checks its own resolution against the TRUSTED root (resolving a resolved root changes nothing), so the expected
+    // folder is resolved nowhere; its handle-identity check binds the bytes to that resolution.
+    return repoReadOutcome(candidate, rootPhys, read.maxBytes, !!read.prefixOnly);
+  } catch {
+    return refuse;
   }
 }
 
@@ -369,6 +432,52 @@ function statBytes(p) {
   try { const st = fs.statSync(p); return st.isFile() ? st.size : null; } catch { return null; }
 }
 
+// ANTIGRAVITY (29g fire 412, unit D). The rule files agy 1.4.12 loads, measured by the 29g fire 411 probe (RECORD.md):
+//   - the PROJECT WALK: GEMINI.md and AGENTS.md from the cwd up to the repo root, always on, knife-eligible (scope 'project');
+//   - five GLOBAL files under ~/.gemini, always on and inline (scope 'global'): GEMINI.md, AGENTS.md, config/GEMINI.md,
+//     config/AGENTS.md, config/rules/AGENTS.md.
+// NOT in the set, measured: a file above the repo root, CLAUDE.md, MEMORY.md, a plain .md in config/rules (not picked up), the
+// brain transcripts and conversation DBs (class-A, the estate: written every run, never loaded into a new conversation), and the
+// knowledge store (read only when its path is in the prompt). So none of those is listed.
+// MEASURED, NOT WASHED: the global files cost context, so they are counted and tagged managed:true. The tag is a MEASUREMENT label only
+// (parcel.mjs 0l: capture all). Nothing reads it to filter a write: the wall is applyPlan's trusted roots (the project root on the AG route,
+// the project and the CC memory store on the CC route), so a rewrite of a ~/.gemini file is refused by containment (29h F415-3).
+// Realpath-contained, fail-closed, and a link that escapes is flagged, never read.
+const AG_PROJECT_RULE_FILES = ['GEMINI.md', 'AGENTS.md'];
+const AG_GLOBAL_RULE_PARTS = [['GEMINI.md'], ['AGENTS.md'], ['config', 'GEMINI.md'], ['config', 'AGENTS.md'], ['config', 'rules', 'AGENTS.md']];
+export function discoverAntigravityClassB({ projectRoot = process.cwd(), cwd = projectRoot, home = os.homedir() } = {}) {
+  const flags = [];
+  const entries = [];
+  const seen = new Set();
+  const homePhys = physicalOrNull(home);
+  const projPhys = physicalOrNull(projectRoot);
+  const cwdPhys = physicalOrNull(cwd);
+  // Containment is written against the two literal anchors, never a parameter (the root-provenance gate reads the expression).
+  const add = (candidate, scope, managed) => {
+    const phys = physicalOrNull(candidate);
+    if (!phys) return; // absent, or unresolvable: not loaded here
+    const inside = scope === 'global' ? (homePhys !== null && containedIn(phys, [homePhys])) : (projPhys !== null && containedIn(phys, [projPhys]));
+    if (!inside) { flags.push(`skipped (outside home/project trees): ${candidate}`); return; }
+    if (seen.has(phys)) return;
+    const bytes = statBytes(phys);
+    if (bytes == null) return;
+    seen.add(phys);
+    entries.push({ path: phys, bytes, scope, kind: 'governance', alwaysLoaded: true, managed });
+  };
+  // The walk starts at the cwd when it sits inside the project, else at the project root, and stops at the root.
+  if (projPhys) {
+    const start = cwdPhys && containedIn(cwdPhys, [projPhys]) ? cwdPhys : projPhys;
+    for (let dir = start; ; dir = path.dirname(dir)) {
+      for (const name of AG_PROJECT_RULE_FILES) add(path.join(dir, name), 'project', false);
+      if (dir === projPhys || path.dirname(dir) === dir) break;
+    }
+  }
+  if (homePhys) {
+    for (const parts of AG_GLOBAL_RULE_PARTS) add(path.join(home, '.gemini', ...parts), 'global', true);
+  }
+  return { platform: 'antigravity', entries, inherited: [], flags, roleMemories: [] };
+}
+
 // Discover the Claude Code class-B set for one project.
 // Returns { platform, entries, flags } where each entry =
 //   { path (physical), bytes, scope: 'global'|'project',
@@ -392,9 +501,10 @@ function statBytes(p) {
 // branch, none of which can flatten without losing the cap/flag accounting the
 // F1 fix depends on. Declared at the CWK-082 F2-R2 round, which added ~10 lines
 // to a function already well past the signal; the N is HISTORY, not a live claim.
-export function discoverClassB({ projectRoot = process.cwd(), home = os.homedir(), platform, managedPaths = [] } = {}) {
+export function discoverClassB({ projectRoot = process.cwd(), home = os.homedir(), platform, managedPaths = [], cwd } = {}) {
   const plat = platform || detectPlatform(home);
   const flags = [];
+  if (plat === 'antigravity') return discoverAntigravityClassB({ projectRoot, cwd: cwd || projectRoot, home });
   if (plat !== 'claude-code') {
     return {
       platform: plat,
@@ -479,7 +589,75 @@ export function discoverClassB({ projectRoot = process.cwd(), home = os.homedir(
   // room ⇒ inherited" test would silently drop the one global store CoalWash
   // actually washes out of the cap. Outside-the-room and not-the-room's are
   // different questions; only the ancestor walk asks the second one.
-  const add = (candidate, { scope, kind, alwaysLoaded, upTree = false }) => {
+  // CWK2-029 (b) REACH, the read half (INSPECT 69: a plain project CLAUDE.md holding `@~/.aws/credentials` had
+  // that HOME file listed scope 'project' and its CONTENT parsed for further @imports). A project-scope candidate
+  // whose realpath is OUTSIDE -- not inside the project, not inside ~/.claude (the global tier), not an ancestor
+  // governance file -- is never read for content (no @import recursion through it), never scope 'project', never in
+  // `entries`, sized from stat only (Claude Code may still load it, so the footprint counts it), and named by one flag
+  // (its path, never its content). Location decides for a ROOM-queued candidate (the room's own CLAUDE.md chain, its
+  // rules tree, its memory store): a plain `@~/` import, a `@../` escape and a link out of the project are one class.
+  // INSPECT 99: a room-queued candidate is admitted only inside the project, inside the project's own memory store
+  // (L99-1: never any other file under ~/.claude, such as .credentials.json or settings.json), or when it IS an
+  // ancestor CLAUDE.md (L99-3: never a sibling file inside an ancestor folder). An ANCESTOR-queued candidate (an
+  // ancestor CLAUDE.md's own @import closure, which sits above any clone) keeps the wider rule: the project, ~/.claude,
+  // the ancestor files and the ancestor folders. Global-scope candidates are the user's own ~/.claude chain (a cloned
+  // repo cannot write it) and keep their reach.
+  // ANCESTOR GOVERNANCE (NESTED-HABITAT): each CLAUDE.md the up-tree walk finds ABOVE the project's repository top
+  // (R102-1, below) and up to HOME whose realpath stays in its own folder, plus everything inside such a folder strictly
+  // below HOME. HOME itself never
+  // counts as a governance folder, or one ~/CLAUDE.md would admit every file under HOME.
+  const basePhys = homePhys ? physicalOrNull(claudeBaseDir(home)) : null;
+  // RE-INSPECT 102 R102-1: ancestor governance begins strictly ABOVE the project's repository top, the nearest folder
+  // at or above the project root (up to HOME or the filesystem root) holding a `.git` entry, file or folder, read by
+  // lstat and never followed. A clone cannot commit a `.git` entry, so it cannot move its own top. A CLAUDE.md between
+  // the room and that top is the clone's own (`ownFiles`): it stays in the inherited tier and keeps the room rule, so a
+  // nested session root no longer turns the clone's top CLAUDE.md into an ancestor. With no `.git` found the walk
+  // starts above the room as before: a named residual (a tree with no git history, a session in a nested folder).
+  const hasGitEntry = (dir) => { try { fs.lstatSync(path.join(dir, '.git')); return true; } catch { return false; } };
+  let topPhys = null;
+  if (projPhys) {
+    for (let dir = projPhys; ; dir = path.dirname(dir)) {
+      if (hasGitEntry(dir)) { topPhys = dir; break; }
+      if (dir === homePhys || path.dirname(dir) === dir) break;
+    }
+  }
+  const ownFiles = new Set();
+  if (projPhys && topPhys && topPhys !== projPhys) {
+    for (let dir = path.dirname(projPhys); ; dir = path.dirname(dir)) {
+      const cl = physicalOrNull(path.join(dir, 'CLAUDE.md'));
+      if (cl && path.dirname(cl) === dir) ownFiles.add(cl);
+      if (dir === topPhys || path.dirname(dir) === dir) break;
+    }
+  }
+  const anchorPhys = topPhys || projPhys;
+  const ancestorFiles = new Set();
+  const ancestorDirs = [];
+  if (projPhys && homePhys && anchorPhys !== homePhys && containedIn(anchorPhys, [homePhys])) {
+    for (let dir = path.dirname(anchorPhys); ; dir = path.dirname(dir)) {
+      const cl = physicalOrNull(path.join(dir, 'CLAUDE.md'));
+      if (cl && path.dirname(cl) === dir) {
+        ancestorFiles.add(cl);
+        if (dir !== homePhys) ancestorDirs.push(dir);
+      }
+      if (dir === homePhys || path.dirname(dir) === dir) break;
+    }
+  }
+  // L99-1: the project's own memory store, and only while its realpath stays inside ~/.claude (a store junctioned out
+  // of ~/.claude is OUTSIDE).
+  const memRoot = basePhys ? physicalOrNull(ccMemoryDir(projectRoot, home)) : null;
+  const memPhys = memRoot && containedIn(memRoot, [basePhys]) ? memRoot : null;
+  const isOutside = (phys, origin) => {
+    if (projPhys && containedIn(phys, [projPhys])) return false;
+    if (ancestorFiles.has(phys)) return false;
+    if (ownFiles.has(phys)) return false; // R102-1: the clone's own CLAUDE.md above a nested room; its imports keep the room rule
+    if (origin === 'ancestor') return !(basePhys && containedIn(phys, [basePhys])) && !containedIn(phys, ancestorDirs);
+    return !(memPhys && containedIn(phys, [memPhys]));
+  };
+  const outsideLabel = (phys) => (homePhys && containedIn(phys, [homePhys])
+    ? `~/${path.relative(homePhys, phys).split(path.sep).join('/')}`
+    : phys);
+
+  const add = (candidate, { scope, kind, alwaysLoaded, upTree = false, origin = 'room' }) => {
     const phys = physicalOrNull(candidate);
     if (!phys) {
       // F2-R2: the skip is unchanged and still fail-closed. What is new is that
@@ -500,6 +678,19 @@ export function discoverClassB({ projectRoot = process.cwd(), home = os.homedir(
       // same disambiguation lesson as the residue/coverage lines, pointing the
       // other way here). RULED, not a residue: do not "fix" this into a basename.
       flags.push(`skipped (outside home/project trees): ${candidate}`);
+      return null;
+    }
+    if (scope !== 'global' && isOutside(phys, origin)) {
+      // CWK2-029 (b): null, never phys, so addWithImports never reads it and no walk treats it as an entry.
+      if (isSeen(phys)) return null;
+      const bytes = statBytes(phys);
+      if (bytes == null) {
+        flags.push(`unstattable file: ${outsideLabel(phys)} — its bytes are NOT counted`);
+        return null;
+      }
+      markSeen(phys);
+      inherited.push({ path: phys, bytes, scope: 'outside', kind, alwaysLoaded, managed: false, statOnly: true });
+      flags.push(`outside the project, its own memory store and its ancestor governance (${kind}): ${outsideLabel(phys)} — sized by stat only, never read, never washed`);
       return null;
     }
     if (isSeen(phys)) return phys;
@@ -525,11 +716,13 @@ export function discoverClassB({ projectRoot = process.cwd(), home = os.homedir(
   const expandedAt = new Map();
   let edgesFollowed = 0;
   let edgeCapFlagged = false;
-  const addWithImports = (file, scope, upTree = false) => {
-    const queue = [{ file, depth: 0 }];
+  // `origin` is the provenance channel (INSPECT 99 L99-3): 'room' for the room's own chain, 'ancestor' for an ancestor
+  // CLAUDE.md's own closure. A room chain that reaches an ancestor CLAUDE.md hands that file's imports the ancestor rule.
+  const addWithImports = (file, scope, upTree = false, origin = 'room') => {
+    const queue = [{ file, depth: 0, origin }];
     while (queue.length) {
-      const { file: f, depth } = queue.shift();
-      const phys = add(f, { scope, kind: 'governance', alwaysLoaded: true, upTree });
+      const { file: f, depth, origin: o } = queue.shift();
+      const phys = add(f, { scope, kind: 'governance', alwaysLoaded: true, upTree, origin: o });
       if (!phys || depth >= IMPORT_DEPTH_MAX) continue;
       const prior = expandedAt.get(phys);
       if (prior !== undefined && prior <= depth) continue; // its imports were already followed from here or shallower
@@ -541,7 +734,7 @@ export function discoverClassB({ projectRoot = process.cwd(), home = os.homedir(
       // still counted from stat, its @import closure is not.
       let text;
       try {
-        const r = repoReadOutcome(phys, null, MAX_DOC_BYTES);
+        const r = repoReadOutcome(phys, null, MAX_DOC_BYTES); // E2-4: root null kept: a class-B entry discovery already realpath-checked inside the home/project trees (add() above)
         if (!r.buf) throw Object.assign(new Error(r.why), { code: r.code || r.why.toUpperCase() });
         text = r.buf.toString('utf8');
       } catch (err) {
@@ -592,7 +785,7 @@ export function discoverClassB({ projectRoot = process.cwd(), home = os.homedir(
           break;
         }
         edgesFollowed++;
-        queue.push({ file: imp, depth: depth + 1 });
+        queue.push({ file: imp, depth: depth + 1, origin: o === 'room' && ancestorFiles.has(phys) ? 'ancestor' : o });
       }
     }
   };
@@ -653,7 +846,15 @@ export function discoverClassB({ projectRoot = process.cwd(), home = os.homedir(
     const rel = dir === root ? '.' : path.relative(root, dir).split(path.sep).join('/');
     flags.push(`unreadable directory (${what}): ${rel} [${code}] — its contents are NOT counted`);
   };
-  const walkRulesTree = (rulesRoot, scope) => {
+  // 29pt fire 963, row 6: `heldRoot` + `heldNames` hand-join the walk's top (<project>/.claude/rules or <base>/rules); every entry, folder or
+  // file, is taken only when its real path lies inside that top, so a child swapped for a link after its listing adds nothing.
+  const walkRulesTree = (rulesRoot, scope, heldRoot, heldNames) => {
+    // Row 6 (round 5): the walk's top is held before it is listed; a top that is a link (out of its root, or to another folder inside
+    // it) lists nothing.
+    if (!heldPath(heldRoot, heldNames, rulesRoot)) {
+      flags.push(`refused path (rules tree, scope ${scope}): . — ${heldWhy(rulesRoot, 'its own rules folder')} — its contents are NOT counted`);
+      return;
+    }
     const stack = [rulesRoot];
     let count = 0, dirs = 0;
     // Cap BOTH the .md count AND the directory traversal (Phoenix #3): a deep/wide
@@ -666,6 +867,11 @@ export function discoverClassB({ projectRoot = process.cwd(), home = os.homedir(
       try { names = fs.readdirSync(dir, { withFileTypes: true }); } catch (err) { noteUnreadable(err, dir, rulesRoot, `rules tree, scope ${scope}`); continue; }
       for (const d of names) {
         const p = path.join(dir, d.name);
+        const wanted = d.isDirectory() || (d.isFile() && d.name.endsWith('.md'));
+        if (wanted && !heldPath(heldRoot, heldNames, p)) {
+          flags.push(`refused path (rules tree, scope ${scope}): ${path.relative(rulesRoot, p).split(path.sep).join('/')} — ${heldWhy(p, 'the rules folder')} — its contents are NOT counted`);
+          continue;
+        }
         if (d.isDirectory()) stack.push(p);
         else if (d.isFile() && d.name.endsWith('.md')) {
           const phys = add(p, { scope, kind: 'governance', alwaysLoaded: false });
@@ -693,10 +899,10 @@ export function discoverClassB({ projectRoot = process.cwd(), home = os.homedir(
   // Absent stays silent (the ordinary case); present-but-refused says so.
   if (projPhys) {
     const rulesRoot = path.join(projPhys, '.claude', 'rules');
-    if (repoEntryKind(rulesRoot, projPhys) === 'dir') walkRulesTree(rulesRoot, 'project');
+    if (repoEntryKind(rulesRoot, projPhys) === 'dir') walkRulesTree(rulesRoot, 'project', projPhys, ['.claude', 'rules']);
     else if (pathExists(rulesRoot)) flags.push('refused path (rules tree, scope project): .claude/rules — not a directory inside the project (a link out of it, or not a directory) — its contents are NOT counted');
   }
-  if (homePhys) walkRulesTree(path.join(claudeBaseDir(home), 'rules'), 'global');
+  if (homePhys && basePhys) walkRulesTree(path.join(claudeBaseDir(home), 'rules'), 'global', basePhys, ['rules']);
 
   // 4. Memory store: ~/.claude/projects/<slug>/memory/ — MEMORY.md is the
   //    always-loaded index; every OTHER *.md in the tree loads on recall.
@@ -737,7 +943,12 @@ export function discoverClassB({ projectRoot = process.cwd(), home = os.homedir(
   //    this walk as covering either.
   {
     const memDir = ccMemoryDir(projectRoot, home);
-    const stack = [{ dir: memDir, depth: 0 }];
+    // 29pt fire 963, row 7: the walk's top hand-joined as <base>/projects/<slug>/memory; every entry is held to it.
+    const memHeld = ['projects', ccProjectSlug(projectRoot), 'memory'];
+    // Row 7 (round 5): the memory folder itself held before it is listed.
+    const topHeld = !!basePhys && !!heldPath(basePhys, memHeld, memDir);
+    if (basePhys && !topHeld) flags.push(`refused path (memory store): . — ${heldWhy(memDir, 'its own memory folder')} — its contents are NOT counted`);
+    const stack = topHeld ? [{ dir: memDir, depth: 0 }] : [];
     let count = 0, dirs = 0;
     while (stack.length && count < RULES_FILE_CAP && dirs < RULES_FILE_CAP) {
       const { dir, depth } = stack.pop();
@@ -746,6 +957,11 @@ export function discoverClassB({ projectRoot = process.cwd(), home = os.homedir(
       try { names = fs.readdirSync(dir, { withFileTypes: true }); } catch (err) { noteUnreadable(err, dir, memDir, 'memory store'); continue; }
       for (const d of names) {
         const p = path.join(dir, d.name);
+        const wanted = d.isDirectory() || (d.isFile() && d.name.endsWith('.md'));
+        if (wanted && !heldPath(basePhys, memHeld, p)) {
+          flags.push(`refused path (memory store): ${path.relative(memDir, p).split(path.sep).join('/')} — ${heldWhy(p, 'the memory folder')} — its contents are NOT counted`);
+          continue;
+        }
         if (d.isDirectory()) { stack.push({ dir: p, depth: depth + 1 }); continue; }
         if (!d.isFile() || !d.name.endsWith('.md')) continue;
         const isIndex = depth === 0 && d.name === 'MEMORY.md';
@@ -787,7 +1003,7 @@ export function discoverClassB({ projectRoot = process.cwd(), home = os.homedir(
           if (p.entry.bytes !== g.entry.bytes) continue; // cheap pre-check
           let same = false;
           try {
-            // CWK-137: bounded bytes, both sides; a refusal is simply not-the-same.
+            // CWK-137: bounded bytes, both sides; a refusal is simply not-the-same. E2-4: root null kept: a class-B entry discovery already realpath-checked inside the home/project trees.
             const pb = readRepoBytesBounded(p.entry.path, null, MAX_DOC_BYTES);
             const gb = readRepoBytesBounded(g.entry.path, null, MAX_DOC_BYTES);
             same = !!pb && !!gb && Buffer.compare(pb, gb) === 0;
@@ -875,7 +1091,8 @@ export function discoverRoleMemories({ projectRoot = process.cwd(), home = os.ho
   const agentBase = path.join(projPhys, '.claude', 'agent-memory');
   // CWK-137: the same walk-root rule as the rules tree -- a cloned repo's
   // `.claude/agent-memory` link would make every directory in its target a "role".
-  if (pathExists(agentBase) && repoEntryKind(agentBase, projPhys) !== 'dir') {
+  // Row 8 (round 5): .claude/agent-memory is held to itself before it is listed, so a link to another folder of the project lists nothing.
+  if (pathExists(agentBase) && (repoEntryKind(agentBase, projPhys) !== 'dir' || !heldPath(projPhys, ['.claude', 'agent-memory'], agentBase))) {
     flags.push('refused path (role stores): .claude/agent-memory — not a directory inside the project (a link out of it, or not a directory) — its contents are NOT counted');
     return [];
   }
@@ -889,7 +1106,13 @@ export function discoverRoleMemories({ projectRoot = process.cwd(), home = os.ho
   }
   const out = [];
   for (const role of roles) {
+    // 29pt fire 963, row 8: each role folder, and each file in it, held to <project>/.claude/agent-memory/<role>/, hand-joined.
+    const roleHeld = ['.claude', 'agent-memory', role];
     const dirPhys = physicalOrNull(path.join(agentBase, role));
+    if (dirPhys && !heldPath(projPhys, roleHeld, path.join(agentBase, role))) {
+      flags.push(`refused path (role stores): ${role} — ${heldWhy(path.join(agentBase, role), 'its own agent-memory folder')} — its contents are NOT counted`);
+      continue;
+    }
     if (!dirPhys) {
       const code = refusalCode(path.join(agentBase, role));
       if (code) note(`role store ${role}`, role, code);
@@ -916,7 +1139,7 @@ export function discoverRoleMemories({ projectRoot = process.cwd(), home = os.ho
     let bytes = 0;
     for (const d of names) {
       if (!d.isFile() || !d.name.endsWith('.md')) continue; // a symlink Dirent reports its own type — never followed
-      const phys = physicalOrNull(path.join(dirPhys, d.name));
+      const phys = heldPath(projPhys, roleHeld, path.join(dirPhys, d.name)) ? physicalOrNull(path.join(dirPhys, d.name)) : null;
       if (!phys) {
         // ONE LOOP DEEPER than the finding names, swept in the same batch: a
         // single refused file inside a readable store drops out of the store

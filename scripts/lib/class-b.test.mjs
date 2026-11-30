@@ -3,7 +3,7 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ccProjectSlug, ccMemoryDir, parseImports, discoverClassB, discoverRoleMemories, detectPlatform, containedIn, physicalOrNull, physicalForCreate, isCloudPlaceholder } from './class-b.mjs';
+import { ccProjectSlug, ccMemoryDir, parseImports, discoverClassB, discoverRoleMemories, detectPlatform, containedIn, relLabel, physicalOrNull, physicalForCreate, isCloudPlaceholder } from './class-b.mjs';
 import { measureEntries } from './caliper.mjs';
 import { spawnSync } from 'node:child_process';
 
@@ -344,6 +344,20 @@ test('containedIn / physicalOrNull primitives behave (equal counts as inside; ab
     assert.strictEqual(containedIn(path.resolve(home, '..'), [home]), false);
     assert.strictEqual(containedIn(null, [home]), false);
     assert.strictEqual(physicalOrNull(path.join(home, 'nope', 'nope.md')), null);
+  } finally { clean(home, proj); }
+});
+
+test('CWK2-051: containedIn and relLabel read a real child folder named ..x / ..cfg as INSIDE the root, and ../sibling as outside', () => {
+  const { home, proj } = sandbox();
+  fs.mkdirSync(path.join(home, '..x'), { recursive: true });
+  fs.mkdirSync(path.join(home, '..cfg'), { recursive: true });
+  try {
+    assert.strictEqual(containedIn(path.join(home, '..x', 'f.md'), [home]), true, 'containedIn: ..x under the root is inside');
+    assert.strictEqual(containedIn(path.join(home, '..cfg'), [home]), true, 'containedIn: ..cfg under the root is inside');
+    assert.strictEqual(containedIn(path.join(home, '..', 'sibling'), [home]), false, 'containedIn: a real ../sibling is outside');
+    assert.strictEqual(relLabel(path.join(home, '..x', 'f.md'), [home]), '..x/f.md', 'relLabel: ..x keeps its root-relative label');
+    assert.strictEqual(relLabel(path.join(home, '..cfg', 'a', 'b.md'), [home]), '..cfg/a/b.md', 'relLabel: ..cfg keeps its root-relative label');
+    assert.strictEqual(relLabel(path.join(home, '..', 'sibling', 'z.md'), [home]), 'z.md', 'relLabel: a real ../sibling falls to the basename, never a ../ label');
   } finally { clean(home, proj); }
 });
 
@@ -1365,4 +1379,322 @@ test('CWK-162 A3: the same import written on 600 lines is ONE edge -- duplicates
     assert.deepStrictEqual(d.entries.map((e) => path.basename(e.path)).sort(), ['CLAUDE.md', 'a.md']);
     assert.strictEqual(d.flags.some((f) => /@import closure capped/.test(f)), false, 'no cap flag: 600 identical lines are one edge');
   } finally { clean(home, proj); }
+});
+
+// ---------------------------------------------------------------------------
+// CWK2-029 (b) REACH, the read half (INSPECT 69 witness scratchpad/16e/insp69-reach.mjs): a project-scope class-B
+// candidate whose realpath leaves the project, and is neither inside ~/.claude nor an ancestor governance file, is
+// OUTSIDE: never read for content (no @import recursion through it), never scope 'project', never in `entries`,
+// sized from stat only, and named by one flag (its path, never its content).
+// ---------------------------------------------------------------------------
+function reachSandbox() {
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwreach-home-')));
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  const room = path.join(home, 'work', 'room');
+  fs.mkdirSync(path.join(room, '.git'), { recursive: true });
+  // the nested target an OUTSIDE file names: listing it anywhere proves the OUTSIDE file's content was read
+  write(path.join(home, '.ssh', 'next'), 'nested target\n');
+  return { home, room };
+}
+const allListed = (d) => [...d.entries, ...d.inherited];
+
+test('CWK2-029 (b): a plain project CLAUDE.md @import of a HOME file outside ~/.claude is OUTSIDE: never read, never scope project, sized by stat, flagged', () => {
+  const { home, room } = reachSandbox();
+  try {
+    const secret = path.join(home, '.aws', 'credentials');
+    write(secret, '[default]\naws_secret_access_key = FAKE-SECRET\n@~/.ssh/next\n' + 'a line long enough to count as a duplicate\n'.repeat(3));
+    write(path.join(home, 'loose.md'), 'loose\n@~/.ssh/next\n');
+    write(path.join(room, 'CLAUDE.md'), '# room\n@~/.aws/credentials\n@../../loose.md\n');
+    write(path.join(home, 'CLAUDE.md'), '# home\n'); // a ~/CLAUDE.md is an ancestor FILE, never a folder that admits all of HOME
+    const d = discoverClassB({ projectRoot: room, home, platform: 'claude-code' });
+    for (const p of [secret, path.join(home, 'loose.md')]) {
+      const hit = allListed(d).filter((e) => e.path === p);
+      assert.strictEqual(hit.length, 1, `${path.basename(p)} is measured once (Claude Code may load it)`);
+      assert.notStrictEqual(hit[0].scope, 'project', `${path.basename(p)} is never tagged scope project`);
+      assert.strictEqual(hit[0].bytes, fs.statSync(p).size, `${path.basename(p)} is sized from stat`);
+      assert.ok(!d.entries.some((e) => e.path === p), `${path.basename(p)} is never in entries (knife-reachable)`);
+    }
+    assert.ok(!allListed(d).some((e) => e.path === path.join(home, '.ssh', 'next')), 'the OUTSIDE file was never read: its own @import is not followed');
+    assert.ok(d.flags.some((f) => f.includes('~/.aws/credentials')), `one flag names the OUTSIDE file: ${JSON.stringify(d.flags)}`);
+    assert.ok(d.flags.some((f) => f.includes('~/loose.md')), 'the relative ../ escape is flagged the same way');
+    assert.ok(!d.flags.some((f) => f.includes('FAKE-SECRET')), 'no flag carries the OUTSIDE file\'s content');
+    const m = measureEntries(d.inherited, { withGzip: false });
+    assert.strictEqual(m.mechFat.dupTokens, 0, 'the inherited gauge never reads the OUTSIDE file for its content (its dup lines are not counted)');
+    const read = measureEntries(d.inherited.filter((e) => e.path === secret).map((e) => ({ ...e, statOnly: false })), { withGzip: false });
+    assert.ok(read.mechFat.dupTokens > 0, 'non-vacuity: the same entry, read, does count its dup lines');
+    assert.ok(d.entries.some((e) => e.path === path.join(room, 'CLAUDE.md') && e.scope === 'project'), 'control: the room\'s own CLAUDE.md stays room-owned');
+  } finally { clean(home); }
+});
+
+test('CWK2-029 (b): a project CLAUDE.md that is a SYMLINK to a HOME file is OUTSIDE, never read (skips visibly where a file symlink cannot be made)', (t) => {
+  const { home, room } = reachSandbox();
+  try {
+    const target = path.join(home, 'notes.md');
+    write(target, '# notes\n@~/.ssh/next\n');
+    try { fs.symlinkSync(target, path.join(room, 'CLAUDE.md'), 'file'); } catch (e) {
+      t.skip(`file symlink creation unavailable on this host: ${e.code || e.message}`);
+      return;
+    }
+    const d = discoverClassB({ projectRoot: room, home, platform: 'claude-code' });
+    const hit = allListed(d).filter((e) => e.path === target);
+    assert.strictEqual(hit.length, 1, 'the link target is measured once');
+    assert.notStrictEqual(hit[0].scope, 'project', 'the link target is never tagged scope project');
+    assert.ok(!d.entries.some((e) => e.path === target), 'the link target is never in entries');
+    assert.ok(!allListed(d).some((e) => e.path === path.join(home, '.ssh', 'next')), 'the link target was never read for @imports');
+    assert.ok(d.flags.some((f) => f.includes('~/notes.md')), `one flag names it: ${JSON.stringify(d.flags)}`);
+  } finally { clean(home); }
+});
+
+test('CWK2-029 (b): a memory store that is a directory JUNCTION to a HOME folder outside ~/.claude puts nothing in entries and reads nothing (skips visibly where a junction cannot be made)', (t) => {
+  const { home, room } = reachSandbox();
+  try {
+    const outDir = path.join(home, 'notes-dir');
+    write(path.join(outDir, 'MEMORY.md'), 'index\n@~/.ssh/next\n');
+    const mem = ccMemoryDir(room, home);
+    fs.mkdirSync(path.dirname(mem), { recursive: true });
+    try { fs.symlinkSync(outDir, mem, 'junction'); } catch (e) {
+      t.skip(`junction creation unavailable on this host: ${e.code || e.message}`);
+      return;
+    }
+    const d = discoverClassB({ projectRoot: room, home, platform: 'claude-code' });
+    const p = path.join(outDir, 'MEMORY.md');
+    assert.ok(!d.entries.some((e) => e.path === p), 'the junctioned memory index is never in entries (knife-reachable)');
+    // 29pt fire 963, CHANGED ON THE SIGNED ROOT TABLE (scratchpad/29oy/root-table-962.md, row 7 and section 4; main's c209 ruling): the
+    // memory walk is held to <base>/projects/<slug>/memory, hand-joined, so a memory folder that is a link is refused like any other
+    // link and nothing behind it is measured, not even by stat (it was, until 1.19.12: "it is still measured, by stat"). The refusal
+    // is announced. Whether such a user link is honoured (a widening) or named as a limit is main's open question (section 4).
+    assert.strictEqual(d.inherited.filter((e) => e.path === p).length, 0, 'nothing behind the linked memory folder is measured');
+    // 29qd fire 969 (round 5, main's c211 grant): the memory folder is refused at its TOP, before it is listed, so the flag names the
+    // folder (`.`), never a name inside it; this line asserted `MEMORY.md` (an entry) until 1.19.12's round 5.
+    assert.ok(d.flags.some((f) => /refused path \(memory store\): \. /.test(f)), `one flag names the refusal: ${JSON.stringify(d.flags)}`);
+    assert.ok(!d.flags.some((f) => f.includes('MEMORY.md')), `no name from behind the link is printed: ${JSON.stringify(d.flags)}`);
+    // INSPECT 99 L99-2, kept on a statOnly index built by hand: the gauge never reads it, not even for its line count
+    const hit = [{ path: p, bytes: fs.statSync(p).size, scope: 'outside', kind: 'memory-index', alwaysLoaded: true, managed: false, statOnly: true }];
+    const m = measureEntries(hit, { withGzip: false });
+    assert.strictEqual(m.index.lines, 0, 'measureEntries never reads a statOnly memory index for its lines');
+    assert.strictEqual(m.index.bytes, fs.statSync(p).size, 'its index bytes still come from stat');
+    const read = measureEntries(hit.map((e) => ({ ...e, statOnly: false })), { withGzip: false });
+    assert.ok(read.index.lines > 0, 'non-vacuity: the same index, not statOnly, does read its lines');
+  } finally { clean(home); }
+});
+
+test('CWK2-029 (b) control: an ANCESTOR governance file and its own-folder @import stay the inherited tier and ARE read; a ~/.claude import from an ANCESTOR\'s closure is not OUTSIDE', () => {
+  const { home, room } = reachSandbox();
+  try {
+    const umb = path.join(home, 'work');
+    write(path.join(umb, 'CLAUDE.md'), '# umbrella\n@AGENTS.md\n');
+    write(path.join(umb, 'AGENTS.md'), 'rules\n@~/.claude/shared.md\n');
+    write(path.join(home, '.claude', 'shared.md'), 'shared\n');
+    write(path.join(room, 'CLAUDE.md'), '# room\n');
+    write(path.join(home, '.claude', 'CLAUDE.md'), '# global\n@~/user-notes.md\n');
+    write(path.join(home, 'user-notes.md'), 'the user\'s own global chain\n');
+    const d = discoverClassB({ projectRoot: room, home, platform: 'claude-code' });
+    assert.ok(d.entries.some((e) => e.path === path.join(home, 'user-notes.md') && e.scope === 'global'), 'the user\'s own GLOBAL chain keeps its reach: a ~/.claude/CLAUDE.md import into HOME stays a global entry');
+    const inh = d.inherited.map((e) => e.path);
+    assert.ok(inh.includes(path.join(umb, 'CLAUDE.md')) && inh.includes(path.join(umb, 'AGENTS.md')), 'the ancestor tier is unchanged');
+    assert.ok(inh.includes(path.join(home, '.claude', 'shared.md')), 'the ancestor file WAS read: its ~/.claude import is followed');
+    assert.ok(!d.flags.some((f) => /outside the project/.test(f)), `no OUTSIDE flag on the ancestor tier: ${JSON.stringify(d.flags)}`);
+  } finally { clean(home); }
+});
+
+test('CWK2-029 (b): an ANCESTOR CLAUDE.md that is a SYMLINK out of its folder is not ancestor governance: its target is OUTSIDE (skips visibly where a file symlink cannot be made)', (t) => {
+  const { home, room } = reachSandbox();
+  try {
+    const target = path.join(home, 'secret.md');
+    write(target, '# secret\n@~/.ssh/next\n');
+    try { fs.symlinkSync(target, path.join(home, 'work', 'CLAUDE.md'), 'file'); } catch (e) {
+      t.skip(`file symlink creation unavailable on this host: ${e.code || e.message}`);
+      return;
+    }
+    write(path.join(room, 'CLAUDE.md'), '# room\n');
+    const d = discoverClassB({ projectRoot: room, home, platform: 'claude-code' });
+    const hit = allListed(d).filter((e) => e.path === target);
+    assert.strictEqual(hit.length, 1, 'the link target is measured once');
+    assert.notStrictEqual(hit[0].scope, 'project', 'the link target is never tagged scope project');
+    assert.ok(!allListed(d).some((e) => e.path === path.join(home, '.ssh', 'next')), 'the link target was never read for @imports');
+    assert.ok(d.flags.some((f) => f.includes('~/secret.md')), `one flag names it: ${JSON.stringify(d.flags)}`);
+  } finally { clean(home); }
+});
+
+test('INSPECT 99 L99-1: a project @import of a file in ~/.claude that is not the project\'s own memory store is OUTSIDE: never read, never scope project, flagged', () => {
+  const { home, room } = reachSandbox();
+  try {
+    write(path.join(home, '.claude', '.credentials.json'), '{"token":"FAKE-TOKEN"}\n@~/marker-cred.md\n');
+    write(path.join(home, '.claude', 'settings.json'), '{}\n@~/marker-sett.md\n');
+    for (const m of ['marker-cred.md', 'marker-sett.md', 'marker-mem.md']) write(path.join(home, m), 'marker\n');
+    const mem = ccMemoryDir(room, home);
+    write(path.join(mem, 'MEMORY.md'), 'index\n');
+    write(path.join(mem, 'topic.md'), 'topic\n@~/marker-mem.md\n');
+    const memRel = path.relative(home, path.join(mem, 'topic.md')).split(path.sep).join('/');
+    write(path.join(room, 'CLAUDE.md'), `# room\n@~/.claude/.credentials.json\n@~/.claude/settings.json\n@~/${memRel}\n`);
+    const d = discoverClassB({ projectRoot: room, home, platform: 'claude-code' });
+    for (const f of ['.credentials.json', 'settings.json']) {
+      const p = path.join(home, '.claude', f);
+      const hit = allListed(d).filter((e) => e.path === p);
+      assert.strictEqual(hit.length, 1, `${f} is measured once`);
+      assert.notStrictEqual(hit[0].scope, 'project', `${f} is never tagged scope project`);
+      assert.ok(!d.entries.some((e) => e.path === p), `${f} is never in entries`);
+      assert.ok(d.flags.some((x) => x.includes(`~/.claude/${f}`)), `one flag names ~/.claude/${f}: ${JSON.stringify(d.flags)}`);
+    }
+    for (const m of ['marker-cred.md', 'marker-sett.md']) {
+      assert.ok(!allListed(d).some((e) => e.path === path.join(home, m)), `${m} unlisted: the ~/.claude file naming it was never read`);
+    }
+    assert.ok(!d.flags.some((x) => x.includes('FAKE-TOKEN')), 'no flag carries file content');
+    assert.ok(allListed(d).some((e) => e.path === path.join(home, 'marker-mem.md')), 'control: the project\'s own memory store, reached by import, IS read (its own import is followed)');
+    assert.ok(!d.flags.some((x) => x.includes('memory/topic.md') && /outside the project/.test(x)), 'control: the project\'s own memory store is not OUTSIDE');
+    assert.ok(d.entries.some((e) => e.path === path.join(mem, 'MEMORY.md') && e.scope === 'project'), 'control: the memory index stays a project entry');
+  } finally { clean(home); }
+});
+
+test('INSPECT 99 L99-3: a file the PROJECT reaches inside an ancestor folder is OUTSIDE unless it is the ancestor CLAUDE.md itself; the ancestor\'s own @import closure stays read', () => {
+  const { home, room } = reachSandbox();
+  try {
+    const ws = path.join(home, 'work');
+    write(path.join(ws, 'CLAUDE.md'), '# umbrella\n@AGENTS.md\n@MEMORY.md\n');
+    write(path.join(ws, 'AGENTS.md'), 'rules\n@deep-a.md\n');
+    write(path.join(ws, 'MEMORY.md'), 'umbrella memory\n');
+    write(path.join(ws, 'deep-a.md'), 'deep\n');
+    write(path.join(ws, 'sib', 'secret.md'), 'SIB-SECRET\n@deeper.md\n');
+    write(path.join(ws, 'sib', 'deeper.md'), 'deeper\n');
+    write(path.join(room, 'CLAUDE.md'), '# room\n@../sib/secret.md\n@../CLAUDE.md\n');
+    const d = discoverClassB({ projectRoot: room, home, platform: 'claude-code' });
+    const secret = path.join(ws, 'sib', 'secret.md');
+    const hit = allListed(d).filter((e) => e.path === secret);
+    assert.strictEqual(hit.length, 1, 'the sibling file is measured once');
+    assert.notStrictEqual(hit[0].scope, 'project', 'the sibling file is never tagged scope project');
+    assert.ok(!allListed(d).some((e) => e.path === path.join(ws, 'sib', 'deeper.md')), 'the sibling file was never read: its own import is not followed');
+    assert.ok(d.flags.some((x) => x.includes('~/work/sib/secret.md')), `one flag names it: ${JSON.stringify(d.flags)}`);
+    assert.ok(!d.flags.some((x) => x.includes('SIB-SECRET')), 'no flag carries file content');
+    for (const f of ['CLAUDE.md', 'AGENTS.md', 'MEMORY.md', 'deep-a.md']) {
+      const e = d.inherited.find((x) => x.path === path.join(ws, f));
+      assert.ok(e && e.scope === 'project' && !e.statOnly, `pin: the ancestor ${f} stays the read inherited tier`);
+      assert.ok(!d.flags.some((x) => x.includes(`~/work/${f}`)), `pin: no flag on the ancestor ${f}`);
+    }
+  } finally { clean(home); }
+});
+
+// RE-INSPECT 102 R102-1 (witness scratchpad/17e/insp102-nested.mjs B1/B1b/B2): ancestor governance begins strictly
+// ABOVE the project's repository top, the nearest folder at or above the project root holding a `.git` entry.
+function nestedCloneSandbox({ git = true } = {}) {
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwr102-home-')));
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  const clone = path.join(home, 'src', 'clone');
+  const sub = path.join(clone, 'sub');
+  fs.mkdirSync(sub, { recursive: true });
+  if (git) fs.mkdirSync(path.join(clone, '.git'));
+  const cred = path.join(home, '.claude', '.credentials.json');
+  write(cred, '{"token":"FAKE-TOKEN"}\n@~/marker-b1.md\n');
+  write(path.join(home, 'marker-b1.md'), 'marker\n');
+  write(path.join(clone, 'CLAUDE.md'), '# clone top\n@~/.claude/.credentials.json\n');
+  write(path.join(sub, 'CLAUDE.md'), '# package\n');
+  return { home, clone, sub, cred };
+}
+
+test('RE-INSPECT 102 R102-1: a clone\'s own top CLAUDE.md above a nested session root keeps the room rule: its ~/.claude/.credentials.json import is OUTSIDE, never read', () => {
+  const { home, clone, sub, cred } = nestedCloneSandbox();
+  try {
+    for (const projectRoot of [sub, clone]) { // B1 (nested session root), B1b (the clone top itself)
+      const d = discoverClassB({ projectRoot, home, platform: 'claude-code' });
+      const label = path.basename(projectRoot);
+      const hit = allListed(d).filter((e) => e.path === cred);
+      assert.strictEqual(hit.length, 1, `${label}: .credentials.json is measured once`);
+      assert.strictEqual(hit[0].scope, 'outside', `${label}: .credentials.json is OUTSIDE`);
+      assert.strictEqual(hit[0].statOnly, true, `${label}: .credentials.json is statOnly`);
+      assert.ok(!allListed(d).some((e) => e.path === path.join(home, 'marker-b1.md')), `${label}: .credentials.json was never read: its import is unlisted`);
+      assert.ok(d.flags.some((x) => x.includes('~/.claude/.credentials.json')), `${label}: one flag names it: ${JSON.stringify(d.flags)}`);
+      const top = allListed(d).find((e) => e.path === path.join(clone, 'CLAUDE.md'));
+      assert.ok(top && top.scope === 'project' && !top.statOnly, `${label}: the clone's own top CLAUDE.md is still measured and read`);
+    }
+  } finally { clean(home); }
+});
+
+test('RE-INSPECT 102 R102-1 pin: the house shape, a room with its own .git under an ancestor folder with its own .git and a CLAUDE.md importing @AGENTS.md, keeps the ancestor closure read', () => {
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwr102-house-')));
+  try {
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    const umb = path.join(home, 'repos', 'umbrella');
+    const room = path.join(umb, 'room');
+    fs.mkdirSync(path.join(umb, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(room, '.git'), { recursive: true });
+    write(path.join(umb, 'CLAUDE.md'), '# umbrella\n@AGENTS.md\n@MEMORY.md\n');
+    write(path.join(umb, 'AGENTS.md'), 'rules\n@deep.md\n@~/.claude/g.md\n');
+    write(path.join(umb, 'MEMORY.md'), 'umbrella memory\n');
+    write(path.join(umb, 'deep.md'), 'deep\n');
+    write(path.join(home, '.claude', 'g.md'), 'global\n');
+    write(path.join(room, 'CLAUDE.md'), '# room\n');
+    const d = discoverClassB({ projectRoot: room, home, platform: 'claude-code' });
+    for (const p of ['CLAUDE.md', 'AGENTS.md', 'MEMORY.md', 'deep.md'].map((f) => path.join(umb, f)).concat(path.join(home, '.claude', 'g.md'))) {
+      const e = d.inherited.find((x) => x.path === p);
+      assert.ok(e && e.scope === 'project' && !e.statOnly, `pin: ${path.relative(home, p)} stays the read inherited tier`);
+    }
+    assert.ok(!d.flags.some((x) => /outside the project/.test(x)), `pin: no OUTSIDE flag in the house shape: ${JSON.stringify(d.flags)}`);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('RE-INSPECT 102 R102-1 residual (named, not closed): with no .git up to HOME, a CLAUDE.md above a nested session root is still an ancestor and its ~/.claude import is read', () => {
+  const { home, sub, cred } = nestedCloneSandbox({ git: false });
+  try {
+    const d = discoverClassB({ projectRoot: sub, home, platform: 'claude-code' });
+    const hit = allListed(d).find((e) => e.path === cred);
+    assert.ok(hit && hit.scope === 'project' && !hit.statOnly, 'the residual: with no repository top, .credentials.json is read through the ancestor rule');
+    assert.ok(allListed(d).some((e) => e.path === path.join(home, 'marker-b1.md')), 'the residual: its import is followed');
+  } finally { clean(home); }
+});
+
+test('RE-INSPECT 102 R102-1: the .git entry that marks the repository top is read by lstat, never followed: a dangling .git link still marks the top (skips visibly where a dangling junction cannot be made)', (t) => {
+  const { home, clone, sub, cred } = nestedCloneSandbox({ git: false });
+  try {
+    const gone = path.join(home, 'gone-git-dir');
+    try { fs.symlinkSync(gone, path.join(clone, '.git'), 'junction'); } catch (e) {
+      t.skip(`dangling junction creation unavailable on this host: ${e.code || e.message}`);
+      return;
+    }
+    let dangling = false;
+    try { fs.statSync(path.join(clone, '.git')); } catch { dangling = true; }
+    if (!dangling) { t.skip('this host follows the planted .git link to a live target, so the dangling case cannot be shown'); return; }
+    const d = discoverClassB({ projectRoot: sub, home, platform: 'claude-code' });
+    const hit = allListed(d).find((e) => e.path === cred);
+    assert.ok(hit && hit.scope === 'outside' && hit.statOnly, 'a dangling .git link still marks the top, so .credentials.json is OUTSIDE');
+    assert.ok(!allListed(d).some((e) => e.path === path.join(home, 'marker-b1.md')), 'its import is unlisted');
+  } finally { clean(home); }
+});
+
+// ---------------------------------------------------------------------------
+// 29g fire 412 step 1 (unit D): the Antigravity discovery. The load set is the one the 29g fire 411 probe measured on agy 1.4.12:
+// the project walk (GEMINI.md / AGENTS.md from the cwd up to the repo root) and five global files, all always on. A file above the
+// repo root, CLAUDE.md, MEMORY.md, a plain .md in ~/.gemini/config/rules, and the knowledge store are NOT loaded, so NOT listed.
+// ---------------------------------------------------------------------------
+
+test('D1 antigravity: the discovery lists exactly the rule files agy loads, the project walk to the root and the global set', () => {
+  const parent = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwb-ag-parent-')));
+  const { home } = sandbox();
+  try {
+    const proj = path.join(parent, 'repo');
+    fs.mkdirSync(path.join(proj, 'sub'), { recursive: true });
+    write(path.join(parent, 'GEMINI.md'), 'above the repo root, not loaded');
+    write(path.join(proj, 'GEMINI.md'), 'repo root');
+    write(path.join(proj, 'sub', 'AGENTS.md'), 'subfolder, the cwd');
+    write(path.join(proj, 'CLAUDE.md'), 'not an AG file');
+    write(path.join(proj, 'MEMORY.md'), 'not an AG file');
+    write(path.join(home, '.gemini', 'GEMINI.md'), 'global');
+    write(path.join(home, '.gemini', 'config', 'AGENTS.md'), 'global config');
+    write(path.join(home, '.gemini', 'config', 'rules', 'AGENTS.md'), 'global rules');
+    write(path.join(home, '.gemini', 'config', 'rules', 'extra.md'), 'a plain md, not loaded');
+    write(path.join(home, '.gemini', 'antigravity', 'knowledge', 'index.md'), 'knowledge, not loaded by default');
+    const d = discoverClassB({ projectRoot: proj, cwd: path.join(proj, 'sub'), home, platform: 'antigravity' });
+    assert.strictEqual(d.platform, 'antigravity');
+    assert.ok(!d.flags.some((f) => /unknown platform/.test(f)), 'antigravity is a known platform now, not the conservative fallback');
+    const got = d.entries.map((e) => path.relative(parent, e.path).split(path.sep).join('/')).sort();
+    const want = [
+      'repo/GEMINI.md',
+      'repo/sub/AGENTS.md',
+      path.relative(parent, path.join(home, '.gemini', 'GEMINI.md')).split(path.sep).join('/'),
+      path.relative(parent, path.join(home, '.gemini', 'config', 'AGENTS.md')).split(path.sep).join('/'),
+      path.relative(parent, path.join(home, '.gemini', 'config', 'rules', 'AGENTS.md')).split(path.sep).join('/'),
+    ].sort();
+    assert.deepStrictEqual(got, want, 'the AG set is exactly the measured load set');
+    assert.ok(d.entries.every((e) => e.alwaysLoaded === true), 'every AG rule file is always on');
+    assert.ok(d.entries.filter((e) => e.scope === 'global').every((e) => e.managed === true), 'the global AG files are measured but never a wash candidate');
+    assert.ok(d.entries.filter((e) => e.scope === 'project').every((e) => e.managed === false), 'the project walk files are knife-eligible');
+  } finally { clean(parent, home); }
 });

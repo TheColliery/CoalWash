@@ -14,8 +14,9 @@
 //
 // Lives inside the SAME sandbox dir apply.mjs already self-ignores + contains
 // (<project>/.claude/coalwash/) — no new privacy surface, no new config key.
-// Fail-silent throughout (Phoenix-13): a missing/corrupt file reads as [], a
-// write failure is swallowed. The ledger is a nice-to-have optimization, never
+// Readers are fail-silent (Phoenix-13): a missing/corrupt file reads as []. The
+// recorder never throws: it answers { ok: false, error } and writes nothing over
+// a store it could not read or parse (T-RD-KEEPS). The ledger is a nice-to-have optimization, never
 // load-bearing for correctness — losing it just re-exposes a target to review.
 //
 // GLOBAL variant (design-pass item, MEMORY.md "THE SHARED GLOBAL SLICE"): a
@@ -30,13 +31,66 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto'; // U7: CSPRNG suffix for the write temp below (zero-dep builtin)
-import { txDirFor, ensureSelfIgnore } from './apply.mjs';
-import { claudeBaseDir, readRepoFileBounded, MAX_DOC_BYTES } from './config-load.mjs';
-import { ownSandboxDir } from './repo-fs.mjs';
+import { txDirFor, ensureSelfIgnore, trackedInOwnFolder, acquireLock, lockLeftNote } from './apply.mjs';
+import { claudeBaseDir, readRepoFileBounded, repoReadOutcome, MAX_DOC_BYTES } from './config-load.mjs';
+import { ownSandboxDir, writeOwnTemp, readOnlyRefusal } from './repo-fs.mjs';
 
 export const KEEPS_NAME = 'keeps.json'; // exported for apply.mjs's KEEPS-GATE (opts.txDir-aware path build)
 const KEEPS_SCHEMA_V = 1;
 const GLOBAL_KEEPS_NAME = '.coalwash-global-keeps.json';
+
+// THE KEEPS LOCK (fire 126, 18a item 3). recordKeepAt reads the store, upserts one entry and renames a temp over it; two
+// recorders at once (two sessions, or a wizard and a second agent) each read the old store and the later rename dropped the
+// other's entry while both answered ok. So the read-modify-write runs under a lock of its own beside the store
+// (`<store>.lock`), the bin catalogue's shape (tailings.mjs acquireBinLock, P95-1), never the transaction lock: a keep
+// recorded while a wash holds that one must not wait 30 minutes for it.
+// KEEPS_LOCK_STALE_MS: the section reads at most MAX_DOC_BYTES, writes one temp and renames it, milliseconds even for a large
+// store, so 5 s is far past any live hold and a crashed recorder's lock blocks keeps for 5 s at most (the transaction
+// default, 30 minutes, would block them for half an hour). KEEPS_LOCK_TRIES retries 2-5 ms apart (jittered, nominally 0.1-0.2 s; measured
+// on this Windows box a full budget takes about 0.6 s, each short wait rounding up to about 15 ms) ride out another recorder's hold; past them the call refuses and writes nothing.
+export const KEEPS_LOCK_STALE_MS = 5000;
+const KEEPS_LOCK_TRIES = 40;
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+// THE RENAME RETRY (fire 129, INSPECT 128 M128-1). The lock serialises writers, never readers: on Windows a rename over a store
+// another handle holds open (loadKeeps, the KEEPS-GATE, another recorder's own read before it takes the lock, an indexer) fails
+// EPERM, EACCES or EBUSY for as long as that read lasts, milliseconds for a store this size. So the rename is retried
+// KEEPS_RENAME_RETRIES times KEEPS_RENAME_WAIT_MS apart, 0.45 s of waiting in all, about a tenth of the 5 s stale window (a
+// margin of ~4.5 s, so a live holder is never robbed while it waits), re-checking the lock before each retry.
+export const KEEPS_RENAME_RETRIES = 9;
+export const KEEPS_RENAME_WAIT_MS = 50;
+const RENAME_TRANSIENT = new Set(['EPERM', 'EACCES', 'EBUSY']);
+// N128-1: what a lock path that is not a plain file actually is (null for a plain single-link file or nothing at all). Such a
+// lock is permanent, CoalWash never takes one over, so the recorder refuses at once instead of spending its retries on it.
+function nonPlainLock(lockFile) {
+  let st;
+  try { st = fs.lstatSync(lockFile); } catch { return null; }
+  if (st.isSymbolicLink()) return 'a link (a symlink or a junction)';
+  if (st.isDirectory()) return 'a directory';
+  if (!st.isFile()) return 'a special file';
+  return st.nlink > 1 ? 'a file with more than one hard link' : null;
+}
+// L131-1: what the store is when it can never be replaced (null when it is an ordinary writable file or absent).
+function unwritableStore(file) {
+  let st;
+  try { st = fs.lstatSync(file); } catch { return null; }
+  if (st.isDirectory()) return 'a directory';
+  return st.isFile() && (st.mode & 0o200) === 0 ? 'read-only (its read-only attribute or write permission is off)' : null;
+}
+function acquireKeepsLock(file, selfIgnore) {
+  let lock;
+  for (let attempt = 0; attempt < KEEPS_LOCK_TRIES && !(lock && lock.acquired); attempt++) {
+    if (attempt > 0) pause(2 + Math.floor(Math.random() * 4));
+    // `now` is a live clock reading: acquireLock judges staleness as now - lockFile.mtimeMs (tailings.mjs row 18)
+    lock = acquireLock(`${file}.lock`, { now: Date.now(), staleMs: KEEPS_LOCK_STALE_MS, selfIgnore });
+    const kind = lock.acquired ? null : nonPlainLock(`${file}.lock`);
+    if (kind) return { acquired: false, nonPlain: kind };
+    // E1 t182 #2 + M135-1: a lock another holder has, or a create or read-back error that can pass under contention, is worth
+    // the budget; any other refusal (another error code, self-ignore, no file identity) returns at once, said as it is
+    if (!lock.acquired && !lock.held && !lock.transient) return { acquired: false, permanent: true, reason: lock.reason };
+  }
+  if (!lock.acquired && lock.transient) return { acquired: false, exhausted: KEEPS_LOCK_TRIES, code: lock.code, reason: lock.reason };
+  return lock;
+}
 
 export function keepsPath(projectRoot) {
   return path.join(txDirFor(projectRoot), KEEPS_NAME);
@@ -45,10 +99,12 @@ export function globalKeepsPath(home = os.homedir()) {
   return path.join(claudeBaseDir(home), GLOBAL_KEEPS_NAME);
 }
 
-function rawKeepsOrNull(file) {
+// `root`: the project tx dir its caller derived through ownSandboxDir, or null for the user's own global store.
+function rawKeepsOrNull(file, root) {
   // CWK-137: bounded and kind-gated -- a project keeps.json sits in the repo-plantable
-  // .claude/coalwash/ (a link to /dev/zero there hung the reader).
-  try { return JSON.parse(readRepoFileBounded(file, null, MAX_DOC_BYTES)); } catch { return null; }
+  // .claude/coalwash/ (a link to /dev/zero there hung the reader). E2-4: contained to that
+  // folder ITSELF; a keeps.json that resolves anywhere else is refused and protects nothing.
+  try { return JSON.parse(readRepoFileBounded(file, root, MAX_DOC_BYTES)); } catch { return null; }
 }
 
 // Every prior keep-adjudication at `file`: [{ target, reason, date, anchor?,
@@ -56,13 +112,68 @@ function rawKeepsOrNull(file) {
 // malformed elements (never throws). Exported (as loadKeepsAt) so apply.mjs's
 // KEEPS-GATE can read a keeps store at the exact tx-dir path a transaction is
 // actually using (opts.txDir in hermetic tests) — one loader, one schema.
-export function loadKeepsAt(file) {
-  const parsed = rawKeepsOrNull(file);
+// `root` = null: a caller-trusted path (the global store, a test fixture); a project store goes through loadProjectKeepsAt.
+export function loadKeepsAt(file, root = null) {
+  return keepsOf(rawKeepsOrNull(file, root));
+}
+// The keeps a parsed store holds ([] for any shape or schema this version cannot read).
+function keepsOf(parsed) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
+  if (parsed.v !== null && typeof parsed.v === 'object') return []; // An object schema field is unreadable, and Number() on it throws
   if (Number(parsed.v) > KEEPS_SCHEMA_V) return []; // newer schema: unreadable to us
   return Array.isArray(parsed.keeps) ? parsed.keeps.filter((k) => k && typeof k.target === 'string') : [];
 }
-const loadKeepsFrom = loadKeepsAt;
+
+// T-RD-KEEPS (29mm item R): the store as the RECORDER reads it before it rewrites the file, one of four answers, so "no keeps" is
+// never confused with "could not read the keeps". 'absent' (nothing there: ENOENT/ENOTDIR; since class 60 a file with no bytes but
+// white space or a byte-order mark is 'corrupt', not absent) · 'unreadable' (the file is there and the read failed: EPERM, EACCES, EBUSY, a directory or
+// special file at the path, over the bound, a link the containment refuses) · 'corrupt' (read, but not JSON, or not a keeps
+// object: the user's record too, so it is never replaced; RULED with T-RD-KEEPS) · 'parsed' (with `raw`). A throw reads as
+// 'unreadable', the side that writes nothing. The readers (loadKeeps, the KEEPS-GATE) keep their lenient [] (they write nothing).
+function keepsStoreRead(file, root) {
+  let o;
+  try { o = repoReadOutcome(file, root, MAX_DOC_BYTES); } catch (e) { return { kind: 'unreadable', code: (e && e.code) || 'error' }; }
+  if (!o.buf) {
+    if (o.why === 'absent') return { kind: 'absent' };
+    return { kind: 'unreadable', code: o.code && o.why !== 'unreadable' ? `${o.why}, ${o.code}` : (o.code || o.why) };
+  }
+  let text = o.buf.toString('utf8');
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  // Class 60 (main's ruling (2)): a store that exists and holds no JSON at all (0 bytes, white space, a byte-order mark alone) is a
+  // value nobody wrote, never the user's "no keeps" (that is `{}` or an empty `keeps` list, which parse). It reads as 'corrupt', so
+  // the KEEPS-GATE stops the wash on it and the recorder never renames a new store over it. Only a missing file means no keeps.
+  if (text.trim() === '') return { kind: 'corrupt', empty: true };
+  let parsed;
+  try { parsed = JSON.parse(text); } catch { return { kind: 'corrupt' }; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { kind: 'corrupt' };
+  if (parsed.keeps !== undefined && !Array.isArray(parsed.keeps)) return { kind: 'corrupt' };
+  return { kind: 'parsed', raw: parsed };
+}
+// The refusal a store read that is neither absent nor parsed answers with: it names the file and the code, writes nothing.
+function storeReadRefusal(file, read) {
+  const error = read.kind === 'corrupt'
+    ? `keeps read: the store ${file} is not a keeps store CoalWash can read (${read.empty ? 'it is empty: no bytes but white space or a byte-order mark' : 'not JSON, or not its { v, keeps: [...] } shape'}); nothing was written and the file stands — fix the file or move it aside, then record the keep`
+    : `keeps read: the store ${file} exists but could not be read (${read.code}); nothing was written and the store stands — ${read.code === 'directory' ? 'move the directory away' : 'make the file readable'}, then record the keep`;
+  return { ok: false, anchorDropped: false, anchorStored: false, error };
+}
+
+// 4b (main's ruling): the KEEPS-GATE's read. A gate on a cut never reads "could not read the keeps" as "no keeps": that let a wash
+// cut a span the user protected. `{ keeps }` when the store is absent (ENOENT/ENOTDIR: nothing to protect) or
+// read and understood; `{ error }` when it exists and could not be read (any code, a directory or special file at the path, over
+// the bound, a link the containment refuses), is not a keeps store (not JSON, not an object, a `keeps` that is not an array, or,
+// class 60, empty: no bytes but white space or a byte-order mark, a value nobody wrote), or
+// carries a schema this version does not know (an object `v`, or a `v` above KEEPS_SCHEMA_V). The gate stops the wash on an error.
+// `root`: the project tx dir (the containment the project store is read under), or null for the user's own global store.
+export function keepsForGate(file, root = null) {
+  const read = keepsStoreRead(file, root);
+  if (read.kind === 'absent') return { keeps: [] };
+  if (read.kind === 'unreadable') return { error: `the keeps store ${file} exists but could not be read (${read.code})` };
+  if (read.kind === 'corrupt') return { error: `the keeps store ${file} is not a keeps store CoalWash can read (${read.empty ? 'it is empty: no bytes but white space or a byte-order mark' : 'not JSON, or not its { v, keeps: [...] } shape'})`, ...(read.empty ? { empty: true } : {}) }; // L931-2: the gate's advice for an empty store
+  const v = read.raw.v;
+  if (v !== null && typeof v === 'object') return { error: `the keeps store ${file} carries a schema field this version cannot read` };
+  if (Number(v) > KEEPS_SCHEMA_V) return { error: `the keeps store ${file} was written by a newer CoalWash (schema ${String(v)}; this version reads ${KEEPS_SCHEMA_V})`, newer: true };
+  return { keeps: keepsOf(read.raw) };
+}
 
 // Record (or refresh) an adjudicated keep at `file`. Upserts by `target` — a
 // re-review of the same target REPLACES the prior entry rather than piling up
@@ -98,13 +209,42 @@ const loadKeepsFrom = loadKeepsAt;
 // `false` — passed EXPLICITLY, never inferred — is the ONLY way to clear it:
 // the deliberate signal that the user's decision was actually recorded, not
 // merely that this call happened to omit the field.
-function recordKeepAt(file, ensureDir, { target, reason = '', date, anchor, anchorFile, pendingUser, pendingSince } = {}) {
+// `selfIgnore`: the keeps lock's acquireLock option (true for a project store, whose folder carries the catch-all; false for the
+// global one in the user's own ~/.claude, as the global transaction lock does).
+function recordKeepAt(file, root, ensureDir, selfIgnore, { target, reason = '', date, anchor, anchorFile, pendingUser, pendingSince } = {}) {
   if (typeof target !== 'string' || !target) return { ok: false, anchorDropped: false, anchorStored: false };
-  try {
-    const raw = rawKeepsOrNull(file);
-    if (raw && typeof raw === 'object' && !Array.isArray(raw) && Number(raw.v) > KEEPS_SCHEMA_V) return { ok: false, anchorDropped: false, anchorStored: false }; // read-only to us
+  const lockFile = `${file}.lock`;
+  let lock = null;
+  let tmp = null; // fire 129: set once the temp is written; removed after the body unless the rename landed it
+  let renamed = false;
+  const newer = (raw) => raw && typeof raw === 'object' && !Array.isArray(raw) && Number(raw.v) > KEEPS_SCHEMA_V;
+  // fire 126: the body's returns land in `out`, so the lock's release below is reported on every result
+  const out = (() => { try {
+    // T-RD-KEEPS: refused BEFORE anything is written (the folder, its catch-all, the lock, a temp) when the store exists and could
+    // not be read, or is not a keeps store
+    const first = keepsStoreRead(file, root);
+    if (first.kind === 'unreadable' || first.kind === 'corrupt') return storeReadRefusal(file, first);
+    if (first.kind === 'parsed' && newer(first.raw)) return { ok: false, anchorDropped: false, anchorStored: false }; // read-only to us
+    // Z (T-RD-0444): a store with no write bit is the user's choice: refused by name before the lock and the temp, its mode kept
+    const ro = first.kind === 'absent' ? null : readOnlyRefusal(file);
+    if (ro) {
+      const error = ro.kind === 'read-only'
+        ? `keeps write: the store ${file} is read-only (no write permission, or its read-only attribute is on); nothing was written and the store stands — make the file writable if you mean to record a keep`
+        : `keeps write: ${ro.message}; nothing was written and the store stands — check the file's permissions, or another program holding it, then record the keep`;
+      return { ok: false, anchorDropped: false, anchorStored: false, error };
+    }
     ensureDir();
-    const existing = loadKeepsFrom(file);
+    lock = acquireKeepsLock(file, selfIgnore);
+    if (lock.nonPlain) return { ok: false, anchorDropped: false, anchorStored: false, error: `keeps lock: ${lockFile} is not a plain file (it is ${lock.nonPlain}); CoalWash never takes over a lock it did not make, so nothing was written and no retry was spent — remove it by hand once no CoalWash run is active` };
+    if (lock.permanent) return { ok: false, anchorDropped: false, anchorStored: false, error: `keeps lock: ${lockFile} could not be taken (${lock.reason}); that is not another recorder and waiting will not change it, so nothing was written and no retry was spent — fix the folder or the lock file, then record the keep` };
+    if (lock.exhausted) return { ok: false, anchorDropped: false, anchorStored: false, error: `keeps lock: ${lockFile} could not be created after ${lock.exhausted} attempts (${lock.code}); nothing was written — record the keep again, and if it fails the same way again, check that the folder can be written` };
+    if (!lock.acquired) return { ok: false, anchorDropped: false, anchorStored: false, error: `keeps lock: another recorder holds ${lockFile} (${lock.reason}); nothing was written — record the keep again` };
+    // re-read INSIDE the lock: the read above may be stale by now, and the upsert must start from what is on disk
+    // the same four answers again: a store that became unreadable since the read above is refused, the lock released below
+    const again = keepsStoreRead(file, root);
+    if (again.kind === 'unreadable' || again.kind === 'corrupt') return storeReadRefusal(file, again);
+    if (again.kind === 'parsed' && newer(again.raw)) return { ok: false, anchorDropped: false, anchorStored: false };
+    const existing = again.kind === 'parsed' ? keepsOf(again.raw) : [];
     const prior = existing.find((k) => k.target === target);
     const keeps = existing.filter((k) => k.target !== target);
     // grad6 W3-K2 (CoalBoard verdict): this used to REBUILD the entry from
@@ -276,22 +416,65 @@ function recordKeepAt(file, ensureDir, { target, reason = '', date, anchor, anch
       ...(mergedAnchorFile ? { anchorFile: mergedAnchorFile } : {}),
       ...(mergedPendingUser ? { pendingUser: true, pendingSince: mergedPendingSince } : {}),
     });
-    const tmp = `${file}.${crypto.randomBytes(12).toString('hex')}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ v: KEEPS_SCHEMA_V, keeps }), { encoding: 'utf8', flag: 'wx' });
-    fs.renameSync(tmp, file);
-    return { ok: true, anchorDropped, anchorStored: !!mergedAnchor };
-  } catch {
-    return { ok: false, anchorDropped: false, anchorStored: false };
-  }
+    const name = `${file}.${crypto.randomBytes(12).toString('hex')}.tmp`;
+    writeOwnTemp(name, JSON.stringify({ v: KEEPS_SCHEMA_V, keeps }), { mode: 0o600 }); // 29n F472-2: keeps quote memory content; fire 807 L806-5: a throwing write removes its temp
+    tmp = name;
+    // fire 126: a recorder that stalled past KEEPS_LOCK_STALE_MS may have been robbed, and its new holder may have renamed its
+    // own store since. This one REFUSES rather than re-merging: unlike a bin item (whose blob is already on disk and needs its
+    // row), nothing else of this record exists, so dropping it loses nothing a caller is not told about, while a re-merge and
+    // rename made without the lock could still overwrite the new holder's write.
+    // fire 129: the same check runs again before every rename retry, so a lock lost while a reader held the store still refuses
+    let code = null;
+    for (let attempt = 0; attempt <= KEEPS_RENAME_RETRIES; attempt++) {
+      if (attempt > 0) pause(KEEPS_RENAME_WAIT_MS);
+      const s = lock.state();
+      if (s.state !== 'own') {
+        const why = s.state === 'unreadable'
+          ? `keeps lock unreadable: ${lockFile} could not be read for about one second (${s.code}; another program may be holding it open), so this recorder can no longer prove it holds the store`
+          : `keeps lock stolen: another recorder took over ${lockFile} after it went stale (${KEEPS_LOCK_STALE_MS / 1000} s)`;
+        return { ok: false, anchorDropped: false, anchorStored: false, error: `${why}; this keep was not written and the store on disk stands — record the keep again` };
+      }
+      try {
+        fs.renameSync(tmp, file);
+        renamed = true;
+        return { ok: true, anchorDropped, anchorStored: !!mergedAnchor };
+      } catch (e) {
+        if (!RENAME_TRANSIENT.has(e && e.code)) throw e;
+        code = e.code;
+        // L131-1: a store that is a directory, or a file whose read-only attribute is set, fails the same codes on Windows every
+        // time; one lstat says which, so that refuses at once instead of retrying and blaming a passing handle
+        const found = unwritableStore(file);
+        if (found) return { ok: false, anchorDropped: false, anchorStored: false, error: `keeps write: the store ${file} is ${found} (${code}); that is not a passing handle and waiting will not change it, so this keep was not written and no retry was spent — ${found === 'a directory' ? 'move the directory away' : 'clear the read-only attribute'}, then record the keep` };
+      }
+    }
+    return { ok: false, anchorDropped: false, anchorStored: false, error: `keeps write: the store ${file} could not be replaced (${code}, ${KEEPS_RENAME_RETRIES + 1} attempts ${KEEPS_RENAME_WAIT_MS} ms apart; another program may be holding it open); this keep was not written and the store on disk stands — record the keep again` };
+  } catch (e) {
+    // fire 63 (CodeRabbit t114): the reason rides beside the status fields, so a refusal (tracked:, self-ignore:) reaches the caller
+    return { ok: false, anchorDropped: false, anchorStored: false, error: String((e && e.message) || e) };
+  } })();
+  // fire 129 (M128-1): a temp the rename did not land is removed on every path, a refusal, a throw or a failed rename alike
+  if (tmp && !renamed) { try { fs.rmSync(tmp, { force: true }); } catch { /* this call's own temp; a later sweep is not ours to promise */ } }
+  const lockLeft = lock && lock.acquired ? lockLeftNote(lockFile, lock.release(), KEEPS_LOCK_STALE_MS) : null;
+  return lockLeft ? { ...out, lockLeft } : out;
 }
 
+// A project store, read contained to the tx dir ITSELF (E2-4). `txDir` is ownSandboxDir's answer (or a caller-trusted
+// override), so no link sits between the project root and it; the containment refuses one planted below it.
+export function loadProjectKeepsAt(txDir) {
+  return loadKeepsAt(path.join(txDir, KEEPS_NAME), txDir);
+}
 export function loadKeeps(projectRoot) {
-  return loadKeepsFrom(keepsPath(projectRoot));
+  let dir;
+  try { dir = ownSandboxDir(projectRoot, '.claude', 'coalwash'); } catch { return []; } // CWK-137: a linked sandbox holds no keeps of ours
+  return loadProjectKeepsAt(dir);
 }
 export function recordKeep(projectRoot, opts = {}) {
-  // CWK-137: the directory is proven link-free (ownSandboxDir) INSIDE ensureDir, which
-  // recordKeepAt calls inside its own try -- a planted link returns { ok: false }.
-  return recordKeepAt(keepsPath(projectRoot), () => { const dir = ownSandboxDir(projectRoot, '.claude', 'coalwash'); fs.mkdirSync(dir, { recursive: true }); ensureSelfIgnore(dir); }, opts);
+  // CWK-137: the directory is proven link-free (ownSandboxDir) BEFORE the first read, and both
+  // reads of the existing store are contained to it (E2-4) -- a planted link returns { ok: false }.
+  let dir;
+  try { dir = ownSandboxDir(projectRoot, '.claude', 'coalwash'); } catch (e) { return { ok: false, anchorDropped: false, anchorStored: false, error: String((e && e.message) || e) }; }
+  // fire 55: an anchor quotes memory content, so no catch-all means no record ({ ok: false })
+  return recordKeepAt(path.join(dir, KEEPS_NAME), dir, () => { const tracked = trackedInOwnFolder(dir); if (tracked) throw new Error(`tracked: ${tracked}`); fs.mkdirSync(dir, { recursive: true }); const why = ensureSelfIgnore(dir); if (why) throw new Error(`self-ignore: ${why}`); }, true, opts); // fire 59: a tracked file in the folder, no write
 }
 
 // Global-scope variants — identical shape/schema/upsert-by-target semantics,
@@ -304,9 +487,9 @@ export function pendingUserKeeps(keeps) {
 }
 
 export function loadGlobalKeeps(home = os.homedir()) {
-  return loadKeepsFrom(globalKeepsPath(home));
+  return loadKeepsAt(globalKeepsPath(home));
 }
 export function recordGlobalKeep(home = os.homedir(), opts = {}) {
   const dir = claudeBaseDir(home);
-  return recordKeepAt(globalKeepsPath(home), () => { fs.mkdirSync(dir, { recursive: true }); }, opts);
+  return recordKeepAt(globalKeepsPath(home), null, () => { fs.mkdirSync(dir, { recursive: true }); }, false, opts); // root null: the user's own store
 }

@@ -214,18 +214,32 @@ test('GATE-LIVENESS 4 — the delete-boundary TOCTOU re-verify is load-bearing: 
     write(jsonl, transcript());
     ageFile(jsonl, 30, now); // WARM
 
-    // A per-.gz-read counter: read #1 = the WRITE-verify (real), read #2 = the
-    // DELETE-boundary re-verify (a co-writer clobbered the .gz in between).
+    // A per-.gz-read counter. 29gx fire 756: the WRITE-verify now reads the
+    // staged copy beside the .gz name through one handle (no readFileSync of a
+    // .gz name), so read #1 of a .gz name = the DELETE-boundary re-verify, after
+    // the commit renamed the verified copy onto it (a co-writer clobbered it in
+    // between). Before 756 that read was #2, after the in-place write-verify.
+    // 29ju fire 866 (T-OUTWRITER case 4, the head's ruling on fire 864): the delete-boundary re-verify now reads the copy through ONE
+    // handle (fs.readFileSync(fd)), so the clobber also remembers each handle opened on a .gz name and returns the clobbered bytes when
+    // fs.readFileSync is given one. The handle reads of readArchiveHandle use fs.readSync and are not touched.
     function mkClobber() {
-      let gzReads = 0; const orig = fs.readFileSync;
-      return { impl: (p, ...rest) => { if (String(p).endsWith('.gz')) { gzReads++; if (gzReads >= 2) return wrongGz; } return orig(p, ...rest); }, orig };
+      let gzReads = 0; const orig = fs.readFileSync; const origOpen = fs.openSync; const gzFds = new Set();
+      return {
+        impl: (p, ...rest) => {
+          if (typeof p === 'number' ? gzFds.has(p) : String(p).endsWith('.gz')) { gzReads++; if (gzReads >= 1) return wrongGz; }
+          return orig(p, ...rest);
+        },
+        openImpl: (p, ...rest) => { const fd = origOpen(p, ...rest); if (String(p).endsWith('.gz')) gzFds.add(fd); return fd; },
+        orig,
+      };
     }
 
     // FIRES: real .equals — the re-verify sees the clobber → session KEPT.
     let c = mkClobber();
     let restore = patch(fs, 'readFileSync', c.impl);
+    let restoreOpen = patch(fs, 'openSync', c.openImpl);
     let r;
-    try { r = runEstate({ projectRoot: proj, home, now, estate: estateCfg() }); } finally { restore(); }
+    try { r = runEstate({ projectRoot: proj, home, now, estate: estateCfg() }); } finally { restoreOpen(); restore(); }
     assert.strictEqual(r.archived.length, 0, 'DEAD GATE: a post-write archive clobber was not caught at the delete boundary');
     assert.ok(r.failed.some((f) => /no longer verifies before delete/.test(f.reason)), 'the TOCTOU re-verify names the boundary');
     assert.ok(fs.existsSync(jsonl), 'original kept when the archive is clobbered after write');
@@ -234,9 +248,10 @@ test('GATE-LIVENESS 4 — the delete-boundary TOCTOU re-verify is load-bearing: 
     // passes → the original is deleted behind CLOBBERED bytes.
     c = mkClobber();
     const restoreRead = patch(fs, 'readFileSync', c.impl);
+    restoreOpen = patch(fs, 'openSync', c.openImpl);
     const restoreEq = patch(Buffer.prototype, 'equals', () => true);
     let r2;
-    try { r2 = runEstate({ projectRoot: proj, home, now, estate: estateCfg() }); } finally { restoreEq(); restoreRead(); }
+    try { r2 = runEstate({ projectRoot: proj, home, now, estate: estateCfg() }); } finally { restoreEq(); restoreOpen(); restoreRead(); }
     assert.ok(r2.archived.length >= 1, 'equals→true: the clobbered archive is accepted');
     assert.ok(!fs.existsSync(jsonl), 'original DELETED behind a clobbered archive = the loss the delete-boundary re-verify prevents');
   } finally { clean(home, proj); }
@@ -255,11 +270,18 @@ test('GATE-LIVENESS 5 — containment is load-bearing: a create escaping the dec
     assert.match(r.error, /containment|escapes/);
     assert.strictEqual(fs.existsSync(escaped), false, 'nothing written outside the roots');
 
-    // MUTANT: fake path.relative to a contained-looking rel → containedIn passes
-    // for everything → the out-of-roots write lands. (apply.mjs uses
-    // path.relative only inside containedIn, so this neutralizes exactly the
-    // containment check.)
-    const restore = patch(path, 'relative', () => 'inside');
+    // MUTANT: containedIn's prefix decision → always "inside" → the out-of-roots write lands. (976 F1: containedIn
+    // no longer calls path.relative — it compares case-normalized strings with startsWith, so faking path.relative
+    // neutralizes nothing; the test was proven wrong by the fix and this named step moves the mutant to the decision
+    // that IS containment now.)
+    // Only a prefix equal to the declared root is admitted: a blanket true also reaches the claude-base guard (pathWithin),
+    // which then refuses the anchor and tests nothing about containment.
+    const needle = store.toLowerCase(); const storeSep = needle + path.sep;
+    const startsWithOrig = String.prototype.startsWith;
+    const restore = patch(String.prototype, 'startsWith', function (s, ...rest) {
+      if (typeof s === 'string' && (s.toLowerCase() === storeSep || s.toLowerCase() === needle)) return true;
+      return startsWithOrig.call(this, s, ...rest);
+    });
     let r2;
     try { r2 = apply(planFor(proj, store, [{ type: 'create', path: escaped, content: 'ESCAPED-WRITE' }])); } finally { restore(); }
     assert.strictEqual(r2.ok, true, r2.error);

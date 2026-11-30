@@ -199,44 +199,41 @@ function flipCase(s) {
 // the inject/exfil vector this file's own BREAK 2 comment claims to have closed,
 // re-opened along the case axis.
 //
-// FORGEABILITY, BOUNDED: anyone who can write to `anchorPhys`'s PARENT can plant a
-// junction/hardlink at the flipped spelling (no admin) and push the probe toward
-// `folds:true`. That is safe at a REFUSE caller (folding more only refuses more) and is
-// an EXPOSURE at a PERMIT caller, which must treat this answer as untrusted input
-// rather than assume the opposite default rescues it. The reverse forgery is not
-// available through junctions (a plant can only make a failing stat succeed), but that
-// is a claim about junctions and NOT a claim that a wrong `folds:false` cannot arise at
-// all — the JS-vs-OS mapping mismatch bounded above is a separate, non-forgery route to
-// exactly that, which is why it is routed to MISS instead of trusted.
+// FORGEABILITY (round 7, F990-5): a junction or hardlink planted at the flipped spelling is a SEPARATE entry from the folder, so its
+// lstat never carries the folder's own dev+ino: a planted link measures `folds:false`, and the probe no longer lets a plant push it to
+// `folds:true`. On an insensitive parent the flipped spelling is the folder's own entry, so a plant there cannot be created at all. A
+// forged answer therefore needs a wrong `folds:false` on a folding volume, which is the JS-vs-OS mapping mismatch bounded above, routed to
+// MISS instead of trusted. A `folds:false` is the direction a REFUSE caller must not trust; a PERMIT caller treats it as the safe side.
 //
-// CACHES MEASURED ANSWERS ONLY, keyed on the exact path — never on `st.dev` (Windows
-// sets this per-directory, so a device-keyed cache would learn from whichever directory
-// probed first and misapply it to every other directory on the drive). A MISS is never
-// cached: its value depends on the CALLER's `foldOnMiss`, so caching one would let the
-// first caller's polarity freeze a wrong answer for the other one, process-wide.
+// CACHES MEASURED ANSWERS ONLY. The key is the exact path, and each entry also records the folder's dev+ino: an entry is reused only while
+// the outer stat still reports that identity, so a folder replaced at the same path re-measures. The device alone is never the key (Windows
+// sets case sensitivity per directory, so a device-keyed cache would learn from whichever directory probed first). A MISS is never cached:
+// its value depends on the CALLER's `foldOnMiss`, so caching one would let the first caller's polarity freeze a wrong answer for the other.
 //
-// SUSPECTED, NOT CONFIRMED, RECORDED WITH ITS POLARITY: a MEASURED answer is never
-// re-probed, so a directory whose case-sensitivity setting is toggled MID-PROCESS keeps
-// its first reading. The direction matters and does not need re-deriving: a stale
-// `folds:true` read by a PERMIT-polarity caller is an exposure in EXACTLY the direction
+// SUSPECTED, NOT CONFIRMED, RECORDED WITH ITS POLARITY: a directory whose case-sensitivity flag is toggled IN PLACE, with its identity
+// unchanged, keeps its first reading (round 7 re-probes on identity change, not on a flag change). The direction matters and does not need
+// re-deriving: a stale `folds:true` read by a PERMIT-polarity caller is an exposure in EXACTLY the direction
 // this unit closed (over-folding admits a case-variant sibling); a stale `folds:false`
 // there is safe (it only ever over-refuses). Both engines in this repo are short-lived
 // CLI processes and this is unreached in practice — recorded as a bound, not fixed.
 function volumeCaseFolds(anchorPhys, foldOnMiss) {
-  if (CASE_FOLD_CACHE.has(anchorPhys)) return CASE_FOLD_CACHE.get(anchorPhys);
   let st;
   try { st = fs.statSync(anchorPhys, { bigint: true }); } catch { return foldOnMiss; } // miss (1)
+  // Identity-keyed (round 7, F3, the twin of config-load's cache): reuse only while the measured folder is the same file.
+  const cached = CASE_FOLD_CACHE.get(anchorPhys);
+  if (cached && cached.dev === st.dev && cached.ino === st.ino) return cached.folds;
   const parent = path.dirname(anchorPhys);
   const flipped = parent === anchorPhys ? null : flipCase(path.basename(anchorPhys)); // miss (2)/(3)/(4)
   if (flipped === null) return foldOnMiss;
   let folds;
   try {
-    const flippedSt = fs.statSync(path.join(parent, flipped), { bigint: true });
-    folds = flippedSt.dev === st.dev && flippedSt.ino === st.ino;
+    // lstat, never stat (round 7, F3): a link at the flipped name is a different entry, so it measures case-SENSITIVE.
+    const flippedLst = fs.lstatSync(path.join(parent, flipped), { bigint: true });
+    folds = !flippedLst.isSymbolicLink() && flippedLst.dev === st.dev && flippedLst.ino === st.ino;
   } catch {
     folds = false; // MEASURED case-sensitive (the flipped spelling is not the same file) — NOT a miss
   }
-  CASE_FOLD_CACHE.set(anchorPhys, folds);
+  CASE_FOLD_CACHE.set(anchorPhys, { folds, dev: st.dev, ino: st.ino });
   return folds;
 }
 // ---------------------------------------------------------------------------
@@ -1896,7 +1893,10 @@ export function restoreFromSnapshot(ref, toPath, opts) {
   // `= {}` only defaults `undefined`, so an explicit null third argument threw on
   // destructuring — the one caller shape that crashed a primitive whose own contract
   // (below) is that it never throws. Normalize first, destructure after.
-  const { snapshotDir = null, src = null, force = false, original = null } = (opts && typeof opts === 'object') ? opts : {};
+  // bank: `(bytes: Buffer, original: string) => id | null`, supplied by the caller. Needed only by a FORCED
+  // overwrite of a populated destination (0ad D); without it that overwrite refuses. The engine stays
+  // built-ins-only (it loads in isolation), so the recovery bin is the caller's to wire.
+  const { snapshotDir = null, src = null, force = false, original = null, bank = null } = (opts && typeof opts === 'object') ? opts : {};
   // A RECOVERY PRIMITIVE MUST NEVER THROW. Every other bad ref returns a fail-closed
   // {ok:false}, but a non-string ref reached path.isAbsolute and threw
   // ERR_INVALID_ARG_TYPE — the one input shape that crashes the caller instead of
@@ -2102,8 +2102,28 @@ export function restoreFromSnapshot(ref, toPath, opts) {
         : `ownership unconfirmed: the store's manifest does not record '${original}' as the source of this blob (sha256 ${expect}) — refused (the manifest is absent, unreadable, or has no matching row)`;
       return { ok: false, verified: false, reason };
     }
+    // (d) 0ad option D — BANK-BEFORE-CLOBBER. A forced publish over a POPULATED destination first banks the
+    // occupant's bytes into the recovery bin, then publishes. Discriminating a recycled inode from a genuinely
+    // modified original is impossible (dev/ino + ctime cannot separate them), so recoverability is guaranteed
+    // for both instead. Structural, not inspectional: between the force refusal above and the return, the
+    // rename below is the ONLY write to toPath (the one other write, the staging copy, lands on tmpPath).
+    // Fail CLOSED: a bank that does not land refuses the restore before any rename, destination untouched.
+    // The bank is the CALLER's (opts.bank). Whatever it is, a bank that is absent, throws, or does not return a
+    // non-empty string refuses here, so the bank cannot be skipped by omitting it.
+    let bankedId = null;
+    if (force && existsPopulated(toPath)) {
+      let occupant = null;
+      try { occupant = fs.readFileSync(toPath); } catch { /* unreadable occupant → no bank → refused below */ }
+      if (occupant !== null && typeof bank === 'function') {
+        try { bankedId = bank(occupant, path.resolve(toPath)); } catch { bankedId = null; }
+      }
+      if (typeof bankedId !== 'string' || bankedId === '') {
+        try { fs.unlinkSync(tmpPath); } catch { /* best effort */ }
+        return { ok: false, verified: false, reason: 'forced restore refused: the destination current contents could not be banked to the recovery bin first, so the overwrite was not made (destination untouched). The caller must supply a bank that returns an id, and the occupant must be readable.' };
+      }
+    }
     fs.renameSync(tmpPath, toPath); // atomic publish — only content-verified, destination-guarded, OWNERSHIP-confirmed bytes land here
-    return { ok: true, sha256: got, verified: true };
+    return bankedId ? { ok: true, sha256: got, verified: true, bankedId } : { ok: true, sha256: got, verified: true };
   } catch (e) {
     // ONLY our own inode. The EEXIST that lands here is precisely the case where the temp path
     // holds somebody ELSE's file — reaping the bare path would delete it while refusing to write it.

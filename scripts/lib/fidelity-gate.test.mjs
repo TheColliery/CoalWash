@@ -1342,3 +1342,118 @@ test('LINE BASIS controls: CRLF and LF blocks are unaffected, and the inventory 
   const doc = `---\n  title: x${CR}  pinned: true\n---\nbody`;
   assert.deepStrictEqual([...frontmatterKeys(doc)], ['title'], 'inventory byte-identical to the pre-fix joined-basis reading');
 });
+
+// Work at each input's own bound: the hand scans must give the regex's answers, and their work must stay linear in the input. The counts
+// are the instrument, never a clock. The regex references are kept here as the reference.
+import * as FGX from './fidelity-gate.mjs';
+
+function lcgSeed(seed) { let x = seed; return () => { x = (Math.imul(x, 1103515245) + 12345) & 0x7fffffff; return x; }; }
+function randomOf(rnd, alphabet, maxLen) {
+  const n = rnd() % (maxLen + 1);
+  let s = '';
+  for (let i = 0; i < n; i++) s += alphabet[rnd() % alphabet.length];
+  return s;
+}
+
+test('the curly-quote bodies match the regex on random lines, and the scan does linear work', () => {
+  const REF = /“([^”\n]+)”/g;
+  const rnd = lcgSeed(7);
+  for (let k = 0; k < 3000; k++) {
+    const s = randomOf(rnd, ['“', '”', 'a', ' ', '\n'], 24);
+    const want = [...s.matchAll(REF)].map((m) => m[1]);
+    assert.deepStrictEqual(FGX.curlyQuoteBodies(s), want, `input ${JSON.stringify(s)}`);
+  }
+  const big = '“'.repeat(200000);
+  const c = { steps: 0 };
+  FGX.curlyQuoteBodies(big, c);
+  assert.ok(c.steps <= 4 * big.length, `linear work: ${c.steps} steps for ${big.length} characters`);
+});
+
+test('the trailing-zero count matches the regex, and the scan does linear work', () => {
+  const rnd = lcgSeed(11);
+  const cases = ['', '0', '00', '100', '1000', '0001', '7', '1234500'];
+  for (let k = 0; k < 2000; k++) cases.push(randomOf(rnd, ['0', '1', '5'], 12));
+  for (const s of cases) assert.strictEqual(FGX.trailingZeros(s), /0*$/.exec(s)[0].length, `input ${JSON.stringify(s)}`);
+  const big = '0'.repeat(200000) + '1';
+  const c = { steps: 0 };
+  FGX.trailingZeros(big, c);
+  assert.ok(c.steps <= 2 * big.length, `linear work: ${c.steps} steps for ${big.length} characters`);
+});
+
+test('the claim-marker scan looks up each line once, however many markers the line holds', () => {
+  const c = { lineScans: 0 };
+  FGX.evidenceAnchors('proven '.repeat(50000), c);
+  assert.strictEqual(c.lineScans, 1, `line lookups: ${c.lineScans}`);
+});
+
+test('a checked number list of 300000 numbers completes without a spread-argument error', () => {
+  const nums = Array(300000).fill('12').join(' ');
+  assert.doesNotThrow(() => FGX.checkFidelity(nums, nums));
+});
+
+test('the version, link and bare-URL lists complete on 300000 items each', () => {
+  const v = Array(300000).fill('v1.2').join(' ');
+  const u = Array(300000).fill('http://a.b').join(' ');
+  const a = Array(290000).fill('<http://a.b>').join(' ');
+  for (const t of [v, u, a]) assert.doesNotThrow(() => FGX.inventory(t));
+});
+
+test('the claim-marker scan reads each marker on its own line, the last line with no newline included', () => {
+  const c = { lineScans: 0 };
+  const got = FGX.evidenceAnchors('proven #11 proven #12\nno marker #13\nverified #14 proven #15', c);
+  assert.deepStrictEqual([...got.keys()].sort(), ['#11', '#12', '#14', '#15']);
+  assert.strictEqual(c.lineScans, 2);
+});
+
+test('the gate reaches the hand scans, so a regex cannot come back at the call site', () => {
+  const h = FGX.__testHooks;
+  h.steps = 0; FGX.checkFidelity('“x', '“x'); assert.ok(h.steps > 0, 'curly scan');
+  h.steps = 0; FGX.checkFidelity('1000', '100'); assert.ok(h.steps > 0, 'trailing zeros');
+});
+
+// ── fire 619: the grouped survivor search (roundedSurvivor, #36 note) ───────
+// The reference below is the pre-619 loop: first qualifying survivor of the
+// same kind in insertion order. The differential holds the grouped search to
+// it on mixed precision, percent and plain, with ties.
+import { roundedSurvivor as rsv619, parseSurvivorCands as psc619, parseNumToken as pnt619 } from './fidelity-gate.mjs';
+
+function refSurvivor619(orig, nextTokens) {
+  const o = pnt619(orig);
+  if ((o.kind !== 'percent' && o.kind !== 'plain') || o.sig < 2) return null;
+  for (const tok of nextTokens) {
+    const c = pnt619(tok);
+    if (c.kind !== o.kind) continue;
+    if (!(c.ulp > o.ulp)) continue;
+    if (Math.abs(o.value - c.value) < c.ulp) return tok;
+  }
+  return null;
+}
+
+test('fire 619 differential: roundedSurvivor equals the insertion-order loop over mixed precision, percent and plain, with ties', () => {
+  const pool = ['12', '12.3', '12.30', '12.34', '12.345', '1.2k', '1.23k', '12%', '12.3%', '12.34%', '1200', '1.2', '0.5', '2', '2.5',
+    '3.14', '3.1', '43k', '44k', '44.2k', '12.35', '1.25k', '125', '130', '100', '1000', '0.01', '0.010', '7.25%', '7%', '7.3%', '7.30%', '2.50', '2.55', '1.5'];
+  let seed = 619;
+  const rnd = () => { seed = (Math.imul(seed, 1103515245) + 12345) | 0; return (seed >>> 8) / 16777216; };
+  const pick = (xs) => xs[Math.floor(rnd() * xs.length)];
+  for (let round = 0; round < 300; round++) {
+    const nextTokens = Array.from({ length: 1 + Math.floor(rnd() * 60) }, () => pick(pool));
+    const byKind = psc619(nextTokens);
+    for (const orig of pool) {
+      assert.strictEqual(rsv619(orig, byKind), refSurvivor619(orig, nextTokens), `round ${round} orig=${orig} next=${JSON.stringify(nextTokens)}`);
+    }
+  }
+});
+
+test('fire 619 counted: a drop visits a bounded number of candidates, the same at 1000 survivors and at 100000', () => {
+  // integers that are not multiples of ten: all one ulp group (1), so only that group's three buckets around 2.5 are looked in
+  const surv = (n) => { const out = []; for (let v = 1; out.length < n; v++) if (v % 10 !== 0) out.push(String(v)); return out; };
+  const small = psc619(surv(1000));
+  const big = psc619(surv(100000));
+  const cs = { visits: 0 };
+  const cb = { visits: 0 };
+  assert.strictEqual(rsv619('2.5', small, cs), '2');
+  assert.strictEqual(rsv619('2.5', big, cb), '2');
+  assert.ok(cb.visits > 0, 'the bucket walk is wired: the counter moved');
+  assert.ok(cb.visits <= 3, `visits ${cb.visits}: only the three buckets around 2.5 are examined`);
+  assert.strictEqual(cb.visits, cs.visits, 'the survivors that are far away never cost a visit');
+});

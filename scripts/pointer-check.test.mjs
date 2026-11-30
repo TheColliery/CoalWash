@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import path from 'node:path';
-import { pointerCandidates, checkPointers, looksPathShaped, deriveIgnoredRoots, PENDING_POINTERS } from './pointer-check.mjs';
+import { pointerCandidates, checkPointers, looksPathShaped, deriveIgnoredRoots, PENDING_POINTERS, classifyCheckIgnoreResult } from './pointer-check.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { gitEnv } from './lib/git-env.mjs';
+import { removeTree } from './lib/test-plan.mjs';
 
 // FIXTURES ARE INPUT, NOT CLAIMS. Every backticked path below is DATA this test feeds
 // the gate, never a statement this repo makes about its own tree. They keep their
@@ -315,13 +316,16 @@ test('SHAPE-079 residue: an extensionless real path is DISCOVERY-excluded, never
 
 function gitFixture(gitignoreText) {
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cw-079-')));
-  const r = spawnSync('git', ['init', '-q', '-b', 'main', '.'], { cwd: dir, encoding: 'utf8', env: gitEnv(path.dirname(dir)) });
+  const r = spawnSync('git', ['init', '-q', '-b', 'main', '.'], { cwd: dir, encoding: 'utf8', env: gitEnv(path.dirname(dir)), timeout: 30000 });
   if (r.error || r.status !== 0) {
     // INSPECT F3 — the dir exists BEFORE git is probed, and on this path the caller gets
     // null, so its own finally{} holds no handle to remove. Leaving it re-opens board
     // #107's litter class on the one path nobody here runs (git is present on this box).
     // Cleaned HERE because this is the only scope that still has the name.
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTree(dir);
+    // CWK2-062 B (L167-1): a git init killed by its 30 s clock is a FAILURE, not an absent
+    // git. Throw before the null/skip path so the caller cannot t.skip it as 'git unavailable'.
+    if (r.error?.code === 'ETIMEDOUT') throw new Error('git init hit its spawn clock (ETIMEDOUT) in the fixture; the fixture dir was removed');
     return null; // git unavailable — caller SKIPs visibly
   }
   fs.writeFileSync(path.join(dir, '.gitignore'), gitignoreText);
@@ -331,8 +335,10 @@ const runner = (dir) => (names) => {
   // Same scrub as gitFixture above, same reason: an inherited GIT_DIR makes this
   // answer for the caller's repository rather than the fixture's.
   const ci = spawnSync('git', ['check-ignore', '-v', '--stdin'],
-    { cwd: dir, encoding: 'utf8', env: gitEnv(path.dirname(dir)), input: names.map((n) => n + "/").join('\n') + '\n' });
-  return ci.error ? '' : ci.stdout;
+    { cwd: dir, encoding: 'utf8', env: gitEnv(path.dirname(dir)), timeout: 30000, input: names.map((n) => n + "/").join('\n') + '\n' });
+  // A spawn error (a timeout included) is a FAILURE of the fixture, never an empty ignore set: '' would read as "nothing ignored".
+  if (ci.error) throw new Error(`git check-ignore did not answer: ${ci.error.code}`);
+  return ci.stdout;
 };
 
 test('DERIVE-079: the ignore set is EXISTENCE-INDEPENDENT — an absent gitignored root is still found', (t) => {
@@ -347,7 +353,7 @@ test('DERIVE-079: the ignore set is EXISTENCE-INDEPENDENT — an absent gitignor
     });
     assert.deepStrictEqual([...ign.ignored], ['throwaway-build'],
       'a disk-derived probe reads ZERO here, which is the defect CWK-079 removes');
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { removeTree(dir); }
 });
 
 test('DERIVE-079: a CRLF .gitignore\'s blank line must not ignore EVERYTHING (the exemplar\'s shape does)', (t) => {
@@ -361,7 +367,7 @@ test('DERIVE-079: a CRLF .gitignore\'s blank line must not ignore EVERYTHING (th
     assert.ok(ign.ignored.has('docs'), 'the REAL pattern must still match');
     assert.ok(!ign.ignored.has('zzz'), 'an unrelated root must NOT be ignored by a blank CRLF line');
     assert.strictEqual(ign.artefacts.length, 1, "the dropped row is REPORTED, never silently swallowed");
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { removeTree(dir); }
 });
 
 test('DERIVE-079: agent homes are held out BEFORE the probe, and counted separately', () => {
@@ -416,5 +422,112 @@ test('NON-LOCAL-079: an extensionless citation under a gitignored root is checke
       'plant A was never exempt from the CHECK — only from discovering its own root');
     assert.ok(both.some((m) => m.includes('throwaway-build/readme.md') && /gitignored/.test(m)),
       'plant B, the citation that armed the root, must FAIL too');
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { removeTree(dir); }
+});
+
+// ---------------------------------------------------------------- CHECK-IGNORE CLASSIFIER (CWK2-060)
+// A pipe error is keyed on error.code (EPIPE on POSIX, EOF on Windows), never on error.message.
+// STATUS FIRST (CWK2-060 shape, conformed to CoalFace 888fa04): a null status is the spawn failure; an integer
+// status other than 0 or 1 is git's own answer whatever error sits beside it; 0 or 1 with an error is a partial
+// answer (the stdin write may have failed); 0 or 1 alone is clean. Every pairing stays fail-closed.
+const spawnError = (code, message) => Object.assign(new Error(message), { code });
+const PIPE_MESSAGE = 'write EPIPE';
+
+test('CWK2-060: a pipe error beside git exit 128 names the EXIT, not a spawn failure (EPIPE)', () => {
+  const r = classifyCheckIgnoreResult({ error: spawnError('EPIPE', PIPE_MESSAGE), status: 128,
+    stderr: 'fatal: this operation must be run in a work tree\n', stdout: '' });
+  assert.deepStrictEqual(r, { ok: false, failure: 'exited 128 — fatal: this operation must be run in a work tree' });
+});
+
+test('CWK2-060: a pipe error beside git exit 128 names the EXIT, not a spawn failure (EOF, Windows)', () => {
+  const r = classifyCheckIgnoreResult({ error: spawnError('EOF', 'spawnSync git EOF'), status: 128,
+    stderr: 'fatal: this operation must be run in a work tree\n', stdout: '' });
+  assert.deepStrictEqual(r, { ok: false, failure: 'exited 128 — fatal: this operation must be run in a work tree' });
+});
+
+test('CWK2-060: a pipe error with no stderr names the status with no dangling separator', () => {
+  const r = classifyCheckIgnoreResult({ error: spawnError('EOF', 'spawnSync git EOF'), status: 128, stderr: '', stdout: '' });
+  assert.deepStrictEqual(r, { ok: false, failure: 'exited 128' });
+});
+
+test('CWK2-060 PARTIAL: a pipe error beside exit 0 or 1 is a partial answer, never "failed to spawn" and never clean (EPIPE)', () => {
+  for (const status of [0, 1]) {
+    const r = classifyCheckIgnoreResult({ error: spawnError('EPIPE', PIPE_MESSAGE), status, stderr: '', stdout: '' });
+    assert.deepStrictEqual(r, { ok: false, failure: `exited ${status} but the stdin write failed (${PIPE_MESSAGE}) — the answer may be partial` }, `status ${status}`);
+  }
+});
+
+test('CWK2-060 PARTIAL: a pipe error beside exit 0 or 1 is a partial answer (EOF, Windows)', () => {
+  for (const status of [0, 1]) {
+    const r = classifyCheckIgnoreResult({ error: spawnError('EOF', 'spawnSync git EOF'), status, stderr: '', stdout: '' });
+    assert.deepStrictEqual(r, { ok: false, failure: `exited ${status} but the stdin write failed (spawnSync git EOF) — the answer may be partial` }, `status ${status}`);
+  }
+});
+
+test('CWK2-060 STATUS FIRST: a null status with a pipe error and a signal names the spawn failure and the signal', () => {
+  const r = classifyCheckIgnoreResult({ error: spawnError('EPIPE', PIPE_MESSAGE), signal: 'SIGPIPE', status: null, stderr: '', stdout: '' });
+  assert.deepStrictEqual(r, { ok: false, failure: `failed to spawn (signal SIGPIPE): ${PIPE_MESSAGE}` });
+});
+
+test('CWK2-060 STATUS FIRST: a null status with no error and no signal names the unrecognized shape', () => {
+  const r = classifyCheckIgnoreResult({ status: null, stderr: '', stdout: '' });
+  assert.deepStrictEqual(r, { ok: false, failure: 'failed to spawn: no status and no error (unrecognized shape)' });
+});
+
+test('CWK2-060 STATUS FIRST: an undefined status with a signal and no error names the signal and the unrecognized shape', () => {
+  const r = classifyCheckIgnoreResult({ signal: 'SIGTERM', stderr: '', stdout: '' });
+  assert.deepStrictEqual(r, { ok: false, failure: 'failed to spawn (signal SIGTERM): no status and no error (unrecognized shape)' });
+});
+
+test('CWK2-060 FAIL-CLOSED: a pipe error beside no integer status stays "failed to spawn"', () => {
+  const r = classifyCheckIgnoreResult({ error: spawnError('EPIPE', PIPE_MESSAGE), status: null, stderr: '', stdout: '' });
+  assert.deepStrictEqual(r, { ok: false, failure: `failed to spawn: ${PIPE_MESSAGE}` });
+});
+
+test('CWK2-060 STATUS FIRST: a non-pipe spawn error (ENOENT) beside exit 128 names git\'s exit, status first (changed: was "failed to spawn")', () => {
+  const r = classifyCheckIgnoreResult({ error: spawnError('ENOENT', 'spawnSync git ENOENT'), status: 128,
+    stderr: 'fatal: stale', stdout: '' });
+  assert.deepStrictEqual(r, { ok: false, failure: 'exited 128 — fatal: stale' });
+});
+
+test('CWK2-061 (rewritten): an error beside exit 0 or 1 is never clean, whatever its code (a non-pipe code with a pipe message)', () => {
+  for (const status of [0, 1]) {
+    const r = classifyCheckIgnoreResult({ error: spawnError('ENOENT', 'write EPIPE'), status, stderr: '', stdout: '' });
+    assert.strictEqual(r.ok, false, `status ${status} must not read clean`);
+    assert.match(r.failure, /the answer may be partial$/, `status ${status}: ${r.failure}`);
+    assert.ok(!/failed to spawn/.test(r.failure), `status ${status} is an answer that may be partial, not a spawn failure: ${r.failure}`);
+  }
+});
+
+test('CWK2-060: an exit 128 with no spawn error names the exit and its first stderr line (unchanged)', () => {
+  const r = classifyCheckIgnoreResult({ status: 128, stderr: 'fatal: boom\nmore\n', stdout: '' });
+  assert.deepStrictEqual(r, { ok: false, failure: 'exited 128 — fatal: boom' });
+});
+
+test('CWK2-060: exit 0 and exit 1 are answers, and the stdout comes back (unchanged)', () => {
+  assert.deepStrictEqual(classifyCheckIgnoreResult({ status: 0, stdout: 'x\n', stderr: '' }), { ok: true, stdout: 'x\n' });
+  assert.deepStrictEqual(classifyCheckIgnoreResult({ status: 1, stdout: '', stderr: '' }), { ok: true, stdout: '' });
+});
+
+test('CWK2-060 REAL GIT: a core.bare repository fed input past the pipe buffer names git\'s exit, with no fake error', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-check-ignore-bare-'));
+  t.after(() => removeTree(dir));
+  const env = gitEnv(path.dirname(dir));
+  const init = spawnSync('git', ['init', '-q'], { cwd: dir, encoding: 'utf8', env, timeout: 30000 });
+  // CWK2-062 B (L167-1): a timed-out init is a failure, never the 'git unavailable' skip below.
+  if (init.error?.code === 'ETIMEDOUT') assert.fail('git init hit its spawn clock (ETIMEDOUT) — a killed clock is not an absent git');
+  if (init.error || init.status !== 0) return t.skip('git unavailable');
+  const bare = spawnSync('git', ['config', 'core.bare', 'true'], { cwd: dir, encoding: 'utf8', env, timeout: 30000 });
+  assert.strictEqual(bare.status, 0, 'precondition: the fixture repository is made bare');
+  // ~114 KB of names: far past the pipe buffer, so git refuses (128) before it reads stdin and the write fails.
+  const names = Array.from({ length: 2000 }, (_, i) => `throwaway-build-${i}-padding-padding-x`);
+  const ci = spawnSync('git', ['check-ignore', '-v', '--stdin'],
+    { cwd: dir, encoding: 'utf8', env, timeout: 30000, input: names.map((n) => n + '/').join('\n') + '\n' });
+  assert.strictEqual(ci.status, 128, 'precondition: git refuses a core.bare repository with exit 128');
+  if (!ci.error) return t.skip('the pipe race did not reproduce on this host (no spawn error beside 128)');
+  assert.ok(['EPIPE', 'EOF'].includes(ci.error.code), `the spawn error must be the pipe race, got code ${ci.error.code}`);
+  const r = classifyCheckIgnoreResult(ci);
+  assert.strictEqual(r.ok, false);
+  assert.match(r.failure, /^exited 128 — /, `the exit must be named, got: ${r.failure}`);
+  assert.ok(!/failed to spawn/.test(r.failure), `a git refusal is not a spawn failure, got: ${r.failure}`);
 });

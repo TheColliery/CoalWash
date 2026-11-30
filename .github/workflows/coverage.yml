@@ -26,8 +26,10 @@ name: Coverage
 # PRIOR report standing (stale, never corrupt), the same class as codeql.yml. The
 # comparison baseline comes from the push-to-main run, so both triggers are needed.
 #
-# Every step is gated on scripts/test.mjs existing (same gate as ci.yml's Test step): a bare
-# "Use this template" click has no scripts/ yet, and this job then skips cleanly, never red.
+# Every step after the checkout is gated on scripts/test.mjs existing (the gate this template's ci.yml Test step uses; a room whose
+# ci.yml gates differently keeps the two in step; the
+# checkout is not, it is cheap and the gate reads the tree): a bare "Use this template" click has no scripts/ yet,
+# and this job then skips cleanly, never red.
 
 on:
   push:
@@ -58,7 +60,7 @@ jobs:
           persist-credentials: false # CWK-154 (2): this job reads, tests and uploads a report through the action's own token; it pushes nothing
       - name: Set up Node (skips cleanly until scripts/test.mjs exists)
         if: hashFiles('scripts/test.mjs') != ''
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
       - name: Run tests with coverage (skips cleanly until scripts/test.mjs exists)

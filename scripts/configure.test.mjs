@@ -16,7 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CONFIG_SCHEMA } from './lib/config-schema.mjs';
 import { flattenSchema, setPath, parseValue, firstWriteTarget } from './configure.mjs';
 
@@ -429,6 +429,19 @@ test('F-R32-3: --global IS honoured, so the warning fires on the PROJECT path on
   assert.match(r.stdout, /Successfully updated configuration/);
 });
 
+// A value the hint prints is printed only when a shell reads it as one plain word; otherwise the hint names the value above.
+test('a value a shell would read is not printed in the --global hint', (t) => {
+  const sb = sandbox(t);
+  const dest = path.join(sb.home, 'x$(touch PWNED)');
+  const r = run(sb, ['--estate.archiveDir', dest]);
+  assert.strictEqual(r.status, 0, r.stderr);
+  const out = r.stdout + r.stderr;
+  const hint = out.split('\n').find((l) => l.includes('node scripts/configure.mjs --global --estate.archiveDir'));
+  assert.ok(hint, out);
+  assert.ok(!hint.includes('$(touch'), 'the hint prints no value a shell would read: ' + hint);
+  assert.ok(hint.includes('<the value above>'), 'the hint points at the value above instead: ' + hint);
+});
+
 // CWK-137 D3: `estate.archiveDir` is read from the GLOBAL layer only, so a PROJECT write of it is ignored by every reader. The
 // F-R32-3 machinery above already notices (it compares the written value with the loader's own merged read); what it said
 // about WHY was the consent-clamp story ("safer-value-wins"), which is false for this key: nothing here is safer or weaker, the
@@ -559,6 +572,74 @@ test('CWK-137: a project config write whose directory links OUTSIDE the project 
   assert.strictEqual(sha(path.join(outside, 'keep.txt')), before);
 });
 
+// CWK2-048: the project write refuses a link on the way WHEREVER it points. `.claude` is a junction to a folder INSIDE the
+// project (fire 77 leg E: the old write landed at proj/inner/coal/coalwash.json); now the run is refused and nothing is made there.
+test('CWK2-048: a project config write whose `.claude` links to a folder INSIDE the project is REFUSED, and nothing is made in that folder', (t) => {
+  const sb = sandbox(t);
+  const inner = path.join(sb.proj, 'inner');
+  fs.mkdirSync(inner);
+  try {
+    fs.symlinkSync(inner, path.join(sb.proj, '.claude'), process.platform === 'win32' ? 'junction' : 'dir');
+  } catch (e) {
+    return t.skip(`cannot create a directory link on this host (${e.code || e.message})`);
+  }
+  const r = run(sb, ['--language', 'en']);
+  assert.strictEqual(r.status, 1, `exit ${r.status}: ${r.stdout}${r.stderr}`);
+  assert.match(r.stderr, /\[refused\]/, 'the refusal is loud');
+  assert.match(r.stderr, /nothing was written/);
+  // L83-1: the advice names the FOLDER the walk refused, never the config file (an honest dotfile-layout user must be told what to fix)
+  assert.ok(r.stderr.includes(`Replace the link or file at ${path.join(sb.proj, '.claude')} with a real folder`), `the advice names the folder: ${r.stderr}`);
+  assert.doesNotMatch(r.stderr, /Replace it with a regular file/, 'and does not send the user to the config file');
+  assert.deepStrictEqual(fs.readdirSync(inner), [], 'no `coal` folder and no config appear in the folder the link names');
+});
+
+// R86-1 (RE-INSPECT 86): EVERY refusal whose cause is a FOLDER on the way names that folder, with advice true for its cause.
+// C1: `.claude` a link that resolves OUTSIDE the project (refused by the containment check, before the walk). C7: `.claude` a
+// dangling link. MK: `.claude` a real folder that an ACL forbids adding a subfolder to (Windows icacls, probed, visible skip).
+function cfgFolderLeg(t, plant) {
+  const sb = sandbox(t);
+  const outside = path.join(sb.root, 'outside');
+  fs.mkdirSync(outside);
+  try { plant(sb, outside); } catch (e) { return t.skip(`cannot create a directory link on this host (${e.code || e.message})`); }
+  return { sb, outside };
+}
+test('R86-1: a project config write whose `.claude` links OUTSIDE the project names that link in the advice, and nothing lands outside', (t) => {
+  const leg = cfgFolderLeg(t, (sb, outside) => fs.symlinkSync(outside, path.join(sb.proj, '.claude'), process.platform === 'win32' ? 'junction' : 'dir'));
+  if (!leg) return;
+  const r = run(leg.sb, ['--language', 'en']);
+  assert.strictEqual(r.status, 1, `exit ${r.status}: ${r.stdout}${r.stderr}`);
+  assert.ok(r.stderr.includes(`Replace the link or file at ${path.join(leg.sb.proj, '.claude')} with a real folder`), `the advice names the link: ${r.stderr}`);
+  assert.doesNotMatch(r.stderr, /Replace it with a regular file/);
+  assert.deepStrictEqual(fs.readdirSync(leg.outside), [], 'nothing lands in the folder the link names');
+});
+test('R86-1: a project config write whose `.claude` is a DANGLING link names that link in the advice', (t) => {
+  const leg = cfgFolderLeg(t, (sb) => { const g = path.join(sb.root, 'gone'); fs.mkdirSync(g); fs.symlinkSync(g, path.join(sb.proj, '.claude'), process.platform === 'win32' ? 'junction' : 'dir'); fs.rmdirSync(g); });
+  if (!leg) return;
+  const r = run(leg.sb, ['--language', 'en']);
+  assert.strictEqual(r.status, 1, `exit ${r.status}: ${r.stdout}${r.stderr}`);
+  assert.ok(r.stderr.includes(`Replace the link or file at ${path.join(leg.sb.proj, '.claude')} with a real folder`), `the advice names the link: ${r.stderr}`);
+  assert.doesNotMatch(r.stderr, /Replace it with a regular file/);
+});
+test('R86-1: a folder CoalWash cannot make on the way (an ACL denies adding a subfolder) is named with permission advice, never link advice', (t) => {
+  const sb = sandbox(t);
+  const claude = path.join(sb.proj, '.claude');
+  fs.mkdirSync(claude);
+  const user = process.env.USERNAME || 'nobody';
+  const deny = spawnSync('icacls', [claude, '/deny', `${user}:(AD)`], { encoding: 'utf8', timeout: 20000 });
+  if (deny.status !== 0) return t.skip(`icacls cannot set a deny here (${deny.error ? deny.error.code : deny.status})`);
+  try {
+    let effective = false;
+    try { fs.mkdirSync(path.join(claude, 'probe')); fs.rmdirSync(path.join(claude, 'probe')); } catch (e) { effective = e.code === 'EPERM' || e.code === 'EACCES'; }
+    if (!effective) return t.skip('the deny does not stop this account making a subfolder (an administrator token)');
+    const r = run(sb, ['--language', 'en']);
+    assert.strictEqual(r.status, 1, `exit ${r.status}: ${r.stdout}${r.stderr}`);
+    assert.ok(r.stderr.includes(`Check that ${path.join(claude, 'coal')} can be made`), `the advice names the folder and the permission cause: ${r.stderr}`);
+    assert.doesNotMatch(r.stderr, /Replace it with a regular file|Replace the link/);
+  } finally {
+    spawnSync('icacls', [claude, '/remove:d', user], { timeout: 20000 });
+  }
+});
+
 // CWK-120 ride-along (a), UMB-174: a parsed body that is not a plain object is never accepted as the config.
 // The old `parseJsonc(raw) || {}` turned a FALSY body (null, 0, false, "") into an EMPTY config, so a write landed
 // on {} over a file that held something the tool did not understand; the truthy shapes ([], "x", 42) were already
@@ -588,3 +669,118 @@ test('UMB-174: a UTF-8 BOM before a valid object still PARSES, and the write kee
   assert.strictEqual(after.updateCheckDays, 9, 'the key the BOM-prefixed file held survives the write');
   assert.strictEqual(after.language, 'en');
 });
+
+// T-29LD-4: the write target is decided by the read's own outcome, never by an existence check made before it. The project has
+// only `.agents`, so the loader's first candidate (`.claude/coal/coalwash.json`) differs from the first-write target
+// (`.agents/coal/coalwash.json`). A preload creates the first candidate inside the run; the edit must land where the loader
+// reads, or the run must say it did not.
+function seamRun(sb, args, body) {
+  const preload = path.join(sb.root, 'seam.mjs');
+  fs.writeFileSync(preload, ["import fs from 'node:fs';", "import path from 'node:path';", 'const first = process.env.CW877_FIRST;',
+    "const plant = () => { fs.mkdirSync(path.dirname(first), { recursive: true }); fs.writeFileSync(first, JSON.stringify({ language: 'th' })); };",
+    body, ''].join('\n'), 'utf8');
+  return spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, CONFIGURE, ...args], {
+    cwd: sb.proj,
+    encoding: 'utf8',
+    env: { ...process.env, HOME: sb.home, USERPROFILE: sb.home, TEMP: sb.root, TMP: sb.root, TMPDIR: sb.root, CLAUDE_CONFIG_DIR: '', CW877_FIRST: projCfg(sb) },
+    timeout: 20000,
+  });
+}
+const loaderReads = (sb) => {
+  for (const p of [projCfg(sb), path.join(sb.proj, '.agents', 'coal', 'coalwash.json')]) if (fs.existsSync(p)) return JSON.parse(fs.readFileSync(p, 'utf8'));
+  return null;
+};
+
+test('T-29LD-4 (A): a config created at the loader\'s first candidate after an existence check still receives the edit', (t) => {
+  const sb = sandbox(t);
+  fs.mkdirSync(path.join(sb.proj, '.agents'), { recursive: true });
+  // Fires right after the run has looked for the `.agents` folder to pick its first-write target: the first candidate appears
+  // between that choice and the write (planting it earlier would also make `.claude`, and the choice would follow it).
+  const r = seamRun(sb, ['--quickVsFull', 'full'], [
+    "const agents = path.join(path.dirname(path.dirname(path.dirname(first))), '.agents');",
+    'const orig = fs.existsSync; let fired = false;',
+    'fs.existsSync = function (p) { const v = orig.call(fs, p); if (!fired && v && String(p) === agents) { fired = true; plant(); } return v; };',
+  ].join('\n'));
+  assert.ok(fs.existsSync(projCfg(sb)), 'the seam fired: ' + r.stderr);
+  const read = loaderReads(sb);
+  if (r.status === 0) assert.strictEqual(read && read.quickVsFull, 'full', 'a run that reports success put the edit where the loader reads: ' + r.stdout + r.stderr);
+  else {
+    assert.doesNotMatch(r.stdout, /Successfully updated/, 'a refusal never reports success');
+    assert.ok(!fs.existsSync(path.join(sb.proj, '.agents', 'coal', 'coalwash.json')), 'a refusal wrote nothing at the first-write target');
+  }
+});
+
+test('T-29LD-4 (B): a config created at the loader\'s first candidate while the run writes is reported, never a silent success', (t) => {
+  const sb = sandbox(t);
+  fs.mkdirSync(path.join(sb.proj, '.agents'), { recursive: true });
+  // Fires on the first folder made under .agents (the write's own parent folder): the first candidate appears mid-write.
+  const r = seamRun(sb, ['--quickVsFull', 'full'], [
+    'const orig = fs.mkdirSync; let fired = false;',
+    "fs.mkdirSync = function (p, ...rest) { const v = orig.call(fs, p, ...rest); if (!fired && String(p).includes('.agents')) { fired = true; plant(); } return v; };",
+  ].join('\n'));
+  const read = loaderReads(sb);
+  if (read && read.quickVsFull === 'full') return; // the edit is where the loader reads
+  assert.notStrictEqual(r.status, 0, 'the run does not exit 0 when its edit is not where the loader reads: ' + r.stdout + r.stderr);
+  assert.doesNotMatch(r.stdout, /Successfully updated/, 'and never says it succeeded');
+});
+
+// T-RD-CFGTEST (29mm item R, inspect-906 §5 D1): `configure.mjs`'s refusal of a config that EXISTS but cannot be read (its
+// `readErr` guard) as a seam leg, project and --global: every read-open of the config throws EPERM inside the run, which must exit 1,
+// print the refusal naming the file and the code, and leave the file byte for byte unchanged. The ACL leg is F-R32-2 above.
+for (const scope of ['project', 'global']) {
+  test(`T-RD-CFGTEST: a ${scope} config whose read fails EPERM is refused by name, exit 1, the file unchanged`, (t) => {
+    const sb = sandbox(t);
+    const cfg = scope === 'global' ? path.join(sb.home, '.claude', '.coalwash.json') : projCfg(sb);
+    fs.mkdirSync(path.dirname(cfg), { recursive: true });
+    const original = JSON.stringify({ fileMaxSizeKb: 40, language: 'th', quickVsFull: 'full' }, null, 2) + '\n';
+    fs.writeFileSync(cfg, original);
+    const preload = path.join(sb.root, 'rd-seam.mjs');
+    fs.writeFileSync(preload, [
+      "import fs from 'node:fs';",
+      "import path from 'node:path';",
+      'const target = path.resolve(process.env.CW_RD_TARGET);',
+      'const realOpen = fs.openSync;',
+      'fs.openSync = function (p, flags, ...rest) {',
+      "  if (path.resolve(String(p)) === target && (typeof flags === 'number' ? (flags & 3) === 0 : (flags === undefined || flags === 'r'))) {",
+      "    const e = new Error('EPERM: operation not permitted, open ' + p); e.code = 'EPERM'; throw e;",
+      '  }',
+      '  return realOpen.call(fs, p, flags, ...rest);',
+      '};',
+      '',
+    ].join('\n'), 'utf8');
+    const args = scope === 'global' ? ['--global', '--updateCheckDays', '30'] : ['--updateCheckDays', '30'];
+    const r = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, CONFIGURE, ...args], {
+      cwd: sb.proj,
+      encoding: 'utf8',
+      env: { ...process.env, HOME: sb.home, USERPROFILE: sb.home, TEMP: sb.root, TMP: sb.root, TMPDIR: sb.root, CLAUDE_CONFIG_DIR: '', CW_RD_TARGET: cfg },
+      timeout: 20000,
+    });
+    assert.strictEqual(r.status, 1, 'the run exits 1: ' + r.stdout + r.stderr);
+    assert.ok(r.stderr.includes('exists but could not be read (EPERM)') && r.stderr.includes('Nothing was written'), 'the refusal names the code and says nothing was written: ' + r.stderr);
+    assert.ok(r.stderr.includes(path.basename(cfg)), 'the refusal names the file: ' + r.stderr);
+    assert.doesNotMatch(r.stdout, /Successfully updated/);
+    assert.strictEqual(fs.readFileSync(cfg, 'utf8'), original, 'the config is byte for byte unchanged');
+  });
+}
+
+// Z, T-RD-0444 (29mm item Z): a read-only config (no write bit; on Windows the read-only attribute) is refused by name, exit 1, the
+// file and its mode kept, never chmodded and never replaced, project and --global. Asserted on the mode, never on EACCES.
+for (const scope of ['project', 'global']) {
+  test(`T-RD-0444: a read-only ${scope} config is refused by name, exit 1, the file and its mode unchanged`, (t) => {
+    const sb = sandbox(t);
+    const cfg = scope === 'global' ? path.join(sb.home, '.claude', '.coalwash.json') : projCfg(sb);
+    fs.mkdirSync(path.dirname(cfg), { recursive: true });
+    const original = JSON.stringify({ language: 'th' }, null, 2) + '\n';
+    fs.writeFileSync(cfg, original);
+    fs.chmodSync(cfg, 0o444);
+    t.after(() => { try { fs.chmodSync(cfg, 0o644); } catch { /* gone */ } });
+    const mode = fs.statSync(cfg).mode & 0o777;
+    assert.strictEqual(mode & 0o222, 0, 'the fixture has no write bit');
+    const r = run(sb, scope === 'global' ? ['--global', '--updateCheckDays', '30'] : ['--updateCheckDays', '30']);
+    assert.strictEqual(r.status, 1, r.stdout + r.stderr);
+    assert.ok(/read-only/.test(r.stderr) && /nothing was written/.test(r.stderr) && r.stderr.includes(path.basename(cfg)), 'the refusal names the file and says read-only, nothing written: ' + r.stderr);
+    assert.match(r.stderr, /make the file writable/i, 'file advice, not folder advice');
+    assert.strictEqual(fs.readFileSync(cfg, 'utf8'), original, 'the config is unchanged');
+    assert.strictEqual(fs.statSync(cfg).mode & 0o777, mode, 'its mode is kept');
+  });
+}

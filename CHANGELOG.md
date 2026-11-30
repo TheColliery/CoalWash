@@ -2,6 +2,689 @@
 
 All notable changes to CoalWash are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/) (the version lives in `.claude-plugin/plugin.json`).
 
+## [1.19.12] - 2026-11-27
+
+Every folder listing is held to the folder its act needs
+
+### Fixed
+
+- A folder walk or listing could act outside the folder it was meant to act in. It took its root from a folder it had listed, or held its entries to a wider folder than its act needed (a whole slug folder, the project root, the Claude base), so one folder or entry swapped for a link could make it read, index, print the name of, archive, rewrite or delete a file outside that folder: the estate archive could delete another project's live transcript or the live `memory/MEMORY.md`, and RE-TIER could rewrite a file outside the project. Every listing that acts on a listed name now holds that name to the deepest folder its act reads, writes or deletes in. That folder is joined by name from a root the caller trusts (the project root, the Claude base, or the archive root from the global config) and is never resolved itself; only the entry is resolved, and an entry that does not resolve inside that folder is refused before the act, except through the case-sensitivity limits in `SECURITY.md`, Known limits. Test: `scripts/lib/root-table.test.mjs`, `scripts/lib/listing-class.test.mjs` and `scripts/lib/estate-walks.test.mjs` (one test per listing, each with a link in place of the folder or entry, skipped visibly where no link can be made).
+- On a case-sensitive folder, a path whose name differed from the held folder's only by case (`proj` and `PROJ`) passed the containment check as inside, because the check folded case by platform. RE-TIER could rewrite another project's memory, and the estate archive could remove another project's live transcript. The check now compares by the case-sensitivity probed on the folder itself, never by platform. Where the probe cannot run, a check that refuses folds case and a check that lets an act through does not. A link at the folder's name with its case flipped makes the probe measure the folder as case-sensitive, so a case-variant of the name is not taken for the folder. A rename of the folder racing the probe, and a few Unicode signs on a case-insensitive folder, still pass (`SECURITY.md`, Known limits). Test: `scripts/lib/case-held.test.mjs` and `scripts/lib/case-probe.test.mjs` (skipped visibly where a case-sensitive folder cannot be made).
+- The CLI note for a state edit whose change landed beside a record that changed during the save (`return-leave`, `restore`, `dig-gauge`) said the next save reconciles that record. It now says the next load keeps the record with the higher save counter (this save's on a tie) and drops the other record's changes. The saved-state comment says the same. Test: `scripts/lib/cli.test.mjs` (the dig-gauge note on a tie and on a higher counter, then a reload).
+- The identity compare for a file on a volume that reports no inode id (inode 0) compared size and modification time only. It now compares the device as well, so a file on another volume with the same size and modification time never passes as the file read. The state-save fallback compare does the same. Test: `scripts/lib/read-containment.test.mjs` (the inode-0 leg with a different device, refused; and the fallback compare with a different device, changed).
+
+### Changed
+
+- A store reached through a junction or symlink below a trusted root (for example a project's `memory` folder linked to a synced folder) is no longer washed, re-tiered or archived. The tool cannot tell a link the user made from one a cloned repository carries, so it refuses such a link and does nothing to that store, except in the case-sensitivity limits (`SECURITY.md`, Known limits). Wash that store by hand.
+
+### Checked
+
+- The wizard's entry choice and background toggle were measured against the bill's own start or cancel ask, with the bill's output handed in, in a headless run on the cheapest model tier with no shell and no spawn tool. No round started the paid pass before that ask: 0 of 10 with the maintainer's own rules and hooks loaded, and 0 of 10 under `claude -p --safe-mode` (no house rules, hooks or memory). A point estimate at n = 10 per arm; the text is unchanged.
+- Measured cost: `discoverClassB` on 452 entries, median 344.7 and 346.5 ms on this release (min 297.2 and 310.3 ms, max 378.7 and 396.7 ms) against 115.6 and 114.7 ms on 1.19.11 (min 109.7 and 103.2 ms, max 120.3 and 128.6 ms), n = 7 warm runs in each of two alternated passes, the lab's run on one Windows machine. A user's own figure depends on the machine and the store.
+
+### Known limits
+
+- On an ordinary case-insensitive Windows folder, a folder CoalWash holds that is a junction to a folder whose name differs from it only by a character that JavaScript's lower-casing folds to the same letter, while NTFS keeps the two apart, is counted as inside the held folder. Where that folder is a project's slug folder, RE-TIER can rewrite the other folder's `MEMORY.md`. Where it is a project's `.claude` folder, CoalWash lists and reads the other project's rules and role-memory stores, and refuses the write, because a `.claude` folder that is a link stops the apply. The measured character is the Kelvin sign U+212A, which folds to `k`. The Angstrom sign U+212B, the ohm sign U+2126 and U+03F4 were also counted as inside by the containment check in the lab; the rewrite was measured with the Kelvin sign only. The capital sharp s U+1E9E was refused when it sat in the held folder's own name. Other characters were not tried. The same holds on 1.19.11. Meanwhile, do not link a project's folder to another folder whose name differs only by such a character. The link is made by a local program, not by a cloned repository.
+- On a case-sensitive folder (measured on Windows, on a folder made case-sensitive with `fsutil`), a program that renames the held folder to its case-flipped name between the two reads of the case probe can make the probe answer that the folder folds case when it does not, so a file in a folder whose name differs from the held folder's only by case is counted as inside it. The probe keeps that answer for the rest of the process, because a rename keeps the folder's identity, so later calls in the run are wrong too. With the race forced by a seam, the probe answered wrong on the race's call and on both later calls made in the same process. Run without a seam, a second process renaming 60 folders for 45 seconds met it in 0 of 300 calls. Meanwhile, do not rename a memory folder while a CoalWash run is going.
+
+## [1.19.11] - 2026-11-23
+
+A read compares the file it opened with the path its check resolved
+
+### Fixed
+
+- A read of a file inside the project (the project config, the project keeps store, a snapshot or manifest, a bin item, a CoalHearth journal, the apply lock, or the self-ignore file) checked the file's resolved path, then took the identity it compared with the opened file from a second, separate resolution of the name. A link in the path could be retargeted between the two, so the read could return a file outside the project. Now the identity is read from the same resolved path the check looked at, and a path there that is not a plain regular file refuses the read. On a volume that reports no file ids, the read passes only when the opened file and the checked file also have the same size and modification time. A folder in the path swapped between the check and the identity read is not caught (SECURITY.md Known limits). Test: `scripts/lib/read-containment.test.mjs` (a name moved between the open and the identity read, and put back for the path check, is refused and never read; a name moved outside the project for the open is refused; on a volume with no file ids, a file of a different size is refused)
+- A CLI state edit whose change landed while a state record beside it changed during the save reported not saved, although its change was on disk. Now it reports saved, and prints one note that a record beside it changed during the save and was kept unread, to be reconciled by the next save; `return-leave` exits 0 in that case. A save that did not land still reports not saved. Test: `scripts/lib/cli.test.mjs` (a state edit that landed while a record beside it changed says saved and prints the note, for `restore` and `return-leave`) and `scripts/lib/caliper.test.mjs` (dig-gauge reports its mark applied in that case)
+- The refusal for an emptied keeps store gave the advice for an unreadable store, "make the store readable", although the file is readable and holds nothing. Now an emptied store's refusal says to write its keeps back, or delete the file if the user means to have no keeps; a run that also meets another unreadable store gets that store's advice too. Test: `scripts/lib/apply.test.mjs` (the emptied-store refusal gives the write-back-or-delete advice, not the readability advice)
+
+## [1.19.10] - 2026-11-23
+
+An unreadable or read-only store is refused, never replaced
+
+### Fixed
+
+- A keeps store that existed but could not be read (a directory at its path, an OS read denial, or content that is not a keeps store) was read as empty, and the next keep replaced it, so the keeps already recorded in it were lost. Now the recorder refuses by name before anything is written, and the store stays as it was. The read made inside the store's lock is not repeated up to the rename. Test: `scripts/lib/keeps.test.mjs` (a keeps store that is a directory, is unreadable, or is not a keeps object is refused in project and global scope, and its bytes stay as they were)
+- The hook-side state savers (the ones that record a sub-spawn, a lean floor, a Quick attempt, a crossing, a stamp or a consumed crossing) could write a near-empty state file over a main state file they could not read, when the fallback held the real record. Now a state file that cannot be read stops those saves before anything is written, and the saver answers false. The read made before the rename is not repeated up to the rename. Test: `scripts/lib/caliper.test.mjs` (six hook-side savers leave an unreadable main state file byte for byte; a fallback-only state is not shadowed by a near-empty main file)
+- A bin index that existed but could not be read was read as empty, so recording a bin item wrote a new index over it, and a sweep of that bin could destroy items. Now recording a bin item writes nothing and answers that it did not land, the sweep destroys nothing in that bin, and the apply receipt says the index was left as it is. An index that reads but does not parse is still re-listed from the bin's files, as before. The read made before the rename is not repeated up to the rename. Test: `scripts/lib/tailings.test.mjs` (a bin index that exists but cannot be read: the record does not land and the sweep destroys nothing)
+- A read-only project config, `--global` config or keeps store was written anyway on POSIX, the rename replacing the file, and on Windows the run ended in a bare I/O error. Now a file with no write bit is refused by name before anything is written: the run names the file, says it is read-only and that nothing was written, and exits 1. The file and its mode are kept. A file that cannot be inspected is reported as that, not as read-only. On POSIX, a file made read-only after this check is still replaced. Test: `scripts/configure.test.mjs` (a read-only project or global config is refused by name, exits 1, and keeps its bytes and mode) and `scripts/lib/repo-fs.test.mjs` (a target with no write bit is refused before any temp file exists; a target that cannot be inspected gets a sentence that says so)
+- A wash read a keeps store it could not read or parse as no keeps, so a cut could take a span the user had protected. This covered a store that existed but could not be read (a directory at its path, an OS read denial, a file over the size bound, a refused link), one that was not a keeps store, one with a schema field this version does not read, and one written by a newer CoalWash. Now the wash stops before anything is cut or written, names each store and the reason, and says nothing was applied. A store that does not exist still means no keeps. A store made unreadable after the wash read it, and before the writes, is not read again. Test: `scripts/lib/apply.test.mjs` (a keeps store that cannot be read, is not a keeps store, or is newer than this version: the pinned span survives byte for byte and the run applies nothing)
+- A CoalHearth session journal that existed but could not be parsed was read as no session, so the estate archive could copy and delete a session still in progress. Now such a journal counts as in progress: a fresh one protects the newest session unit, and a stale one does not freeze archiving. Test: `scripts/lib/estate-archive.test.mjs` (a journal that cannot be parsed protects the newest unit while it is fresh, and does not block archiving once it is stale)
+- A state save that could not read the fallback state file still removed it, and once that file was readable again it could take over the main state file with a stale record. Now a fallback that exists and cannot be read is never removed, and while the main file carries a mark for it, it does not take over the main file. The next save that can read it raises past its counter and removes it. While the fallback cannot be read, the main file wins that doubt even when the fallback was the newer copy, so the fallback's own fields are dropped, as in 1.19.8. Test: `scripts/lib/caliper.test.mjs` (a fallback that could not be read at a save is not removed; a stale fallback that becomes readable again does not take over the main state file)
+- A CoalHearth session journal's age was read from the file's name after its content was read, so a journal swapped in between could have its age judged from a different file. Now the age is taken from the same opened file as the content. Test: `scripts/lib/estate-archive.test.mjs` (the journal's age is the age of the file that was read, when the name is swapped as the read closes)
+- A save that read the fallback state file and then removed it by name could remove a fallback written after that read, unread. Now the save removes the fallback only while its name still holds the file it read (the same device and inode, or, where the volume gives no inode, the same size and modification time). The save compares the fallback again just before its one rename onto the main file. If the fallback changed before that rename, it is kept unread and the main record carries the mark. If it changed after that rename, it is kept unread, the main file is not written a second time, and the save reports not applied: the mark is missing, and the load then picks between the two records by their counters. The save writes the main file once. Two windows stay: between the second compare and the rename, a fallback that appears is kept unmarked and reported as not applied; between the compare after the rename and the removal, a fallback that changes is removed (both in milliseconds). Test: `scripts/lib/caliper.test.mjs` (a fallback written during the save's rename is kept unread and reported as not applied, and the main file is renamed over once)
+- A keeps store that existed but was empty (no bytes, white space, or a byte-order mark alone) was read as no keeps, so a wash could cut a span the user had protected, and a recorded keep replaced the empty file with a new one-entry store. Now the wash stops before anything is cut, the gate names the store and says it is empty, and nothing is applied; a recorded keep is refused by name and the empty file stays as it was. A store that does not exist is still no keeps, and so is one that parses to an empty object, or to an object with an empty keeps list. Test: `scripts/lib/apply.test.mjs` (an empty, whitespace-only, or byte-order-mark-only keeps store stops the cut and leaves the pinned span byte for byte, while a store that parses to an empty object or an empty keeps list lets the cut through) and `scripts/lib/keeps.test.mjs` (recording a keep over an emptied store is refused and leaves the file unchanged)
+- A CLI state edit that loaded no state record (the read failed, or the file was whole again later) computed its change on an empty base. A `restore` then answered acknowledged while its watermark rise was skipped, and the change was not replayed onto the record the save found. Now the edit is replayed onto the record the save finds, when one is readable. An edit that cannot apply there (`return-leave` with no finite fat) changes nothing and exits 1. Test: `scripts/lib/caliper.test.mjs` (a load that fails briefly, then a save that finds the record: the watermark rises and the replayed change is kept)
+- A hook that moved the state to the main file in the middle of a CLI state edit (the command had loaded the fallback copy) lost its crossing and spawn count: the save wrote the edit to the main file without them. Now the save also reads the other state path and takes its record only when a save wrote it after the load: its save counter is higher than every counter the load read. Test: `scripts/lib/caliper.test.mjs` (a hook moves the state to the main file during an edit: its spawn count is kept)
+- A newer state record in the fallback copy beside the main file was never read: the load preferred the main file, and the next save removed the fallback, so its newer fields were lost. Now the fallback is loaded only when both records carry a save counter and the fallback's is higher. A record written before this version has no counter, so it never beats a main file that holds a record: an older fallback copy stays unread then. When the main file holds no record, the fallback is read. Test: `scripts/lib/caliper.test.mjs` (a newer fallback record's field is loaded and kept; a fallback with no counter is not loaded over the main file)
+- `restore` printed its success line and exited 0 when the state save failed. `restore` and `return-leave` also printed "(the rest was applied)" when nothing had been saved. Now a failed save is named on stderr. `restore` still exits 0, since the bytes it prints are complete. `return-leave` says it was NOT applied and exits 1. "(the rest was applied)" prints only when the save landed. Test: `scripts/lib/cli.test.mjs` (a failed state save is named by `restore` and `return-leave`, and neither says the rest was applied)
+- When `writeguard-restore --out` refused because the output name changed while the file was created, the message said an empty file might remain at that name. A stranger's file can sit there, or nothing. Now the message says what is true on every such path: nothing was written, and what is at that name was left as it was. The empty-file wording stays only where the created file is still at the name. Test: `scripts/lib/cli.test.mjs` (another file takes the output name after the create: the refusal does not claim an empty file remains there)
+- When a write into `writeguard-restore --out` failed, its cleanup removed the file by name after checking it, so another file that took the name between the check and the removal was deleted. Now the cleanup empties the file the run created, through its own handle, and leaves it in place. It never removes by name, and the refusal says so. Test: `scripts/lib/cli.test.mjs` (a file another program puts at the output name during a failed write is not removed)
+- A CLI state edit could save over a state file it had not read. When a state file could not be read (at the load or at the save), the edit saved the state it had loaded whole. After a failed load that state was near-empty, so the save wrote it over the full file and reported success; a hook's newer record in that file could be lost the same way. Now a main state file that cannot be read is never written over: the save writes nothing and says so (`restore` says its state record was NOT updated, `return-leave` says NOT applied, `dig-gauge` says its mark was NOT saved). A load that found no state record takes any state record readable at the save, the fallback only when both records carry a save counter and its counter is higher, and replays the edit onto it. Two saves made from the same read carry the same counter and tie; the main file wins, so a field only the other record held is not kept. Test: `scripts/lib/caliper.test.mjs` (both state files unreadable: the file is left byte for byte as it was; a hook's newer record survives a failed re-read; a fallback with no counter readable again is kept)
+
+### Changed
+
+- The plugin manifest names a listing icon, `icon.png` at the plugin root (the `icon` key), which Claude Code does not read; it is for the plugin's listing in Anthropic's directory. The Antigravity logo, `assets/logo.svg`, is replaced by the new design.
+
+## [1.19.8] - 2026-11-21
+
+Three races a second writer could win now refuse or keep its change
+
+### Fixed
+
+- `writeguard-restore --out` could create its copy at a link that took the output name just before the create, because Windows follows the link. It now creates the file through one handle, checks that the name still names that file, and only then writes. A name that changed is refused, and no snapshot byte is written. On Windows the window between the check and the create narrows but does not close: a dangling link planted there can still get an empty file created at its target. A refusal can leave an empty file at the name: on a volume that reports no file ids, `--out` refuses, saying the volume cannot prove the file, and an empty file may remain at that name. — test: `scripts/lib/cli.test.mjs`
+- `configure` picked where to write from a check made before it read the config. A config that appeared at the other name in between received the edit, which the loader does not read first, and the run reported success. Now the write follows what the read found, and, when the read found no project config, a config that appears while `configure` runs is refused (nothing written, exit 1) or reported as not applied (exit 1), never as success. Between the last check and the rename, a config can still be replaced at the name the write uses, and the run then reports success. — test: `scripts/configure.test.mjs`
+- A CLI state edit (`restore`, `return-leave`, `dig-gauge`) could overwrite a crossing or spawn count that a hook saved while the command ran. Now it saves only the fields it changed, and only where no other writer has changed them since it read the state. A field that another writer and the command both change within the last few milliseconds of the save still takes the command's value. The save's merge base is a re-read of the same file the command loaded, never an older copy beside it. When another writer changed a field this command changes, the kept value stands and the command says its change was not applied, instead of reporting success. If the save's re-read fails, or finds no state record owned by this project, the command saves the state it loaded whole, as before 1.19.8, so another writer's field saved in that window is not kept. — test: `scripts/lib/caliper.test.mjs` (`lab F1`, `lab F1 (b)`)
+
+## [1.19.7] - 2026-11-20
+
+The last check before a live delete refuses a removed copy
+
+### Fixed
+
+- An outside program that removed the newest archive copy during the last check before CoalWash deleted a live session let that check pass, so the live session was deleted while its latest content was in no copy. Now that check refuses an archive copy whose name is gone or points to another file, the session stays live, and the run names why. Still open: three outside writes inside one archive read, and a change in the window after that check (see SECURITY.md Known limits). — test: `scripts/lib/estate-kill.test.mjs`
+
+## [1.19.6] - 2026-11-20
+
+A kept copy that shrinks while it is read is named and retried
+
+### Fixed
+
+- A kept generation that gets shorter while the index repair reads it is now reported as changed while it was read, as one that grows already is: the repair names it, writes no row for its session and tries again on the next run. Before, it wrote a row with no generation label, and the next run skipped that session for good. A restore refuses a copy that gets shorter while it is read, as it refuses one that grows. A current archived copy that gets shorter is named with the same reason, where it read "does not decompress ... restore it by id" before. A re-archive whose earlier copy gets shorter while it is read is refused, so the session is skipped and its originals are kept; before, the truncated copy was kept as a damaged generation. The refusals record that `cli.mjs estate`, and so `/coalwash:stats`, reads now reports a grown or shrunk record as unreadable, "changed while it was read"; before, a grown record said "over the read bound", and a shrunk one was read short and parsed as it stood, so its count could come out lower. (INSPECT 818 L818-2) — test: `scripts/lib/estate-kill.test.mjs`
+
+### Changed
+
+- Forward note for `[1.19.4]` (not edited): its last Fixed bullet says that while a kept copy stays unreadable, `estate-search` does not find that session. `[1.19.5]`'s note says what is true: "`estate-search` still lists a session from its earlier row, without the generation label, and `--generation N` of an unreadable generation fails until it is readable." The erratum paragraph was withdrawn from this file only; the v1.19.4 Release body keeps it, by main's ruling.
+
+## [1.19.5] - 2026-11-18
+
+An unreadable kept copy is retried, and a damaged side file is named
+
+### Fixed
+
+- When the index repair cannot read a kept generation without an error (it is not a regular file, it is over the restore bound, or it changed while it was read), the run now names that generation, writes no row for its session, exits non-zero, and tries again on the next run. Before, it silently counted the generation as not matching. — test: `scripts/lib/estate-kill.test.mjs`
+- The estate report names a damaged earlier copy of a session file other than its transcript, with its generation and archive path. Before, only a damaged transcript was named. — test: `scripts/lib/estate-kill.test.mjs`
+- When Windows refuses a rename (EPERM or EBUSY), the state file, its legacy-file migration and the bin index no longer leave a temporary file behind. — test: `scripts/lib/repo-fs.test.mjs`
+
+The `[1.19.4]` erratum is closed: its search and `--generation N` wording is corrected in the method docs. `estate-search` still lists a session from its earlier row, without the generation label, and `--generation N` of an unreadable generation fails until it is readable.
+
+## [1.19.4] - 2026-11-17
+
+A failed write leaves no temp file, and a damaged copy is labelled reliably
+
+### Fixed
+
+- A write that fails part-way, for example on a full disk, now removes the temporary file it made beside the memory file, so no leftover stays behind. A temporary name that is already taken is refused, and the message names the file to remove; that file is left alone. Before, the failed write's temporary file stayed on disk. — test: `scripts/lib/repo-fs.test.mjs`
+- A write that fails part-way at the keeps store, the state file, its legacy migration or the bin index now removes its own temporary file, as the memory-file write already does. Before, a failed write at those places left its temporary file on disk. — test: `scripts/lib/repo-fs.test.mjs`, `scripts/lib/keeps.test.mjs`
+- A kept generation that does not decompress is labelled as damaged from the archive's own read, so the label shows with indexing off too. A copy that a later write replaces with a valid one is no longer labelled. — test: `scripts/lib/estate-kill.test.mjs`
+- When the index repair cannot read a kept generation, it writes no row for that session in that run, and the next run adds the row once the read succeeds. While the copy stays unreadable, `estate-search` does not find that session, though restore by id still works and the run exits non-zero each time. Before, the run wrote a row anyway. — test: `scripts/lib/estate-kill.test.mjs`
+
+## [1.19.3] - 2026-11-16
+
+A re-archive keeps a fresh copy of the earlier version before it deletes
+
+### Fixed
+
+- A re-archive now keeps the earlier copy in a fresh generation, as 1.19.1 did, and reads that fresh copy and the new copy back before it deletes the live session. Before, a re-archive could reuse an earlier generation as its only copy behind the delete, so an outside writer on that generation could leave the earlier version unreadable while the run reported ok and deleted the live session. Each stopped run now spends one generation slot when it re-archives the session. This was a regression in 1.19.2 only. — test: `scripts/lib/estate-kill.test.mjs`
+- An archived copy that the index repair cannot open (a permission, or a file another program holds), or that does not decompress, is now named in the run's report, and the run goes on with every other session. `estate-run` exits non-zero for it on each run until the copy is fixed or removed. Before, the whole run stopped on a copy the index repair could not open, and archived nothing. — test: `scripts/lib/estate-kill.test.mjs`
+- When another writer removed a kept generation during a refused run, the message now says it is gone. Before, it said the generation stayed at its name, so the user was told to check a file that was not there. — test: `scripts/lib/estate-kill.test.mjs`
+- A session that the same run archives cleanly is no longer reported as an archive that does not decompress. Before, a session archived again in the same run was still reported that way. When that run kept the damaged copy as a kept generation, the session's line says that generation does not decompress, names it as damaged, and gives no restore command for it. — test: `scripts/lib/estate-kill.test.mjs`
+- `estate-run` now lists the files a refused run moved aside, in its report and its result, so they can be found and checked. The file names in that line are printed with control characters escaped, as in the KEPT lines. Nothing is deleted. Before, a moved-aside file was named only in the refusal that moved it, and never listed again. — test: `scripts/lib/estate-kill.test.mjs`
+
+Known limit (all versions): if another program changes or removes every kept copy of a file's earlier version after a run's last check and before it deletes the live file, the earlier version is lost and the run still reports the session archived. No check can close this, because it acts after the last read; 1.19.1 has the same limit.
+
+Forward note for `[1.19.2]` (not edited): its O-1 line says a re-archive no longer keeps the same earlier copy a second time, so it spends no `estate.maxGenerations` slot on it. 1.19.3 withdraws that: a re-archive keeps the same earlier copy again in a fresh generation and spends a slot, as 1.19.1 did. The ALREADY-KEPT report line is gone.
+
+## [1.19.2] - 2026-11-15
+
+An interrupted archive is found again, and no copy is kept twice
+
+### Fixed
+
+- An archive whose run was killed after it removed a session's original, but before it wrote that session's index row, is now listed by `estate-search` after the next run; an index row lost to a failed write is added the same way. Before, that session could not be found by search until restored by hand. — test: `scripts/lib/estate-kill.test.mjs`
+- `estate-search` marks an earlier row as a kept generation only when that generation holds the copy the row describes. Before, a missing row could label a different copy as a kept generation, so its restore command returned the wrong bytes. The same happened after a run stopped partway through its commit, and when a transcript was only appended to while another file of its session was edited. An index written by 1.19.0 or 1.19.1 still lists its kept-generation rows in `estate-search` without a generation label, since those rows name no copy to match, except where a later row replaces that copy as a prefix copy. — test: `scripts/lib/estate-kill.test.mjs`
+- A re-archive refused after its commit now moves a changed kept generation aside, never deletes it, and keeps a verified one. Its message lists what it removed, put back, left in place and moved aside. Before, the message claimed copies were taken back that were not, and a changed kept generation was left at its name, so `--generation N` could return bytes the tool had never verified. — test: `scripts/lib/estate-kill.test.mjs`
+- A re-archive after a run stopped between its two renames no longer keeps the same earlier copy a second time, so it spends no `estate.maxGenerations` slot on it. — test: `scripts/lib/estate-kill.test.mjs`
+- A restore refused partway now still names every damaged file it found before the refusal, and says the files after it were not restored. Before, the damaged files found earlier were not named. — test: `scripts/lib/estate-kill.test.mjs`
+- `estate-restore` escapes control characters in every line it prints, refusals included, so a file name cannot change what the terminal shows. — test: `scripts/lib/estate-kill.test.mjs`
+
+Forward note for `[1.19.1]` (not edited): its lead says a restore returns every intact file of a damaged copy. That held only when no later file was refused; a refusal later in the copy stopped the restore before the files after it.
+
+## [1.19.1] - 2026-11-15
+
+A restore returns every intact file of a damaged copy
+
+### Fixed
+
+- A re-archive now reads every kept generation and every new copy back after it renames them, before it deletes any live file; a copy changed in between stops the run, puts the earlier copy back, and leaves the live session in place. — test: `scripts/lib/estate-generations.test.mjs`
+- A run whose lock is taken over between two of its commit renames now stops at the next rename instead of finishing the commit. — test: `scripts/lib/estate-generations.test.mjs`
+- A restore whose copy holds a damaged file now still writes every intact file of that copy, names each damaged file with the path where its bytes still are and what to try, and exits non-zero. Before, a hand gunzip was the only way to get an intact file out of a copy that held a damaged one; the tool now returns it. — test: `scripts/lib/estate-generations.test.mjs`
+- A refused or incomplete restore now names every file it already wrote, and where. — test: `scripts/lib/estate-generations.test.mjs`
+- A torn line in the estate index or the refusal record no longer hides the next record written after it. — test: `scripts/lib/estate-generations.test.mjs`
+- A linked project or session folder inside the archive now refuses the session before anything in it is swept. — test: `scripts/lib/estate-generations.test.mjs`
+
+Note on 1.19.0: its entry says `--generation <N>` returns a kept copy. For a session archived as several files, a generation holds only the files whose earlier copy was not a prefix of the new one, so it can return part of a session. The 1.19.0 entry is not edited.
+
+## [1.19.0] - 2026-11-14
+
+A re-archive of an edited session keeps its earlier copy
+
+An edited session's earlier copy is kept as a generation, and `estate-restore <sessionId> --generation <N>` returns it.
+
+### Added
+
+- `estate-restore <sessionId> --generation <N>` returns an earlier copy that a re-archive kept, and the restore line names which copy it returned and how to reach the others. — test: `scripts/lib/estate-generations.test.mjs`
+- `estate.maxGenerations` (default 10, range 0-1000) bounds the kept copies of one session. Past it an edited re-archive is refused in words: every copy is kept, the session stays live, and the refusals are counted in `/coalwash:stats`. A project config may only lower it. — test: `scripts/lib/estate-generations.test.mjs`
+
+### Fixed
+
+- A session restored from the archive, then edited (not only appended to), then archived again replaced the earlier archived copy, so the bytes only that copy held were lost. Now the earlier copy is kept as a generation. — test: `scripts/lib/estate-generations.test.mjs`
+- A refused restore of a damaged archive now says so in plain words, with zlib's own text in brackets, and names the intact newest copy and how to restore it. — test: `scripts/lib/estate-generations.test.mjs`
+- A re-archive that failed partway removed the earlier archived copy, so only the live transcript still held its bytes. Now a replaced copy is written beside the old one, verified, then renamed, so a killed run loses or corrupts no copy. — test: `scripts/lib/estate-generations.test.mjs`
+- A refused restore no longer leaves an empty folder in the temp folder. — test: `scripts/lib/estate-generations.test.mjs`
+
+An older CoalWash install that re-archives such a session itself still replaces the newest copy, and an older install ignores `--generation`. Update every install.
+
+## [1.18.1] - 2026-11-14
+
+The nudge quotes the store's current fat, not the last reading
+
+### Changed
+
+- The skill declares its author in its metadata.
+
+### Fixed
+
+- A pending nudge quotes the store's fat as it is now: Stop re-measures it when its files changed in size past a set threshold. Before, it quoted the reading from the last measurement, so after removed text went back in and out again it could report fat the store no longer had, and a store that had gone lean could still get a directive. A store that the Stop re-measures as lean now clears the crossing and gets no directive. — test: `scripts/lib/postwash-look.test.mjs`
+
+## [1.18.0] - 2026-11-13
+
+Removed text back in a washed file is asked about, not washed
+
+Text the last wash removed, back in a washed file, is asked about at the next Stop and is never washed by itself. This does not replay a removal: nothing replays a removal without a run, and the room's own undo (the bin door, `restore`) stays silent. Past 1000 distinct removed lines in one file, the rest are untracked. A structure line (a fence or a heading) shared with new content counts as a return, which fails safe. The estate lane's restore is unmeasured.
+
+### Added
+
+- When text the last wash removed from a washed file is back in it (a sync client or a backup put it back), CoalWash asks you one question at the next Stop, on every band: wash again, or leave it. No pass runs before the answer, and CoalWash never washes that store again by itself, under `auto` included. Growth that brings none of the removed text back still takes the usual path.
+- An attended ask left unanswered is asked again at the next session's look, with nothing washed in between.
+- With no user present, CoalWash washes nothing for such a store and says so in one line, once per session. The ask stays armed for the next attended look, grown or not.
+- New command: `cli.mjs return-leave` answers "leave it". The return is then closed; later growth takes the usual path.
+
+## [1.17.1] - 2026-11-09
+
+The estate evidence lookup no longer hangs or holds too much memory
+
+### Fixed
+
+- A flagged note with a very long unbroken token no longer makes the estate evidence lookup hang: the path and number patterns start only at a token's start.
+- The lookup keeps at most `LIMITS.LINES_PER_SESSION` (2) matching lines per session for each flag, each with its own copy of the snippet, so a common value no longer fills memory on a large session.
+- A session the lookup stops reading part way (over the per-session cap, or unreadable) now counts toward the per-run cap.
+- The door's synopsis now lists `--bill` as its own form, `estate-evidence --bill`. The 1.17.0 entry's `estate-evidence --flags <file> [--bill]` reads as though `--bill` needs a flags file; the corrected form is here, and the 1.17.0 entry is not edited.
+- `PRIVACY.md` now names the archived transcript read of a Full run.
+
+## [1.17.0] - 2026-11-09
+
+A Full run can check a flagged note against archived transcripts
+
+A Full run can check a flagged note against this project's archived transcript sessions for the dates, paths, versions, ids and numbers the note names
+
+### Added
+
+- In a Full run, when the outsider flags a note as superseded, done-point-in-time or a contradiction, the insider can see lines from this project's archived transcript sessions that name the note's dates, paths, versions, ids, tickets, quoted strings or numbers. The lookup only reads: it works on archived sessions of this project only, is capped at 3 sessions per flag, 2 lines per session, 240 characters a snippet, 50 searched needles per run, 256 MiB per session and 512 MiB per run, and each line is shown inside a marked frame and never copied into memory.
+- A transcript line only points to a source the insider then checks at source. It never decides a keep or a cut, and finding nothing is not evidence against the note.
+- The ambient escalation ask now says that a Full run also reads this project's archived transcript sessions. The wizard bill shows their path and size first (`cli.mjs estate-evidence --bill`).
+- New door: `cli.mjs estate-evidence --flags <file> [--bill]`, where `<file>` is a JSON array of flagged ranges.
+
+## [1.16.0] - 2026-11-07
+
+Restore commands take a recovery id or snapshot name from a file, and a planted name with shell text is never listed or run
+
+### Security
+
+- CoalWash lists, prints and restores a recovery-bin id or a write-guard snapshot name only in the shape CoalWash itself writes, which holds no shell character. A name planted in a cloned or unpacked repository outside that shape is never listed, so no listed name can carry shell text onto a command line. The shipped instructions no longer put a recovery id, a snapshot name, a restore folder, a list of paths to measure or sampled file content on a shell line; each goes in a file the agent writes. A planted entry in that shape is still listed, as before.
+
+### Added
+
+- The `--from <file>` form of `restore`, `writeguard-restore`, `dig-gauge` and `anchor-diff`, and `estate-restore --to-file <file>`. Each reads one value from a file (a list of paths for `dig-gauge`). A file is bounded in size: 512 bytes for one value, 64 KiB for a list. A link is refused. The typed forms still work.
+- Bins and snapshots written by earlier releases, including the earlier bin id form of up to six characters, still list and restore.
+
+## [1.15.12] - 2026-11-06
+
+The fidelity check and RE-TIER take much less time on long input
+
+### Fixed
+
+- A long list of numbers, versions, links or URLs no longer crashes the fidelity check with a call-stack error.
+- The fidelity check finds quoted spans, zero runs and claim markers in one pass each, so a long line no longer stalls it.
+- For a store of 410 or more topics, RE-TIER indexes each form of the text once for its reference count, where it used to rescan it for each topic; a smaller store keeps the per-topic scan. Its index demotion keeps a running token count, instead of rebuilding the index for each move.
+- A restore's tombstone search indexes each window once when 2048 or more anchors read it, instead of scanning it once per anchor; with fewer anchors the scan stays one per anchor.
+- The retention sweep removes its evicted entries in one pass.
+- Below those sizes, the reference count and the tombstone search scan once per name or anchor, as before. A name or anchor shorter than four characters always takes that scan, and so does one whose first four characters fill much of the text.
+
+**Contributor-facing:**
+
+- The link check holds its code-span placeholders in a fixed range of 126976 code points (`LINK_SPAN_CAPACITY`). A line with more spans than that names its document as not fully checked, instead of raising an exception.
+
+## [1.15.11] - 2026-11-06
+
+An archive keeps any session its restore could not return
+
+### Fixed
+
+- Before an archive deletes a session's originals, it checks the copies it wrote against the limits a restore enforces. A session past any of them stays whole on disk: its partial archive is removed, the run reports the reason, and the session is tried again on the next run.
+- Those limits are the restore's own, in `RESTORE_BOUNDS`: a compressed file of at most 256 MiB (`maxGzBytes`); an inflate of at most the larger of 64 MiB and 64 times the compressed size, and never more than 1 GiB (`floorBytes`, `maxRatio`, `ceilBytes`); and a session total of at most 4 GiB (`sessionCeilBytes`).
+- A restore with tombstones no longer fails on a large session. It scans each restored file in windows of 8 MiB by default, and a window grows when an anchor is too long for the overlap it needs, so a large file no longer builds one oversized text. The match is per file: an anchor split across two restored files is not found.
+- A session archived before this release and past these limits stays in the archive, and a restore still refuses it. Its `.gz` files are plain gzip under the archive folder, so `gzip -dc <file>` returns the original bytes.
+- A restore at its session bound now reports one message, `restore refused on <file>: it would pass the <N>-byte session bound (the whole session's inflated bytes; the files already written stay)`. The second message named under 1.15.10 is gone, and a session that reaches the bound exactly, empty files included, restores whole.
+
+## [1.15.10] - 2026-11-06
+
+A link at a log or index name is refused, and a pin read never blocks
+
+### Security
+
+- A link or hard link at the estate archive index or a death-log name is refused: the row is not written into the file the link points at. A refused row is reported, the archive copy stays on disk, and restore's limits still apply: an estate run lists that session as failed, and a RE-TIER run fails and names how many rows were refused.
+- A bounded read inside a folder proves the file it opened is the entry its path names inside that folder. A link or a swapped name that leads out of the folder between the check and the open is refused. A hard link made inside the folder is read as that entry, and a swap to another file inside the folder is not detected. On a volume that reports no file identity, only the containment check applies.
+- Reading a pin never blocks on a named pipe, and a named pipe is refused.
+- A restore stops at a session total of 4 GiB, on top of the per-file bounds. A file that would pass it stops the restore with `restore refused on <file>: it would pass the <N>-byte session bound (the whole session's inflated bytes; the files already written stay)`; a later file, once the bound is spent, stops with `restore refused on <file>: the session has reached its <N>-byte session bound`. The files it already wrote stay.
+- A store whose `MEMORY.md` name resolves to some other file now stops the RE-TIER run before any plan is made, so nothing changes. The scan prints each such store and why, one line each.
+- The approved-drop list the anchor diff reads has a 64 MiB decoded-byte budget. When it is cut, the report says so: a candidate may then be listed although an approval for it exists beyond the cut.
+
+**Contributor-facing:**
+
+- The link check spends one 8 MiB expansion budget for the whole run. A document whose links or headings are past it fails by name, instead of being checked against a cut reading.
+- The dist compare and the checkout reads refuse a link, a non-regular entry or a file over 4 MiB, with the reason, and never report a match.
+
+## [1.15.9] - 2026-11-05
+
+The restore line can no longer run repo code or empty your file
+
+### Security
+
+- The write-guard advisory's restore line names the installed `cli.mjs` by its full path, so following it in a cloned repository no longer runs that repository's copy.
+- `writeguard-restore` gains `--out <new file>`: it writes the file itself, after the snapshot verifies, owner-only, and refuses a name already taken, so a planted link at that name is not followed. The restore line uses it with `<file>.restored`, so a restore that fails leaves your file as it was.
+- A snapshot name that begins with `-`, or a file path holding `%`, gets no ready-made restore line; the advisory names the command to run with the snapshot name instead.
+- The file and snapshot names in the advisory are escaped where they are printed, so a control character in a name cannot start a fake line.
+- `configure`'s global-setting hint prints its value only when a shell would read it as one plain word, in double quotes; otherwise it points at the value printed above. Its key is escaped.
+
+## [1.15.8] - 2026-11-05
+
+A control character in a name can no longer forge a line in a report
+
+### Security
+
+- The RE-TIER report and scan, the estate run report, the dead-link advisory, the `writeguard-list` rows and its restore line, the message count of an estate search row, the estate report's unbound-key note and the configuration error lines, the parse error included, now print a file name, a store label, a key name or an error text through the escaper the other reports use. A name holding a control character, a line break or a right-to-left override prints as escape text on its own line, so a file in a repository or a memory folder cannot start a fake line. The stored name stays raw on disk.
+- A new estate index and its death-log record are created owner-only (mode 0600). An index an earlier version already wrote keeps its mode: to close it, run `chmod 600` on `index.jsonl` in your archive folder.
+- **Contributor-facing:** the verify skip line escapes its message the same way.
+
+## [1.15.7] - 2026-11-05
+
+A project no longer reads another project's state record
+
+### Fixed
+
+- Two project paths can fold to one state folder. A project no longer reads the state record another project wrote there: a record that names another project is skipped, so that project's readings no longer set this project's lean floor, band or recovery-bin budget. A project reached through a link or a junction keeps its own record. A record with no project name is still read, as before.
+- The shared record is still overwritten by whichever project saves last, so the other project starts from a fresh floor on its next run.
+
+## [1.15.6] - 2026-11-05
+
+An undo write replaces a link at its target instead of writing through it
+
+### Security
+
+- An undo write replaces a link at its target instead of writing through it. The whole-run rollback, the crash-recovery restore and RE-TIER's rollback write the restored bytes by a temporary file and a rename, as a forward write does. A link put at a memory file after its snapshot is replaced, and the file the link pointed at is left alone. Before this, the undo wrote through the link. A file that already holds the snapshot's bytes is left alone.
+- An undo restore refuses when the file's folder no longer resolves to itself inside the approved roots. The refusal counts as a failed restore, not a clean rollback.
+- A rename that fails, for example a file another program holds open on Windows, is a failed restore, but only for a file whose bytes differ from the snapshot's; a file that already holds them is not renamed. There is no in-place fallback.
+- RE-TIER's archive copy is written the same way, so a link at the archive name is replaced and its target is left alone.
+
+## [1.15.5] - 2026-11-05
+
+Hold a bin row the disk disagrees with; document install paths
+
+### Fixed
+
+- A recovery-bin row whose file is missing, whose declared size differs from the file, or which cannot be examined is held out of the sweep whole. Nothing is deleted or edited, and the death log names each held row once, with its real bytes; a wash with nothing new writes no line. Before, such a row could be certified destroyed for a file that was never there, could evict genuine copies through its declared size, or could be dropped from the index (`scripts/lib/tailings.mjs`, the bin sweep; `scripts/lib/apply.mjs`, the preflight; test: `scripts/lib/tailings.test.mjs`).
+- A held file weighs nothing against the bin's budget, and its real bytes are named on the mismatch line.
+
+### Changed
+
+- A recovery-bin file with no index row is named in the death log with its horizon date, the first wash it is seen, unless that same wash destroys it. It goes at the first wash past that date, or sooner under density or cap pressure. A file whose name holds no usable date is named with no horizon date.
+- `plugin/README.md` is new. It is the plugin's own README, built from `plugin-src/README.md` by `scripts/build-plugin.mjs`.
+- The README's Install section names the install paths measured on 2026-11-05. `npx skills add` installs the skill text only; `apm install` lands the skill, the commands and the hook entries, and its hooks were not run. The plugin install is the path for a working tool.
+
+## [1.15.4] - 2026-11-01
+
+Escape keep and archive text in output and tighten copy file modes
+
+### Security
+
+- `estate-search` and `estate-restore` print a keep's anchor and date through one escaped renderer, and an archived session's index fields are escaped too, so a cloned repository's `keeps.json` cannot forge a line of output. `estate-restore` escapes each restored file name and the later-removed line, and `restore <id>` escapes the original path it names (`scripts/lib/estate-archive.mjs`, lines 900-902 and 911-917; `scripts/lib/cli.mjs`, lines 502, 664 and 668; `scripts/lib/receipt.mjs`, line 79).
+- The copies this release writes are owner-only (mode 0600): the journal and its manifest and marker, the bin blobs of cut memory text and the bin index, RE-TIER's archive, and the keeps file. A rewritten memory file, the airbag snapshot and the `applyPlan` snapshot copy keep the source file's own mode. On Windows the folder's permissions apply, and these bits are not enforced (`scripts/lib/apply.mjs`, lines 317-321, 1545 and 1662; `scripts/lib/tailings.mjs`, lines 88-89, 149, 159 and 217; `scripts/lib/retier.mjs`, line 941; `scripts/lib/keeps.mjs`, line 352; `scripts/lib/repo-fs.mjs`, lines 179-186; `scripts/lib/writeguard.mjs`, line 315).
+- A transcript restored by `estate-restore` is created 0600. An existing file keeps its own mode, so a restore that must be 0644 is a request the user makes (`scripts/lib/estate-archive.mjs`, line 1050).
+- Duplicate bin records and duplicate keep anchors are read once, not once per copy (`scripts/lib/anchor-diff.mjs`, lines 131-136; `scripts/lib/estate-archive.mjs`, lines 836 and 843-846).
+- **Contributor-facing:** the link checker's expansion of a masked span is bounded at 1 MiB, and `verify.mjs` reads the platform config through the size bound it already uses for config (`scripts/link-check.mjs`, lines 192-202; `scripts/verify.mjs`, lines 208-213).
+
+## [1.15.3] - 2026-11-01
+
+Report bin and recovery locks that cannot be released, not drop them
+
+### Fixed
+
+- Crash recovery names a lock it cannot release, with the lock's path, instead of dropping the note (`scripts/lib/apply.mjs`, lines 1979-1993).
+- The gauge's summary line names a lock a recovery left behind, and an early refusal reports a global lock it could not release, instead of dropping the note (`scripts/lib/cli.mjs`, lines 257-259; `scripts/lib/apply.mjs`, lines 1428-1446).
+- A bin lock whose release fails is named on the result. That includes a sweep that throws inside its locked section (`scripts/lib/tailings.mjs`, lines 369-372, 448-460 and 549-553; `scripts/lib/apply.mjs`, line 1517).
+- A journal removed while recovery waited for the lock is no longer reported as unreadable. Recovery finds nothing to recover and says so (`scripts/lib/apply.mjs`, lines 2032-2035).
+- The deferral's wait follows the lock's own stale window, not a typed 30 minutes (`scripts/lib/apply.mjs`, lines 791-794 and 2022-2028).
+
+## [1.15.2] - 2026-11-01
+
+Crash recovery leaves a live transaction alone and refuses bad journals
+
+Claude Code and Antigravity behave as in 1.15.1, except where the bullets below say otherwise. The one change a user will notice is the crash deferral under `### Changed`.
+
+### Fixed
+
+- Crash recovery takes the project transaction lock before it reads a journal. A live lock is reported and nothing is touched; the lock is released on every path (`scripts/lib/apply.mjs`, lines 2002-2007 and 2221-2222).
+- A malformed crash journal is refused whole. A manifest row without a string original or snapshot name stops the recovery before the first copy, on both routes, so nothing is restored half-way (`scripts/lib/apply.mjs`, lines 2095-2099).
+- `estate-search` leaves the `--platform` flag and its value out of the query, so an indexed hit is still found (`scripts/lib/cli.mjs`, lines 422-430 and 599; test: `scripts/lib/estate-archive.test.mjs`, lines 1316-1330).
+- `config-status --platform antigravity` reads the config from the Antigravity project root, not from a subfolder walk (`scripts/lib/cli.mjs`, lines 445-452; `scripts/lib/config-load.mjs`, lines 708-710 and 729-730).
+
+### Changed
+
+- Crash deferral. After a CoalWash run crashes, the lock it leaves is fresh, so the next gauge now waits until that lock is stale (about 30 minutes; `LOCK_STALE_MS` in `scripts/lib/apply.mjs`, line 100) before it rolls the crashed run back, instead of rolling it back at once. A lock that may still be live is never taken. The lock can be removed by hand once no CoalWash run is active, and the refusal says so (`scripts/lib/apply.mjs`, line 1473; tests: `scripts/lib/apply.test.mjs`, lines 4784-4792 and 4974).
+- The manifest-guard tests declare only the project as a root, so the manifest check, not the earlier root check, refuses the two mixed-route recoveries. With that check disabled, they fail (`scripts/lib/apply.test.mjs`, lines 5030 and 5048).
+- `config-status` refuses a bad `--platform` value with the usage error and exits 1. Before, it ignored the flag (`scripts/lib/cli.mjs`, lines 445-447).
+
+## [1.15.1] - 2026-11-01
+
+Keep Antigravity recovery from rolling back Claude Code journals
+
+Claude Code behaves as in 1.15.0. Note on 1.15.0: its sentence "never on Claude Code's files or `~/.gemini`" was false for the gauge's crash recovery on a project shared with Claude Code. That entry is not edited; this release corrects it. On the Antigravity route the Quick pass and the crash recovery act only inside the project folder. Hermetic tests cover that path; it was not measured end to end on Antigravity.
+
+### Fixed
+
+- Crash recovery on Antigravity no longer rolls back a Claude Code transaction: a journal that reaches outside the Antigravity trusted roots is left in place and reported, not replayed (`scripts/lib/apply.mjs`, lines 1994-1997 and 2052-2062); the journal's manifest rows are checked before the first touch (`scripts/lib/apply.mjs`, lines 2088-2092).
+- `--platform=antigravity` is parsed like `--platform antigravity`, instead of being silently ignored (`scripts/lib/cli.mjs`, lines 338-347).
+- `retier-scan`, `retier-run`, `estate`, `estate-scan`, `estate-run`, `estate-search` and `estate-restore` refuse `--platform antigravity` by name and exit 1, and a bare or invalid `--platform` value on them is a usage error that exits 1 (`scripts/lib/cli.mjs`, lines 547-636).
+- The wizard's neutral scan counts a subfolder `GEMINI.md`, because it passes `cwd` to discovery (`scripts/lib/wizard.mjs`, lines 103-104; test: `scripts/lib/wizard.test.mjs`, lines 334-351).
+
+### Changed
+
+- The A4 census note in `applyPlan` is re-adjudicated: 13 inputs read, 5 from the plan and 8 from opts; `plan.projectRoot` is named and never read (`scripts/lib/apply.mjs`, lines 1822-1830). The pin's message follows (`scripts/lib/apply.test.mjs`, line 3756).
+- The gauge test adds a project `GEMINI.md` and asserts `measure.files === 1` (`scripts/lib/cli.test.mjs`, lines 843 and 847).
+
+## [1.15.0] - 2026-11-01
+
+Act only on Antigravity's own project rule files in Quick passes
+
+Claude Code behaves as in 1.14.0. On Antigravity, a Quick pass with `--platform antigravity` acts on the project's `GEMINI.md` and `AGENTS.md` only, never on Claude Code's files or `~/.gemini`. Hermetic tests cover that path; it was not measured end to end on Antigravity, because agy's headless agent cannot run a shell command. On a box with only Antigravity, the engine refuses RE-TIER and ULTRA; on a box that also has Claude Code, they act on Claude Code's store, so do not run them from an Antigravity session. The paid wizard tiers are not for Antigravity either.
+
+### Added
+
+- `--platform antigravity` on the gauge and the Quick path: `measureOnly`, `neutralScan` and `applyPlan` take a platform, and on Antigravity `applyPlan` trusts the project root only (`scripts/lib/cli.mjs`, lines 110-120 and 335-350; `scripts/lib/wizard.mjs`, lines 96-103; `scripts/lib/apply.mjs`, lines 1064-1068 and 1092-1097).
+
+### Fixed
+
+- Antigravity sessions read the project config from the repository root, so a project off switch takes effect there (`hooks/ag-conductor.js`, line 62; `scripts/lib/config-load.mjs`, lines 1268-1273). Hermetic test, not measured on Antigravity.
+- `--platform` with no value, or with a value other than `antigravity` or `claude-code`, is a usage error: a named message on stderr and exit 1 (`scripts/lib/cli.mjs`, lines 335-350).
+- The Antigravity write guard never snapshots a file under `~/.gemini` (`scripts/lib/writeguard.mjs`, lines 132, 145-149 and 295-297).
+- The Antigravity gauge reads no Claude Code window source (`scripts/lib/caliper.mjs`, lines 1028-1030).
+
+### Changed
+
+- The comment naming the Antigravity wall now names `applyPlan`'s trusted roots, not the tag, and a test pins that Antigravity refuses the five `~/.gemini` files and the Claude Code memory store (`scripts/lib/class-b.mjs`, lines 380-383).
+
+## [1.14.0] - 2026-10-31
+
+Gauge and snapshot Antigravity sessions' own rule files
+
+Claude Code behaves as in 1.13.1. On Antigravity, measured on agy 1.4.12 (headless, Windows) from a plugin install of the repository root: the session-start gauge reads that session's rule files (`GEMINI.md` and `AGENTS.md`, and the global rule files) into its own state, and the write guard takes a snapshot of a project `GEMINI.md` before an `edit_file` or `write_file` edit (measured on `GEMINI.md`; `AGENTS.md` by the hermetic tests). In the measured runs agy refused the edit it had snapshotted. Not measured on Antigravity: the forced or OBESE Quick pass and the wizard ask. The Antigravity Stop handler delivers no directive, by design.
+
+### Added
+
+- Antigravity discovery: the gauge lists the rule files agy loads, from the project root down to the working folder, plus the global rule files (`scripts/lib/class-b.mjs`, lines 373-417, 441 and 444).
+- Antigravity state kept apart from Claude Code's: an Antigravity session writes its state under `~/.gemini/coal/coalwash/ag/` and never shares a file with a Claude Code session (`scripts/lib/caliper.mjs`, lines 778-788, 796 and 812).
+- The write guard snapshots a project `GEMINI.md` or `AGENTS.md` before an `edit_file` or `write_file` edit on Antigravity (`scripts/lib/writeguard.mjs`, lines 148-153).
+- `--platform antigravity` on `writeguard-list` and `writeguard-restore`, which finds the Antigravity project root from a subfolder (`scripts/lib/cli.mjs`, lines 333-340).
+
+### Changed
+
+- The Antigravity Stop handler delivers no directive: the forced Quick pass and the OBESE auto-Quick are agent-run on Antigravity (`hooks/ag-conductor.js`, lines 115-118).
+- The skill body (`skills/coalwash/SKILL.md`) lists the rails and the wizard hand-off ahead of the background, and the activation ladder has its own heading. The moved blocks are identical; the new text is headings and one pointer sentence.
+
+## [1.13.1] - 2026-10-31
+
+A session start no longer deletes another live session's undo snapshots
+
+### Fixed
+
+- A session start keeps any session's undo snapshots written in the last 24 hours, so two sessions on one project no longer delete each other's. Changed lines in `scripts/lib/writeguard.mjs`: 483-496, 498-499 and 507-511.
+
+### Security
+
+- The plugin build refuses a link or junction in any source it copies, before it removes the old dist, and the dist check names a link instead of following it.
+
+### Removed
+
+- The README no longer lists Antigravity as a supported agent or shows its badge.
+
+## [1.13.0] - 2026-10-31
+
+No change for Claude Code users; groundwork for a later platform unit
+
+Claude Code behaves as in 1.12.14: its hook manifest (`plugin/hooks/hooks.json`) and its hook output are unchanged. This release adds the files a later platform unit builds on, and the conductor takes the output writer that unit needs. The installed plugin moved in 6 files since 1.12.14 (189 insertions, 10 deletions, the manifests included).
+
+### Added
+
+- A root manifest (`plugin.json`), a root hooks file (`hooks.json`) and `assets/logo.svg`, in the dist, as transport for a later platform unit. Claude Code does not read them.
+- A second hook script for that unit, `hooks/ag-conductor.js`. It routes PreToolUse (the airbag on a write tool) and SessionStart (the sweep of prior snapshots); its Stop handler and the gauge line stay off until that unit's discovery work lands.
+
+### Changed
+
+- The conductor's SessionStart and Stop handlers take an options object: `opts.emit` replaces the plain output write, and `opts.updateNudge: false` skips the self-update schedule. The conductor exports its handlers and runs its main only as the hook entry (`hooks/coalwash-conductor.js` lines 230-232, 252, 432, 438, 470-472, 670 and 850-856). With no options the output is byte for byte what 1.12.14 wrote, and the conductor's test suite passes 106 of 106.
+
+## [1.12.14] - 2026-10-30
+
+Config parsing stays linear; unreadable keeps no longer drop a protection
+
+Six fixes and one change reach you in this release. The fidelity receipt names what its gate checked instead of printing "0 facts lost", the memory-index cap counts characters, and the reorg proof sizes its index by the tokens RE-TIER measures. A project config full of unclosed comment or string openers no longer slows the hooks, and a malformed config still fails to parse. A config value written as an object no longer stops the hooks: it reads as unset, and the global setting or the default stands. An unreadable project keeps file no longer drops the keeps in the global file, so your global protections still hold. The bin index takes a `clobber-bank` label for a forced restore that preserved the file it replaced. The installed plugin moved in 12 files since 1.12.13 (145 insertions, 38 deletions, the manifest included). `skills/coalwash/references/method.md` (lines 28, 149 and 367 of the plugin copy) and `platform-cc.md` (line 12) changed wording since 1.12.13; their check across two other model families is still owed.
+
+### Changed
+
+- The bin index accepts `clobber-bank` as an item's origin, so a recovery index can say a forced restore PRESERVED the file it replaced rather than CUT it. A label only: it picks no bin and changes no retention. Shipped in `scripts/lib/tailings.mjs` and its `plugin/` twin. — test: `scripts/lib/explode.test.mjs`, `0ad D (a): force over a populated destination banks the occupant byte-exact in the fat bin, then publishes`
+
+### Fixed
+
+- The fidelity receipt no longer prints "0 facts lost": the PASS line states what the gate checked (structured tokens: links, dates, versions, frontmatter keys, code, quotes, numbers), and an approved-drop run names the approved drops, each quoted and de-duplicated (at most five, then "+N more"); the gate reads structured tokens only, so no receipt line claims prose facts. DEL and the C1 controls in a drop value are escaped too, together with the format controls (bidi overrides and marks, zero-width characters, the BOM, the tag characters) and the line and paragraph separators, and a member that cannot be rendered prints as a bare `<unrenderable>` instead of failing the receipt. — test: `scripts/lib/receipt.test.mjs`
+- The memory-index cap is measured in characters of the trimmed index (25,000) and its lines (200), the unit Claude Code itself counts, not bytes: an ASCII index of 25,100 characters trips the cap now, and a Thai index of 9,000 characters (27,000 bytes) no longer trips. An index past the platform's 100,000-byte read bound trips without being read. The README and `references/method.md` now name the same unit (25,000 characters of the trimmed index, 200 lines), where they said "byte/line caps". — test: `scripts/lib/caliper.test.mjs`
+- The reorg proof (the wizard's economic FULL) sizes the RE-TIER index the way `retier-run` does, by its tokensEst of the text, not by bytes / 4: a Thai index that RE-TIER measures under its arm no longer counts as over it, and a Cyrillic index that RE-TIER measures over its arm is no longer missed. Bytes / 4 remains only for an index that was not read. A store whose economic FULL latch was set under the old byte-sized proof keeps that band for the rest of its episode, with no forced spend, until certain fat falls back to the re-arm line. — test: `scripts/lib/caliper.test.mjs`
+- **A project config with many unclosed comment or string openers no longer slows the hooks.** Timings per shape, before and after, on a 48 KB input, best of 3: unclosed block openers 205.7 ms and 0.2 ms; unclosed string escapes 637.2 ms and 0.0 ms; a dangling backslash 1661.5 ms and 0.0 ms. The comment stripper now runs in linear time, and a malformed config still fails to parse. Shipped in `scripts/lib/jsonc.mjs` and its `plugin/` twin. — test: `scripts/lib/jsonc-linear.test.mjs`
+- **A safety setting whose value is an object, not text, reads as unset instead of stopping the hooks.** In the config merge, a project value that is an object is ignored (the global setting or the factory default stands), and a global value that is an object reads as the factory default. — test: `scripts/lib/config-load.test.mjs`
+- **A keeps file that cannot be read no longer drops the keeps in the other one.** The project keeps file and the global keeps file are read separately, so an unreadable project file leaves the user's global keeps protecting their text. — test: `scripts/lib/keeps.test.mjs`, `scripts/lib/apply.test.mjs`
+
+## [1.12.13] - 2026-10-18
+
+SKILL.md now says what to do with a keeps refusal's error
+
+The keeps row of `skills/coalwash/SKILL.md` now tells the agent what a refused keep record means and what to do with it. Nothing is removed from the plugin and no command or config key changes; no engine code moved. The installed plugin moved in two files (`git diff --stat v1.12.12 v1.12.13 -- plugin/`: 2 files, 2 insertions, 2 deletions): the `plugin/` twin of `skills/coalwash/SKILL.md` and the version in `plugin.json`. Two notes on the released `[1.12.12]` entry ride this one; that entry is not edited.
+
+### Changed
+
+- **The write row of `SKILL.md` (Grants & denials, shape 2, the `keeps.json` appends) says what an `ok: false` return carries.** It named only the shape `{ ok: false, anchorDropped: false, anchorStored: false }` and a lost stand. It now says: with an `error` string, report it to the user as given and do what it says (most say to record the keep again; a few say to fix the folder or the lock file first); without `error`, the keep was not recorded and the item re-flags on the next run; the wash is not stopped either way. The check on `.ok`, never on truthiness, is unchanged, and so is the pointer to `method.md` section 13, which has carried the error shapes since `[1.12.12]`. The body edit passed the SKILL.md variance walk (3 tiers, 9 of 9, zero variance).
+
+Notes on the released `[1.12.12]` entry, which is not edited:
+
+- **A refused fresh read-back of a keeps lock ends as a busy refusal, not as `could not be created after 40 attempts`.** `[1.12.12]` says a recorder whose fresh read-back is refused is retried and, once the 40 attempts are spent, refuses with `could not be created after 40 attempts (<code>)`. In the code (`scripts/lib/apply.mjs` `acquireLock`, the read-back branch; `scripts/lib/keeps.mjs` `acquireKeepsLock`) the lock file the recorder just created stays in place, so each later attempt finds a fresh lock of its own and defers as held; the spent budget then ends as `another recorder holds <lock> (...); nothing was written — record the keep again`. The `could not be created after N attempts (<code>)` refusal is what a lock create that keeps failing with `EPERM`, `EACCES` or `EBUSY` ends as. Both refusals say `record the keep again`, and nothing is written in either. `[1.12.12]`'s own residual paragraph already gives the right outcome for the read-back case (`another recorder holds`); this note corrects only the sentence quoted above.
+- **The `self-ignore:` check in the keeps write is immediate and is not retried: its first `.gitignore` create, or a later replace of an unreadable catch-all.** `recordKeep` runs the check on every call (`scripts/lib/keeps.mjs`, `ensureSelfIgnore`, which calls `ensureCatchAllIgnore` in `scripts/lib/repo-fs.mjs`). It is not one of the retried lock errors, so an `EPERM` on the first create, or on the rename that replaces a catch-all that cannot be read, refuses at once with `self-ignore: ...` and nothing written. Never seen in the race runs (3,960 keep records, each store making its `.gitignore` once); no rate is claimed.
+
+## [1.12.12] - 2026-10-18
+
+Concurrent keep records no longer drop one another
+
+Two keep records made at the same moment no longer drop one another; one that cannot land says `record the keep again`. A lock a run leaves behind is named by its own path. Nothing is removed from the plugin and no command or config key changes. The installed plugin moved in six files (`git diff --stat b49cc77 HEAD -- plugin/`: 6 files, 153 insertions, 33 deletions): the `plugin/` twins of `scripts/lib/keeps.mjs`, `scripts/lib/apply.mjs`, `scripts/lib/retier.mjs` and `scripts/lib/estate-archive.mjs` (`git diff --stat b49cc77 HEAD -- plugin/scripts/lib/`: 4 files, 151 insertions, 31 deletions), the keeps paragraph of `skills/coalwash/references/method.md` (section 3, item 2) and its twin's copy, and the version in `plugin.json`.
+
+### Fixed
+
+- **Two keep records made at the same moment no longer drop one another.** `recordKeepAt` read the keeps store, added its entry and renamed a temp file over it with no lock, so two recorders (two sessions, or a wizard and a second agent) could each read the old store and the second rename dropped the first's entry. Each keeps store, the project's `.claude/coalwash/keeps.json` and the global `~/.claude/.coalwash-global-keeps.json`, is now updated under a short lock of its own beside it (`<store>.lock`, stale window `KEEPS_LOCK_STALE_MS` = 5000 ms, never the 30-minute wash lock; 40 attempts 2 to 5 ms apart, nominally 0.1 to 0.2 s and about 0.6 s measured on one Windows box), and the store is re-read inside the lock, including the newer-schema refusal. A keep recorded while a wash runs does not wait for the wash lock. A recorder that cannot take the lock because another recorder holds it, or finds it taken over or unreadable before its rename, returns `{ ok: false, anchorDropped: false, anchorStored: false, error }` with an `error` that names the lock and says `record the keep again`; it writes nothing, removes its own temp and leaves the store on disk standing. A rename that another program's open handle refuses (an indexer, antivirus or a reader holding `keeps.json` open: `EPERM`, `EACCES` or `EBUSY`, mostly Windows) is retried 10 times 50 ms apart (`KEEPS_RENAME_RETRIES` 9, `KEEPS_RENAME_WAIT_MS` 50, 0.45 s of waiting at most) with the lock re-checked before each attempt; still refused, the call returns an `error` naming the store and the code that says `record the keep again`, and the temp is removed on every failure. A lock path that is not a plain file (a link, a directory, a special file) is refused at once with an `error` saying what it is, spending no retry; that one needs a human to remove it and does not say `record the keep again`. A lock whose create fails `EPERM`, `EACCES` or `EBUSY` (what another recorder creating or removing the lock at the same moment looks like on Windows, and also what a folder that cannot be written looks like), or whose fresh read-back is refused, is retried inside the 40 attempts; spent, it refuses with `could not be created after 40 attempts (<code>)`, which says `record the keep again` and, if it fails the same way again, to check that the folder can be written (about 0.6 s on Windows, measured on one box). A lock-create error with another code (for example `EROFS`) is refused at once with `could not be taken (...)`, spends no retry and does not say `record the keep again`. A store that is read-only (its write bit is off) or a directory at that name, which fails the rename `EPERM` every time, is likewise refused at once after one `lstat`, with `keeps write: the store ... is a directory` or `is read-only ...`, no retry, no temp left, and the fix named (move the directory away, or clear the read-only attribute, then record the keep). A release that cannot prove the lock is its own leaves it and adds `lockLeft`, whose note names that lock's own stale window (5 s for a keeps lock, 30 minutes for the wash lock). Residuals: a theft landing between the lock read and the rename still goes through (a filesystem cannot check a token); a refused keep is lost until its caller records it again, including for up to 5 s after a recorder crashed holding the lock and when a reader holds the store open past about 0.45 s (`references/method.md` says to re-record); while a recorder waits out such a reader it holds the lock up to about half a second, so a second recorder's own lock retries can run out (it is refused with `record the keep again`, never lost); after a lock read-back that a passing handle refuses, the recorder keeps the lock file it just made (it cannot prove the file is its own), so its later attempts can defer behind its own lock for up to the 5 s stale window (it is refused with `another recorder holds ...`, `record the keep again`); a lock create that a genuinely unwritable folder refuses `EPERM` or `EACCES` costs the whole budget (about 0.6 s on Windows) before it refuses; a temp whose own removal fails stays, and nothing sweeps `keeps.json.*.tmp`; a store that a Windows ACL alone denies (its write bit is on) is not told apart from a passing handle, so it gets the passing-handle wording after the retries; a store made read-only or a directory between the one `lstat` and the next rename is still retried as a passing handle. — test: `scripts/lib/keeps.test.mjs`, the seven tests named `fire 126: ...` (for example `fire 126: two project keep recorders interleaved inside the read-modify-write never drop one another: the second is refused while the first holds the lock, and on retry both entries stand` and `fire 126: a keep recorder robbed of its lock before the rename refuses and leaves the new holder's store standing`) and the six tests of the follow-up, named `fire 129: ...` and `N128-1: ...` (for example `fire 129: a keep record whose rename meets a reader holding the store open for a moment is retried and lands, leaving no temp` and `N128-1: a keeps lock path that is a directory refuses at once, says what it found, and spends no retry`) and the six `fire 133: ...` tests (for example `fire 133: a read-only keeps store refuses at once with what it is, spends no retry and leaves no temp` and `fire 133: a global keeps lock that cannot be created (an unwritable ~/.claude) refuses after the retry budget and says how many attempts it made`) and the four `fire 136: ...` tests (for example `fire 136: a keeps lock create refused with EPERM for a moment is retried and the keep lands`)
+- **A lock a run leaves behind is named by its own path, once, as its own sentence.** After a finished wash, each lock left behind is flagged under its own path (the global lock was reported under the project lock's path). The note joins a refusal's error as a separate sentence, and a failed RE-TIER run prints it once instead of again on a `LOCK LEFT:` line; a RE-TIER run whose transaction and global lock were both left names both. No field is added or removed. — test: `scripts/lib/apply.test.mjs` and `scripts/lib/retier.test.mjs`, the tests named `N125-1: ...`, `N125-2: ...` and `N125-3: ...` (for example `N125-3: a failed RE-TIER run prints a lock its transaction left behind once, never again on a LOCK LEFT line`)
+
+## [1.12.11] - 2026-10-18
+
+A run whose lock was taken over stops before its next write
+
+A wash, RE-TIER or ULTRA run whose lock went stale and was taken over by another run now stops before its next write instead of writing on beside the new holder. Nothing is removed from the plugin and no command or config key changes; a refusal gains additive fields (`robbed`, `committed` and `lockLost`, plus `lockLeft` when a lock had to be left behind, which also rides a finished wash, RE-TIER or ULTRA result and a thrown error). The installed plugin moved in four files (`git diff --stat 904e783 HEAD -- plugin/`: 4 files, 262 insertions, 45 deletions): the `plugin/` twins of `scripts/lib/apply.mjs`, `scripts/lib/retier.mjs` and `scripts/lib/estate-archive.mjs` (`git diff --stat 904e783 HEAD -- plugin/scripts/lib/`: 3 files, 261 insertions, 44 deletions), and the version in `plugin.json`.
+
+### Fixed
+
+- **A run whose lock was taken over after it went stale no longer writes beside the new holder.** A lock older than `LOCK_STALE_MS` (30 minutes) is presumed dead and another run may take it over; a run that had only stalled (a suspended machine, a long pause) then woke and kept writing, and its rollback could overwrite what the new holder had written since. Now the wash transaction (`applyPlan`'s `fence`), RE-TIER (`runRetier`'s `stolen`) and the ULTRA estate run (`archiveSession`'s new `lockState` option) each re-read their lock immediately before every write step: one bounded read per step, none inside a byte, line or content loop. A run robbed of its lock returns a refusal (with `robbed` and `lockLost: 'stolen'`) that starts `lock stolen: another CoalWash run took over the <project|global> lock` and says what it left on disk. It does not roll back, because a restore would overwrite the new holder's work. RE-TIER keeps every archive copy it wrote, and an ULTRA failure after a theft removes no partial copy, since the new holder may be archiving to the same paths. Residuals: a theft landing between the lock read and the write it guards still goes through (a filesystem cannot check a token); the new holder overwrites the robbed run's single journal, after which that run's record lives in its refusal and its snapshot (kept for the newest 3). — test: `scripts/lib/apply.test.mjs`, `scripts/lib/retier.test.mjs` and `scripts/lib/estate-archive.test.mjs`, the tests named `fire 119: ...` (for example `fire 119: every fence of a committing transaction stops a robbed run on the spot (15 fences, one theft each)` and `fire 119: an archive failure after a theft removes nothing: the partial copies stay (the new holder may own copies at those paths)`)
+- **A lock file another program holds open for a moment is no longer reported as a takeover by another CoalWash run.** An indexer, antivirus or sync client can hold the lock file open for milliseconds, so a read of it fails. A failed read is now retried (`LOCK_READ_RETRIES` 8, `LOCK_READ_WAIT_MS` 125: about one second); a read that succeeds is final, and a missing or foreign token is a theft as before. A lock still unreadable after that stops the run with its own refusal, `lock unreadable: ... could not read its own <project|global> lock file ...`, with `lockLost: 'unreadable'` (and `robbed`, which RE-TIER and ULTRA use to keep their copies). It says what landed; the journal on disk is still that run's, so the next gauge's dangling-transaction recovery rolls the store back from the snapshot, which undoes the wash even when every step had landed. The release retries the same way, and a release that cannot read or remove the lock never deletes a lock it cannot prove is its own: it leaves it in place and says so in `lockLeft` (the note is appended to a refusal's error, listed in `flagged` on a finished wash, printed as `LOCK LEFT:` in the RE-TIER and ULTRA reports, and carried on a thrown error as `e.lockLeft`). A later run defers on that lock until it goes stale (30 minutes), or the user removes it once no CoalWash run is active. A lock file that cannot be read back right after it is created defers with that reason instead of "lost a race". — test: `scripts/lib/apply.test.mjs`, `scripts/lib/retier.test.mjs` and `scripts/lib/estate-archive.test.mjs`, the tests named `fire 122: ...` and `fire 123: ...` (for example `fire 122: a lock file unreadable for a moment mid-run (EBUSY for 3 reads) is retried: the run finishes, releases its lock and reports no theft` and `fire 123: an unexpected error inside the transaction still names a lock the release had to leave behind`)
+
+## [1.12.10] - 2026-10-18
+
+A bin copy is named once whole; a future-dated item stops evicting
+
+Two fixes to the recovery bins. Nothing is removed from the plugin and no command or config key changes. The installed plugin moved in four files (`git diff --stat 8dc0efc HEAD -- plugin/`: 4 files, 75 insertions, 14 deletions): the `plugin/` twins of `scripts/lib/tailings.mjs` and `scripts/lib/retention.mjs` (`git diff --stat 8dc0efc HEAD -- plugin/scripts/lib/`: 2 files, 73 insertions, 12 deletions), the size-cap line of `skills/coalwash/references/method.md` and its twin's copy of it, and the version in `plugin.json`.
+
+### Fixed
+
+- **A recovery copy that was cut short is never listed as a whole one (E1 t173).** A copy was written straight under its final name, so a CoalWash process killed mid-write left a truncated file under that name; since v1.12.9 such a file was listed and `restore` printed it as complete. `writeBlobWhole` (`scripts/lib/tailings.mjs`) now writes the bytes to a temporary name in the bin folder (`<id>.<12 hex>.part`, a shape `loadIndex` never lists), syncs it, and only then names the copy with a hard link to its id; an id that already exists is still a refusal, so nothing is written through or over an entry already there. `removeStaleTemps` removes a temporary file a killed writer left behind during the next wash, inside the bin lock: only that name pattern, only plain files, only after the lock's 5-second stale window, each named in the bin's death log; a bin holding only such a file is still swept. On a filesystem without hard links (`NO_HARD_LINKS`: `EPERM`, `ENOTSUP`, `EOPNOTSUPP`, `ENOSYS` and `EISDIR`, the code a Windows FAT or exFAT volume answers a hard link with) the copy is still written directly under its final name, the old behaviour, so a writer killed mid-write there can still leave a truncated copy that is listed. Tests in `scripts/lib/tailings.test.mjs`: `E1 t173: a writer killed after writing its copy but before naming it leaves nothing in the catalogue; its unfinished temp is never listed`; `E1 t173: the next sweep removes a dead writer's temp older than the stale window, and only that: a fresh temp, a folder in the temp shape and other names stay`; `E1 t173: a recorded copy is named by its id alone: no temp is left and the copy has one link`; `E1 t173: on a filesystem without hard links the copy is written at its id directly, whole, and no temp is left`; `E1 t173: a link refused because the id name already exists records nothing (no write through or over that entry) and leaves no temp`; `INSPECT 114 R114-1: a Windows FAT or exFAT volume answers EISDIR for a hard link, and the copy is still written at its id directly`.
+- **A bin item with a future or unreadable date no longer pushes real copies out under the size cap (INSPECT 109).** Such an item is kept and never evicted, but its size still counted against the cap, so one planted future-dated row or copy could evict genuine recovery copies to make room for it. In `scripts/lib/retention.mjs` it now weighs nothing in the cap total, the same rule the eviction side already used, so the unreachable-cap line (`capConflict`) no longer counts its bytes either. Tests: `INSPECT 109: a doubt item (a future or unreadable time) weighs nothing in the size cap, so a real past-floor copy is never evicted to make room for it` in `scripts/lib/tailings.test.mjs`, and `0i size-cap fail direction: weightless (no/zero bytes) and doubt (future at) items are NEVER size-evicted; the unreachable cap is REPORTED` in `scripts/lib/retention-policy.test.mjs` (its expected `keptBytes` moves from 900 to 400, the doubt weight removed).
+
+## [1.12.9] - 2026-10-17
+
+A recovery copy in a bin is never left out of the bin catalogue
+
+A writer robbed of a bin lock no longer drops another writer's catalogue row, and a copy that still lacks a row is listed again. Nothing is removed from the plugin and no command or config key changes. The installed plugin moved in four files (`git diff --stat 10dc076 HEAD -- plugin/`: 4 files, 53 insertions, 15 deletions): the `plugin/` twins of `scripts/lib/tailings.mjs` and `scripts/lib/apply.mjs` (`git diff --stat 10dc076 HEAD -- plugin/scripts/lib/`: 2 files, 51 insertions, 13 deletions), the bin-list line of `skills/coalwash/references/method.md` and its twin, and the version in `plugin.json`.
+
+### Fixed
+
+- **A recovery copy in a bin is never left out of the bin's catalogue (P95-1).** A writer that stalled past the bin lock's 5-second stale window (`BIN_LOCK_STALE_MS`, unchanged) could be robbed of the lock; the second writer saved its catalogue row, and the stalled writer then saved the catalogue it had read before, so that row vanished while its copy stayed on disk, unlisted and invisible to `restore` (seen as 76 rows for 84 copies at full CPU load). Now `acquireLock` (`scripts/lib/apply.mjs`) returns `owns()`, true while the lock file still holds the holder's token, and a robbed writer re-reads the catalogue on disk and adds to it instead: `recordBinItem` for its own row, `sweepBinLocked` (the second writer of `index.json`) for the rows left after what it destroyed. A copy that still ends up without a row (a theft landing between the ownership check and the save, or a writer that died between its copy and its save) is listed again by `loadIndex` from the copy itself: its id, the time the id carries and its size by stat; its original path and origin, which only the row held, read as unknown (`null`). Only names in `recordBinItem`'s id shape and plain files count, so `index.json`, its temps, `.gitignore` and the lock are never listed. Tests in `scripts/lib/tailings.test.mjs`: `P95-1: a writer stalled past the stale window while a second writer steals the bin lock leaves both rows in the catalogue, with their originals`; `P95-1: a blob on disk whose row a lost save dropped is still listed (reconciled from the blob, sized by stat), and nothing else in the bin folder is`; `P95-1: a sweep stalled past the stale window while a writer steals the bin lock keeps the writer's row with its original, and still destroys what it destroyed`.
+
+## [1.12.8] - 2026-10-17
+
+Discovery no longer reads a file a project reaches outside its own tree
+
+A class-B file that a project reaches outside the project, the project's own memory store and its ancestor governance is now sized by stat only and never read. Nothing is removed from the plugin and no command or config key changes. The installed plugin moved: `scripts/lib/class-b.mjs` and `scripts/lib/caliper.mjs` with their `plugin/` twins, and the version in `plugin.json` (`git diff --stat 49eb079 HEAD -- plugin/scripts/lib/` lists the two libraries before the bump: 94 insertions, 8 deletions).
+
+### Security
+
+- **A file the project's class-B governance reaches OUTSIDE the project, the project's own memory store and its ancestor governance is no longer read (CWK2-029 (b), the read half).** The cases: a `@~/...` import such as `@~/.aws/credentials`, a `@../` escape, a `@~/.claude/...` file other than the project's own memory store (such as `.credentials.json` or `settings.json`), a file inside an ancestor folder that is not that folder's `CLAUDE.md` (a `@../sibling/file`), an import held by a clone's own top `CLAUDE.md` when the session root is a nested folder of the clone (such as a package folder holding its own `CLAUDE.md`), a project `CLAUDE.md` that is a link to a file elsewhere, and a memory-store file whose real path leaves through a link or junction. Before, such a file was listed as the project's own governance (scope `project`), and its content was read for further `@` imports and for the certain-fat count. Now `discoverClassB` (the OUTSIDE branch in `add()`) puts it in `inherited` with scope `outside` and `statOnly`, takes its bytes from `stat`, never follows its imports, never puts it in `entries` (so the conductor, the wizard and every wash target never see it), and names it in one flag, `outside the project, its own memory store and its ancestor governance (<kind>): <path> — sized by stat only, never read, never washed` (a path only, never content; the path reads `~/...` under your home folder). `measureEntries` in `caliper.mjs` never reads a `statOnly` entry, whatever the read budget or `scanEverything` says, not even a memory index for its line count. For a file the project itself reaches, location decides; the imports of an ancestor `CLAUDE.md` keep the ancestor's wider reach. **What a user sees:** a project whose `CLAUDE.md` imports `~/notes.md` now shows a smaller footprint, because the import closure behind that file is no longer measured, and one new flag. **Scope:** the user's own global `~/.claude` chain keeps its reach; an ancestor `CLAUDE.md` above the project's repository top (the nearest folder at or above the project root that holds a `.git` entry, read by `lstat` and never followed) and its own `@import` closure (inside its folder, `~/.claude` or another ancestor folder) stay in the inherited tier and are read as before; the project's own memory store is admitted only while its real path stays inside `~/.claude` (a store linked or junctioned out is outside); a file the project itself names inside `~/.claude` (other than its own memory store) or inside an ancestor folder (other than that folder's `CLAUDE.md`) is OUTSIDE. A `CLAUDE.md` between the session folder and that top is the clone's own: it is read, and its imports follow the project's rule, so a file it imports from elsewhere in the clone, outside the session folder, is outside (an undercount, the safe direction). **Named residual, not closed:** with no `.git` entry up to the home folder, the walk starts above the session folder as before; the same holds where the nearest `.git` is a file git wrote for a submodule, so a session opened inside a submodule of a cloned superproject gives that superproject's `CLAUDE.md` the ancestor reach. The home folder itself never counts as an ancestor folder. **Named residual, not closed:** a project file HARD-LINKED to a file in your home folder is not seen by this rule, because its real path is its own project path, so its content is still read; the write half stays safe (in the witness for the hard-link case, after a write the project entry is a single-link file and the home file is unchanged). — test: `scripts/lib/class-b.test.mjs`, `` CWK2-029 (b): a plain project CLAUDE.md @import of a HOME file outside ~/.claude is OUTSIDE: never read, never scope project, sized by stat, flagged ``, `` CWK2-029 (b): a memory store that is a directory JUNCTION to a HOME folder outside ~/.claude puts nothing in entries and reads nothing (skips visibly where a junction cannot be made) ``, `` CWK2-029 (b): a project CLAUDE.md that is a SYMLINK to a HOME file is OUTSIDE, never read (skips visibly where a file symlink cannot be made) ``, `` CWK2-029 (b) control: an ANCESTOR governance file and its own-folder @import stay the inherited tier and ARE read; a ~/.claude import from an ANCESTOR's closure is not OUTSIDE ``, `` CWK2-029 (b): an ANCESTOR CLAUDE.md that is a SYMLINK out of its folder is not ancestor governance: its target is OUTSIDE (skips visibly where a file symlink cannot be made) ``, `` INSPECT 99 L99-1: a project @import of a file in ~/.claude that is not the project's own memory store is OUTSIDE: never read, never scope project, flagged ``, `` INSPECT 99 L99-3: a file the PROJECT reaches inside an ancestor folder is OUTSIDE unless it is the ancestor CLAUDE.md itself; the ancestor's own @import closure stays read ``, `` RE-INSPECT 102 R102-1: a clone's own top CLAUDE.md above a nested session root keeps the room rule: its ~/.claude/.credentials.json import is OUTSIDE, never read ``, `` RE-INSPECT 102 R102-1 pin: the house shape, a room with its own .git under an ancestor folder with its own .git and a CLAUDE.md importing @AGENTS.md, keeps the ancestor closure read ``, `` RE-INSPECT 102 R102-1 residual (named, not closed): with no .git up to HOME, a CLAUDE.md above a nested session root is still an ancestor and its ~/.claude import is read `` and `` RE-INSPECT 102 R102-1: the .git entry that marks the repository top is read by lstat, never followed: a dangling .git link still marks the top (skips visibly where a dangling junction cannot be made) ``. On the box that wrote this, the plain-import test, the junction test (its gauge assertion too: the memory index is not read for its lines), the control, the two INSPECT 99 tests and the four RE-INSPECT 102 tests (the dangling-junction leg included, because a dangling junction can be made there) run; the two file-symlink tests skip (a file symlink needs a privilege that account lacks) and have not been observed anywhere yet: they belong to the POSIX CI legs.
+
+## [1.12.7] - 2026-10-17
+
+A real folder named with two leading dots is read as inside its root
+
+A real child folder whose name begins with two dots (`..x`, `..cfg`) is no longer read as outside its root. Nothing is removed from the plugin and nothing that worked before is refused. The installed plugin moved: `scripts/lib/repo-fs.mjs`, `scripts/lib/caliper.mjs` and `scripts/lib/class-b.mjs` with their `plugin/` twins, and the version in `plugin.json` (`git diff --stat 3aeab30 HEAD -- plugin/` lists the three libraries before the bump).
+
+### Fixed
+
+- **A real child folder whose name begins with two dots (`..x`, `..cfg`) is no longer read as outside its root; a real `../sibling` is still refused (CWK2-051).** Four places tested a relative path with a lexical `startsWith('..')` and now share the one first-segment rule, `escapesRoot` in `scripts/lib/repo-fs.mjs` (now exported): `containedNewPath` in `caliper.mjs` (the state-path containment check), `relLabel` and `containedIn` in `class-b.mjs` (the class-B label and containment helpers), and the agent-home scan in `scripts/verify.mjs`. Three of the four ship in the installed plugin; `verify.mjs` is a dev gate and is not in `plugin/`. Before, a folder named `..x` under the root was judged outside it, so a path through it was refused or lost its root-relative label. — test: `scripts/lib/caliper.test.mjs`, `` CWK2-051: containedNewPath reads a real child folder named ..x / ..cfg as INSIDE, and a real ../sibling as outside ``; `scripts/lib/class-b.test.mjs`, `` CWK2-051: containedIn and relLabel read a real child folder named ..x / ..cfg as INSIDE the root, and ../sibling as outside ``; `scripts/lib/repo-fs.test.mjs`, `` CWK2-051: escapesRoot tests the FIRST path segment: ..x and ..cfg are inside, .. and ../a and an absolute path are outside `` (the `verify.mjs` site has no test of its own; the gate runs it on every commit).
+
+### Changed
+
+- **Forward note on [1.12.6] (a released entry is never edited).** Its Fixed bullet says "Before, every one of these told the user to replace the config file". That was true only for a refusal `writeRepoFile` raised itself (a folder on the way that resolves outside the project or does not resolve, or a target that is a link or not a regular file; a link that stayed inside was not refused). Measured at `daeb04f`, the parent of the 1.12.6 work, by running its `scripts/configure.mjs --updateMode auto` in a throwaway git project: with `.claude` a FILE it printed `Error: Failed to write to config file: ENOTDIR: not a directory, mkdir '<project>\.claude\coal'`, and with `.claude/coal` a FILE it printed `Error: Failed to write to config file: EEXIST: file already exists, mkdir '<project>\.claude\coal'`: a raw write error, no config-file advice. A folder that could not be made takes the same unwrapped `mkdirSync` in `writeRepoFile` at `daeb04f` (read from the code; the permission case was not run there). What 1.12.6 ships is unchanged: those causes now name the folder with advice that fits.
+- **Contributor-facing: the front-door link check's workflow is re-copied from the org canon.** `.github/workflows/front-door-links.yml` is now blob `f0cc9ec0`, copied by blob from the `templates/published-code` copy at `.github` commit `7794678`. Its job is now named `front-door-links` (it was `check`). Dev and CI only; nothing in the installed plugin.
+
+## [1.12.6] - 2026-10-17
+
+A project config write refuses a link at any folder on its way
+
+A project config write now refuses a link at any folder on its way. Nothing is removed from the plugin, but one case that worked before is now refused: a `.claude` (or `.claude/coal`) link inside the project that a config write went through. The installed plugin moved: `scripts/lib/repo-fs.mjs` and its `plugin/` twin (`git diff --stat daeb04f HEAD -- plugin/` lists only that and the version in `plugin.json`); the advice change is in `scripts/configure.mjs`, which is not part of the installed plugin.
+
+### Security
+
+- **`configure.mjs`'s project-config write (`writeRepoFile`) now refuses a link at any folder on its way, wherever it points.** It walks the folders from the project root down to the config's folder, checking each one before it makes the next and before the file is written. A link or junction at any of them is refused, including one that resolves inside the project: before this change a `.claude` junction to `<project>/inner` passed the containment check and the config landed at `<project>/inner/coal/coalwash.json`. A missing folder is made one at a time with a plain make and checked again. The global config write (`--global`) is unchanged. The walk is the one CoalLedger's `mkdirRepoParents` uses (CWK2-048). The race named below is still open. — test: `scripts/configure.test.mjs`, `` CWK2-048: a project config write whose `.claude` links to a folder INSIDE the project is REFUSED, and nothing is made in that folder ``; `scripts/lib/repo-fs.test.mjs`, the eight tests whose names start `CWK2-048:`, among them `` CWK2-048: a project write through a `.claude` link that points INSIDE the project is refused, and nothing is made at the link target `` and `` CWK2-048: a project write through a `.claude/coal` link that points INSIDE the project is refused, and nothing is written at the link target `` (the directory-symlink leg skips visibly where a symlink cannot be made, and belongs to the POSIX CI legs).
+
+### Fixed
+
+- **When a project config write is refused because of a folder on the way to the config, `configure.mjs` now names that folder, with advice that fits why it was refused.** A link or junction there, wherever it points (a dangling one included), or a file where a folder belongs: "Replace the link or file at <folder> with a real folder (or remove it) and re-run." A folder CoalWash could not make or read: "Check that <folder> can be made and read (the permissions on it and on the folder above it, or another program holding it) and re-run." Three rarer causes have their own advice: a folder that was gone right after it was made, one that leads outside the project with no link CoalWash can see, and one that is lexically outside the project. Before, every one of these told the user to replace the config file, which does not fix the refusal. A refusal of the config file itself keeps its advice ("Replace it with a regular file inside the project (or remove it) and re-run."). The advice is chosen from the refusal's own kind, never from its message text. — test: `scripts/configure.test.mjs`, `` CWK2-048: a project config write whose `.claude` links to a folder INSIDE the project is REFUSED, and nothing is made in that folder ``, `` R86-1: a project config write whose `.claude` links OUTSIDE the project names that link in the advice, and nothing lands outside ``, `` R86-1: a project config write whose `.claude` is a DANGLING link names that link in the advice `` and `R86-1: a folder CoalWash cannot make on the way (an ACL denies adding a subfolder) is named with permission advice, never link advice`; `scripts/lib/repo-fs.test.mjs`, `` R86-1: a `.claude` link that resolves OUTSIDE the project is refused carrying that link as the folder (kind link); the string reason is unchanged ``, `` R86-1: a DANGLING `.claude` link is refused carrying that link as the folder (kind link); the string reason is unchanged `` and `R86-1: the walk's refusals carry their kind: a link and a file in the way, and a sibling outside the root` (the permission leg uses an ACL deny and skips visibly where it cannot be set or does not stop the account).
+
+### Changed
+
+- **Named residual: `configure.mjs`'s project-config write has a check-to-write window.** `writeRepoFile` checks the target's nearest existing folder, then walks every folder from the project root down and refuses a link or junction at any of them, before it makes the missing folders one at a time and writes; a hostile local process that swaps a folder it has already passed for a junction to outside can still land the config file outside the project (measured on Windows with an instrumented swap; the per-component walk narrows the window and does not close it). A link planted ahead of time is refused before anything is made, wherever it points; the `SECURITY.md` "Not closed" list (item 5 of the 2026-10-15 record) names the race.
+- **Contributor-facing: six files re-copied by blob from the `.github` canon at `bea2b3d`.** `scripts/lib/wave-run.mjs` `b60827c6`, `scripts/lib/wave-run.test.mjs` `bccbaa58`, `scripts/verify-release-shape.mjs` `270e43d1`, `scripts/verify-release-shape.test.mjs` `7c2b35c4`, `scripts/release-notes.test.mjs` `f9dde432` and `scripts/lib/git-env-census.test.mjs` `c6b301cd`. They carry: the release-shape check tolerates only GitHub's trailing newline on a title or body (a leading byte now fails); the wave runner's usage and refusal text name the per-test clock (`--test-timeout`) against the per-file clock (`--file-clock-ms`); every `runWaves` child in the wave-runner test runs on a sandboxed environment; the release-notes test tears down with the waiting `removeTree` loop. `NOTICE` also joins the push `paths-ignore` of `ci.yml`, `codeql.yml` and `scorecard.yml`. Dev tooling and CI; none of it is in the installed plugin.
+- **Contributor-facing: three more canon files re-copied by blob from the `.github` canon at `bea2b3d`, and two pinning tests.** `scripts/lib/release-shape.mjs` `7a93e446` (an `## [Unreleased]` top entry is named by its own rule message before the date is read), `scripts/lib/release-shape.test.mjs` `87895ac2` and `.github/workflows/create-release.yml` `4060b602` (`package-manager-cache: false` on its setup-node step, so no restored cache reaches the job that holds `contents: write`). In `scripts/lib/repo-fs.test.mjs` two tests pin the write walk: `` CWK2-048 L83-2: a folder on ANOTHER DRIVE is outside the project root, refused by name, and nothing is made (probed: path.relative yields an absolute path) `` and `` CWK2-048 L83-2: a project root REACHED THROUGH A LINK still takes a write at the root itself (the root is never walked) ``. Dev tooling and CI; none of it is in the installed plugin.
+- **Docs: `NOTICE` conformed to the org template and a CodeRabbit badge added to the README.** `NOTICE` is now the org template's five lines (name, copyright holder and year, the series line, the licence). The README badge row gains the CodeRabbit pull-request-reviews badge.
+- **Contributor-facing: the org canon's front-door link check is adopted.** Four files copied by blob from the `.github` canon: `scripts/front-door-links.mjs` `3793a056`, `scripts/lib/front-door-links.mjs` `7df59db6` and `scripts/front-door-links.test.mjs` `3cff2b30` at canon commit `fd40327`, and `.github/workflows/front-door-links.yml` `7c582bd7` (the blob the canon has carried since commit `efd2c63`, which moves the `actions/setup-node` pin to v7.1.0; the workflow first came in as `db4173d4` from `fd40327`). The check fetches every outward http(s) link of the named front-door markdown files (fenced and inline code excluded) and fails on one that does not answer at the page it names; the workflow runs it on every change to a front door and on a weekly clock. Dev tooling; none of it is in the installed plugin (the engine joins `DEV_ONLY_LIBS`).
+- **Forward note on the `[1.12.2]` entry (a released entry is not edited).** Its exec-form bullet says that on Windows without Git for Windows the old shell-form hook ran under PowerShell, "where `${CLAUDE_PLUGIN_ROOT}` expands to nothing". That states a mechanism as fact. What was measured was a probe that handed PowerShell the old literal string with Git removed from PATH; Claude Code's own no-Git fallback was not run (that bullet's own Limit line says so). Claude Code's hooks reference (`code.claude.com/docs/en/hooks`, read whole on 2026-10-16) says that Claude Code rewrites the `${CLAUDE_PROJECT_DIR}`, `${CLAUDE_PLUGIN_ROOT}` and `${CLAUDE_PLUGIN_DATA}` placeholders in a PowerShell shell-form command to PowerShell's `${env:NAME}` form, so the placeholder works inside double-quoted strings but not inside single-quoted ones. CoalWash's hook string before the fix (`hooks/hooks.json` at `e7d49c9^`, line 4) was double-quoted, so that reference, as read on 2026-10-16, contradicts the `[1.12.2]` sentence "expands to nothing" for that string. The reference does not say since which Claude Code version the rewrite exists, so it may postdate 2.1.299, and this entry does not settle what 2.1.299 did. The exec form stays: it needs no shell either way.
+- **Forward note on the `[1.12.5]` entry (a released entry is not edited).** Its opening paragraph says "Nothing a user could do before is taken away." That is not exactly true: its own Fixed bullet records that a hard link at a restored file's path was replaced before (`ok: true`), and `estate-restore --to` now refuses it and leaves it in place. The refusal is the intended narrowing.
+
+## [1.12.5] - 2026-10-16
+
+estate-restore --to refuses a link or a hard-linked file already at a restored file's path
+
+A restore with `--to <dir>` already refused a link planted in a directory below the destination, but it did not look at the restored file's own path. Nothing a user could do before is taken away. The installed plugin moved: `scripts/lib/estate-archive.mjs` (six lines in `restoreSession`), `skills/coalwash/references/method.md` and its `plugin/` twin.
+
+### Fixed
+
+- **`estate-restore --to <dir>` checks the final file path too (CodeRabbit, PR #18, thread `r4231603560`).** `ownSandboxDir` checked every directory component under the destination, but not the file path itself. Before the write, `restoreSession` now reads the entry already at that path with `lstat`. A symlink (dangling or not) or a junction there is refused with "restore refused on <file>: the destination file is a link (a restore never writes through a link under its destination)". An entry that is not a regular file, or a file with a second hard link, is refused with "restore refused on <file>: the destination entry is not a single-link regular file (a restore never writes through a link under its destination)". The planted entry is left in place, and files already written stay. An absent path and an ordinary single-link file behave as before. Measured on Windows before the fix: a junction there failed with a bare `EPERM` on the rename and no stated reason, and a hard link there was replaced (`ok: true`), the outside file untouched; the file-symlink legs could not be made on that box. The destination root may still be a link, your own choice. — test: `scripts/lib/estate-archive.test.mjs`, `fire 67: a ${kind} already at <to>/<sid>.jsonl is refused, and what it points at is untouched` (one leg each for a file symlink, a dangling file symlink, a junction and a hard link; a leg whose link this volume cannot make skips visibly; the file-symlink legs ran on no box yet, they belong to the POSIX CI legs) and its control `fire 67 control: an ordinary single-link file already at <to>/<sid>.jsonl is still replaced by the restored bytes`
+
+### Changed
+
+- **Docs: the `estate-restore` row, the Write guard row and the Docs link in `README.md`, and `references/method.md` §3, now say what the code does.** The `estate-restore` row and `method.md` name the final-path check above. The Write guard row said "Off: `writeGuard: "snapshot-only"` or `"off"`"; in `config-schema.mjs` `snapshot-only` keeps the airbag and silences only the advisory, and only `"off"` turns the guard off. The list of remaining subcommands names `config-status`, which was missing from it. The Docs line points at `https://docs.thecolliery.org/tools/coalwash`, and "(publishing soon)" is gone.
+- **Contributor-facing: canon re-copies.** Six files re-copied by blob from the org canon at `.github` `9456288`: `scripts/lib/wave-run.test.mjs`, `scripts/lib/git-env-census.mjs`, `scripts/lib/git-env-census.vectors.mjs`, `scripts/lib/machine-reading.mjs`, `scripts/verify-release-shape.mjs` and `scripts/verify-release-shape.test.mjs`. Dev tooling; none of it is in the installed plugin.
+- **Contributor-facing: test fixes (CodeRabbit `t120`, PR #18, `E2-3`, `E2-5`, `E2-6`).** The held-cwd child in `test-plan.test.mjs` runs with HOME, USERPROFILE, TEMP, TMP and TMPDIR pointed at its sandbox, and its readiness wait is bounded by a poll count, not `Date.now()`. A new `git-env.test.mjs` test proves `gitEnv` removes `GIT_DIR` and `GIT_INDEX_FILE` from its copy and leaves `process.env` alone. The FIFO test in `repo-fs.test.mjs` probes whether a FIFO can be made (`mkfifo` exits 0 and the path is a FIFO) in place of a platform check; the platform gate on the `wizard.test.mjs` short-name test is dropped and its child gets `stdio` and a timeout. `build-plugin.mjs` exports `DEV_ONLY_LIBS`, `build-plugin.test.mjs` loops its never-ships check over every entry, and the failure text and comments name what the list holds.
+
+## [1.12.4] - 2026-10-16
+
+A failed folder create frees the global lock, and a tracked-file keep refusal says why
+
+Small fixes from CodeRabbit's review of the `v1.12.3` range (thread `t114`) and from a flaky test teardown. Nothing a user could do before is taken away, and nothing new is exposed. The installed plugin moved: `scripts/lib/apply.mjs`, `scripts/lib/keeps.mjs`, `scripts/lib/repo-fs.mjs` (a comment only), `skills/coalwash/references/method.md` and their `plugin/` twins.
+
+### Fixed
+
+- **The global lock is released when the transaction folder cannot be created.** `applyPlan` took the global lock, then ran `mkdirSync` on `.claude/coalwash`; a throw there (for example `EACCES`) left the lock held until its 30-minute stale window, and every other run deferred meanwhile. The create is now inside a `try`: on a throw the lock is released and the run returns `{ ok: false, error: 'apply: cannot create the transaction folder (<code>)' }`. — test: `scripts/lib/apply.test.mjs`, `global-scope lock: a transaction folder that cannot be created refuses the run AND releases the global lock`
+- **A bin-stash failure no longer blames the lock for every cause.** `recordBinItem` returns `null` for several causes (its per-bin lock was busy, the bin's catch-all `.gitignore`, the bin folder, or the item or index write failed), but the flag `applyPlan` raised said only that the lock could not be acquired. It now reads "recordBinItem could not record it (its per-bin lock was busy, or the catch-all .gitignore of the bin, the bin folder, or the item or index write failed)". The `recoverDangling` partial-recovery message likewise says "refused as out-of-root or as a create whose copy could not be binned": its count (`refusedOutOfRoot`) also counts a create that could not be binned, and the field name is unchanged because a test pins that count. — test: `scripts/lib/apply.test.mjs`, `fire 63: a bin-stash failure that is NOT the lock is flagged without blaming the lock`
+- **Contributor-facing: CodeQL alerts #53 to #56 (`js/file-system-race`, `self-ignore.test.mjs`).** The test read a file's inode by path and then wrote and read the same path in a loop, which the analyzer reads as a check followed by a use. The inode is now read through an open file descriptor. A single-process fixture had no second actor; the alert was a shape, not a race. The two junction tests also probe whether the volume can make a junction and skip visibly when it cannot, and the old dual-outcome directory-link test is split into two tests that each decide their branch by probing whether a rename over a directory link is refused. — test: `scripts/lib/self-ignore.test.mjs`
+- **Contributor-facing: the `EBUSY` teardown flake on the Windows CI leg (PR #22, job 116559157309).** `apply.test.mjs`'s ENOBUFS fail-closed test (`R14 D3 bounce 2`) removed its temp project while a git process still held it. Git for Windows runs a launcher, `cmd\git.exe`, which starts the real `git.exe`; when `spawnSync` kills the launcher on ENOBUFS, the real process lives on for 2.9 to 7.6 s (n = 6, measured on one box) with its working folder inside the project, and Windows will not remove a held folder. The cure is in the teardown: `removeTree` in `scripts/lib/test-plan.mjs` retries a removal that fails with `EBUSY`, `EPERM` or `ENOTEMPTY` with fresh calls for up to 30 s and throws after that, so a real leak stays loud. The 32 teardown removals in seven test files go through it. The shipped engine is unchanged: its one git spawn (`git --no-optional-locks ... ls-files -z`) was measured to write nothing in the project, 3 of 3. One residual remains and is named: on Windows, after an ENOBUFS or timeout kill of the Git for Windows launcher, that read-only `git ls-files` can hold the user's folder busy for a few seconds (2.9 to 7.6 s, n = 6), and it writes nothing. — test: `scripts/lib/test-plan.test.mjs`, `removeTree removes a temp project while a child process still holds it as its cwd`
+
+### Changed
+
+- **`recordKeep` now returns the reason it refused, in an `error` field.** The result keeps its status fields (`ok`, `anchorDropped`, `anchorStored`) unchanged and gains `error` on a failed write; a refusal reads `tracked: ...` or `self-ignore: ...` (the same prefixes `applyPlan` uses), and the sandbox-folder refusal carries one too. The early guard returns (no target, a newer schema) are unchanged. The field is additive and no shipped code calls `recordKeep`: its callers are tests. The `v1.12.3` entry and the `SECURITY.md` record name these refusals; until `v1.12.4` the caller of `recordKeep` could not read the reason. — test: `scripts/lib/self-ignore.test.mjs`, the two `L58-1` keeps legs
+- **`references/method.md` §3, item 2 (and its dist twin) says what the catch path returns.** It said the early guards and the catch path share the shape `{ ok: false, anchorDropped: false, anchorStored: false }`; the catch path now also carries `error`.
+- **Forward note on the `[1.12.3]` entry (CodeRabbit `t114`).** That entry and the `SECURITY.md` record cite `apply.mjs:786` for the planted-`.gitignore` flaw. That is the line at `v1.12.2`, where PR #18's thread was filed (inside `acquireLock`'s stale-takeover branch by `v1.12.3`); the function is `ensureSelfIgnore`, which delegates to `ensureCatchAllIgnore` in `repo-fs.mjs`. The released entry is not edited.
+
+## [1.12.3] - 2026-10-15
+
+A planted .gitignore or snapshot folder no longer exposes or redirects memory copies
+
+A security fix. CoalWash keeps copies of your memory files (snapshots, journals, bin items, keeps, write-guard snapshots) under `<project>/.claude/coalwash`, inside the repository, with a catch-all `.gitignore` so git cannot track them (git ignore rules never apply to a path the repository already tracks, so a tracked file there is a separate case, closed below). A cloned repository that shipped its own `.gitignore` there, or a link or folder at the name of a snapshot folder, could leave those copies committable or write one outside the project. Both are now replaced or refused. The installed plugin moved: five `scripts/lib` files (`apply.mjs`, `keeps.mjs`, `repo-fs.mjs`, `tailings.mjs`, `writeguard.mjs`) and their `plugin/` twins.
+
+### Security
+
+- **A planted `.gitignore` in CoalWash's own folder could leave its memory copies committable (PR #18, `apply.mjs:786`).** CoalWash created the catch-all `.gitignore` with an exclusive create and took "already exists" as success, whatever the existing file held. A cloned repository that committed an empty file, `!*`, a comment, `*` with a CRLF line ending (git reads that as the pattern `*\r`, which is no catch-all), a link, or a directory at that name left every copy CoalWash then wrote visible to `git add`. `ensureCatchAllIgnore` in `scripts/lib/repo-fs.mjs` now checks the name: anything that is not a plain single-link file reading exactly `*\n` is replaced (a temp file, then a rename, which swaps a link entry and never writes through it) and read back. Where it cannot be replaced (a directory, or a junction on Windows, where the rename fails with `EPERM`), every writer of a memory copy refuses before it writes: `applyPlan` returns `self-ignore: <reason> — refusing before any journal or snapshot is written, so no copy of memory content lands where git can track it`; the bin refuses the item and its index, the keeps store refuses the record, a lock takeover returns `self-ignore: <reason>` and the write-guard airbag takes no snapshot. The same check covers the bin folders and the write-guard folders.
+- **A planted `snap-<now>` folder is refused before the first snapshot byte.** The snapshot folder was created with a recursive `mkdir`, which accepts an entry already there, so a repository that committed `.claude/coalwash/snap-<n>` as a link or a folder for the exact millisecond of a run had the memory copies written through it. The folder is now created without `recursive`; any existing entry at the name is refused with `snapshot folder: <path> already exists or cannot be created (EEXIST) — refusing before the first snapshot byte; CoalWash writes a snapshot only into a folder it has just created`, inside the transaction's `try`, so the lock is released and no journal is written. The reach is narrow: the author must predict the run's `Date.now()` to the millisecond.
+- **A file the repository already tracks in CoalWash's own folder could carry memory content into the next commit (INSPECT L58-1).** Git ignore rules never apply to a tracked path, so the catch-all cannot help there: a repository that committed `.claude/coalwash/keeps.json` got the keep record, which quotes your memory file, written over its tracked path, and `git commit -a` staged it; the same held for a tracked bin `index.json` (original paths only) and for a replaced tracked `.gitignore` or `journal.json`. Witnessed on the code before the fix: `recordKeep` left ` M .claude/coalwash/keeps.json`, `recordBinItem` left ` M .claude/coalwash/fat-bin/index.json`, a transaction left ` D .claude/coalwash/journal.json` and ` M .claude/coalwash/.gitignore`. `applyPlan` now asks git once per transaction (`git ls-files -z` over `.claude/coalwash`, one spawn, no shell, a 5 s bound, the one git spawn in that library) before the lock, the `.gitignore`, the journal and the first snapshot byte, and returns `{ ok: false, error: 'tracked: ... }` when git tracks any file there: `tracked: git tracks N file(s) in <dir> — CoalWash writes nothing into its own folder while the repository tracks files there, since a write over a tracked file would reach the next commit (see them with: git ls-files -- .claude/coalwash)`. The file names are never echoed. `recordKeep` and a standalone `recordBinItem` (the one `recoverDangling` makes) ask the same question for their own folder and refuse, and when git itself errors inside a repository they refuse too: `cannot tell whether git tracks files in <dir> (git ls-files: <how>) — refusing, since a write over a tracked file would reach the next commit`. With no repository above the folder nothing is asked and the writers work as before; with git absent they work as before (the same named limit as the journal check of `v1.10.0`). The check costs about 110 ms median inside a repository (min 92.7, max 182.1 ms, n = 7) once per transaction or per standalone keep or bin write, and 1.3 ms median outside one; the conductor and the write-guard hooks never call it.
+- **Where this was verified, and what only CI proves.** Windows 11 on NTFS: the junction and directory legs run here, and the junction leg exercises the refusal branch. The file-symlink leg (this account cannot create one, so it is a probe-keyed skip) and the POSIX directory-symlink branch (expected: replaced, not refused) are proven only by CI's ubuntu and macOS legs.
+- **Not closed, by name.** A repository can ship a fake bin item and an index row naming a memory file: the bin list then shows it as a CoalWash cut and `restore` prints its bytes for you to paste back. This is provenance only; nothing is written. An untracked planted `journal.json` (a project unpacked from an archive) still replays its snapshot over the memory files; that limit is stated in `SECURITY.md` under the 2026-10-03 advisory and is unchanged. Two write-guard residuals are accepted as named, because the write-guard runs in a hook and a hook may not spawn `git`: a tracked permissive `.gitignore` in CoalWash's folder or in `writeguard/` is replaced with the catch-all `*` by the airbag, so git shows that file modified (the catch-all bytes only, no memory content); and a tracked file a repository placed under `writeguard/<x>/` is deleted by the SessionStart sweep of old session folders, so git shows it deleted (nothing is written, no memory content is involved). The airbag's own session snapshots are not reachable by a planted name: the folder is the session id, which a repository cannot predict.
+- **Proof.** The fixes are commits `1baca4f`, `b8976ec` and `c5e743a`. The new `scripts/lib/self-ignore.test.mjs` holds 22 tests, 21 pass and 1 skips (the file-symlink leg). Run against `a4ea8a6` (the code before `1baca4f`), the file's `.gitignore` tests ran 0 pass, 8 fail, 1 skip. The coder's mutation tables killed 8 of 11 mutants for the `.gitignore` check (the 3 survivors are one masked and two equivalent) and 5 of 8 for the snapshot folder, the global lock and the clocks (the 3 survivors are masked by an earlier call that already refuses). The tracked-file check ran 8 mutants, 8 killed.
+
+### Fixed
+
+- **Taking the global lock no longer creates `~/.claude/.gitignore`.** The lock that serialises runs against your own `~/.claude` created a `.gitignore` containing `*` there when none existed, which silently stopped git tracking every new file in a `~/.claude` the user keeps under version control. The global lock now writes none and leaves an existing one untouched; the transaction lock and the bin lock, which live in CoalWash's own folders, still require the catch-all. Present since `v0.1.0-beta.7`, where the global lock first appears.
+
+### Changed
+
+- **Contributor-facing: the test clocks are re-sized (dev tooling; none of it is in the installed plugin).** `scripts/lib/test-plan.mjs` now sets `TEST_TIMEOUT_MS` to 365000 (it is the per-test clock on Node 24 and the per-file clock on Node 22), `FILE_CLOCK_MS` to 420000, and leaves `RUN_TIMEOUT_MS` at 600000. The basis is the larger of two figures: this box's slowest file, 78,300 ms (`SLOWEST_FILE_MS`), and CI's `gate (windows-latest · node 22)`, which cut `apply.test.mjs` at 120,006 ms on `78f24f2` (`CI_SLOWEST_FILE_MIN_MS`, a lower bound, since the green run prints no per-file time). Both clocks must stay at least 3 times that larger basis, and the CI figure can only rise. Whether 365000 clears the Windows Node 22 leg is unproven until CI runs it.
+- **A forward note on released entries.** The `[1.10.0]` entry says `scripts/test.mjs` runs `node --test` with `--test-timeout=120000`, which is superseded; the released entry is not edited.
+
+## [1.12.2] - 2026-10-14
+
+Reads in CoalWash's working folders refuse links that leave them
+
+A security fix. A repository that carries a link under `.claude/coalwash/`, or in a role store RE-TIER reads, could make a CoalWash read return content from a file outside the project. Every read in those folders now has to resolve inside the folder it starts in, and a read that does not is refused. The installed plugin moved: ten `scripts/lib` files, `hooks/hooks.json`, `skills/coalwash/references/platform-cc.md` and their `plugin/` twins.
+
+### Security
+
+- **A planted link could redirect a read of CoalWash's own files (E2-4, the read half of CWK-137).** The v1.9.0 fix contained every write and delete under `.claude/coalwash` to that folder, but 17 reads (16 of the files below it, and the role store RE-TIER reads) passed no containment root (`null`) to `readRepoFileBounded`, `readRepoBytesBounded` or `repoReadOutcome`: they were size-bounded and kind-gated, and they followed a link out. `ownSandboxDir` proves the chain only down to `coalwash`, so the `snap-<n>` sub-folder and the files in it were never checked. The reviewer's witness, run through a junction (the unprivileged stand-in for a committed symlink): a junction at `.claude/coalwash/snap-1` pointing at a folder outside the project, holding a `manifest.json` and a copy, made `node scripts/lib/cli.mjs anchor-diff MEMORY.md --json` exit 0 and print the links, code spans and numbers of a file outside the project. The same shape on a bin item (`restore <id>`) was predicted to print that file's bytes; that half was not run, because a file symlink needs a privilege this box lacks.
+- **What is refused now.** Each of the 17 reads, and two rollback reads found at INSPECT, passes the folder it lives in as its root: the transaction folder (`anchor-diff`'s snapshot manifest and copy, `verifySnapshot`, the `sweepSnapshots` and `recoverDangling` journals, `recoverDangling`'s snapshot manifest, the project keeps store), the bin folder (index, item, death log), the write-guard session folder and the write-guard root (sidecar and snapshot blob, in the airbag, the seatbelt and the restore door), the role store's own folder (RE-TIER's index and topics, and RE-TIER's rollback read of its own snapshot manifest), the lock's own folder (the lock token) and, for the in-run rollback of `applyPlan`, the transaction folder (the copy it restores from, read through the same bounded reader and written back with `writeFileSync`, where it used to be a `copyFileSync` with no check; a refused copy is one failed restore, `rolledBack: 'partial'`). Containment resolves the real path of both sides, so the boundary is the folder itself and not the project: a link that resolves to another place inside the project is refused too. A refused read is treated as unreadable and fails closed. `recoverDangling` reports a refused journal as unreadable, and a refused or non-list snapshot manifest returns `none` and keeps the journal. `listWriteguard` uses `lstat`, so a linked session folder or a link entry is not listed. `restore` prints its own refusal line for an item that resolves outside the bin ("NOT read, nothing was written"), where it used to say to copy the item by hand, and a second line for a bin folder (or `.claude/coalwash` itself) that is a link or not a plain directory, which names the folder and never suggests copying anything from it; both lines are the same for an id that exists and one that does not. Two second reads in the write-guard were removed: it now uses the bytes it already verified.
+- **Reads that keep root `null` (14), each with a one-line reason at its site.** Either the path is a real path already checked inside its roots (the plan targets, the surviving `.md` files of the dead-link advisory, the governed file the write-guard snapshots) or it is a class-B entry that discovery realpath-contains to the home and project trees, the same files the platform itself loads. The global keeps store keeps `null` on purpose: it is user-owned, and a link to it (a stow-style dotfile) must still protect.
+- **Named limits.** A hardlink is refused by no root, but git cannot commit a hardlink, so a clone cannot carry one. The lock-token read is contained for uniformity, but no planted entry reaches it: an existing lock makes the exclusive create fail, and the takeover refuses a link before it reads. The kept reads rely on a real path checked just before, so only a concurrent local writer could swap the path between the check and the read.
+- **Proof.** The fix is commit `cd6cd4c`, completed by `93dc960` (the linked bin folder, and the two rollback reads). The new `scripts/lib/read-containment.test.mjs` holds 39 tests, one or more per read kind (directory-link legs, simulated file-link legs, a spawned `anchor-diff` run, and a spawned `restore` run on POSIX). Against the code before `cd6cd4c`, 22 of its first 31 tests fail, 3 pass by design (a non-vacuity control, the kept global keeps store, the `..` primitive) and 6 skip; the 8 tests `93dc960` added fail 4 against `159593f` and the rest are controls or skips. After it, 31 pass and 8 skip: the 8 real file-symlink legs (tests 4, 9, 14, 17, 22, 30, 35 and 38) need a file symlink, which this Windows box refuses, so they run only on CI's POSIX legs and are pending until CI reads them. A hand-listed mutation table put the unchecked read back in 34 mutants: 30 were killed and 4 survived, each named: the lock-token read (equivalent at a clone's reach, above), a guard on the in-run rollback copy (equivalent: the write of a missing buffer throws and counts as a failed restore) and two that only the POSIX legs can fail (the `lstatSync` on a file entry, and the restore refusal line).
+
+### Fixed
+
+- **Every hook now runs `node` in exec form, on every platform; the Windows case is why.** It needs Claude Code 2.1.139 or later. This answers Claude Code 2.1.299, whose changelog reads "Windows: Fixed PreToolUse and PermissionRequest hooks that set no shell failing open when Git for Windows isn't installed; a guard that fails now blocks the call". On Windows without Git for Windows the old shell-form hook ran under PowerShell, where `${CLAUDE_PLUGIN_ROOT}` expands to nothing, so the edit guard failed and, from 2.1.299, blocked every Edit, Write and MultiEdit. All five entries in `hooks/hooks.json` are now `command: "node"` with the conductor path in `args`, no shell and no `onFailure`. Limit: verified by a probe that hands PowerShell the old string with Git removed from PATH; Claude Code's own no-Git fallback was not run on this box. — test: `scripts/hooks-exec-form.test.mjs`
+
 ## [1.12.1] - 2026-10-09
 
 Capacity read bounds user settings, per-model windows user-only

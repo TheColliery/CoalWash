@@ -21,11 +21,11 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execSync } from 'node:child_process';
+import { execSync, spawnSync } from 'node:child_process';
 
 import { physicalForCreate as pfcClassB, physicalOrNull as ponClassB, containedIn } from './class-b.mjs';
-import { pathWithin } from './config-load.mjs';
-import { physicalForCreate as pfcClassA, isContainedIn, snapshotSource } from './explode.mjs';
+import { pathWithin, volumeCaseFolds } from './config-load.mjs';
+import { physicalForCreate as pfcClassA, isContainedIn, snapshotSource, containment } from './explode.mjs';
 import { detonate } from './detonate.mjs';
 
 const WIN = process.platform === 'win32';
@@ -165,28 +165,51 @@ test('pathWithin REFUSES a non-canonical argument on EITHER side', () => {
   } finally { fs.rmSync(base, { recursive: true, force: true }); }
 });
 
-// DECLARED DEPENDENCY — this asserts a property of NODE, not of our logic.
-// `containedIn` (class-b.mjs, and the byte-identical copy in apply.mjs) is the THIRD
-// containment shape: `path.relative` over an array of roots, carrying NO explicit
-// case-fold of its own. It is case-insensitive on win32 only because Node's win32
-// `path.relative` folds case internally. We do not own that behaviour and never
-// declared it. Asserting it here means that if it ever changes, it surfaces in OUR
-// gate — not in a user's containment check. The twin-pin tests above cover the other
-// two shapes (pathWithin / isContainedIn), which fold case explicitly.
-test('DEPENDENCY (win32): path.relative case-folds, which is the only reason containedIn is case-insensitive', (t) => {
-  if (!WIN) { t.skip('win32-only property — POSIX paths are case-SENSITIVE by design'); return; }
+// containedIn (class-b.mjs) is the THIRD containment shape. Since 976 (F1, round 6) it no longer
+// leans on Node: it folds case exactly where the folder's own probe measures an insensitive folder
+// (config-load's volumeCaseFolds, the same probe explode's isContainedIn uses). The rows below pin
+// that on an insensitive folder, where the case-variant IS the same folder. The case-SENSITIVE rows
+// live in the table above and in case-held.test.mjs.
+test('containedIn follows the folder probe: a case-variant of an INSENSITIVE folder is contained', (t) => {
+  // round 7 (F993-3): no platform gate. The probe below measures the folder; a case-sensitive volume skips by name there.
   const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'CW-TWINPIN-FOLD-')));
   const child = path.join(base, 'a', 'b');
   try {
+    if (!volumeCaseFolds(base, false)) { t.skip('NAMED SKIP: this volume is case-sensitive, so there is no insensitive folder to fold'); return; }
     assert.strictEqual(containedIn(child, [base]), true, 'sanity: same-case child is contained');
     assert.strictEqual(containedIn(child.toUpperCase(), [base]), true,
-      'case-variant CHILD is contained — RELIES ON Node win32 path.relative folding case');
+      'case-variant CHILD is contained — the probe measured base as insensitive');
     assert.strictEqual(containedIn(child, [base.toUpperCase()]), true,
-      'case-variant BASE is contained — same Node dependency');
+      'case-variant BASE is contained — the probe measures the same folder');
     // and not vacuous: a genuine outsider is still refused, case-fold or not.
     assert.strictEqual(containedIn(path.join(path.dirname(base), 'elsewhere'), [base]), false,
       'a genuine outsider is not contained');
   } finally { fs.rmSync(base, { recursive: true, force: true }); }
+});
+
+// THE MISSING ROW (976, F1): a case-SENSITIVE folder, where all three shapes must agree a case-variant is OUTSIDE. Before 976 the
+// class-B shape folded here on win32 and the other two did not, so this table could not have caught it.
+test('TWIN-PIN, case-SENSITIVE folder: pathWithin, isContainedIn and containedIn all refuse a case-variant sibling', (t) => {
+  const cs = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'CW-TWINPIN-CS-')));
+  try {
+    // round 7 (F993-3): fsutil (Windows) only MAKES the folder sensitive; the probe decides whether the row runs. No platform gate.
+    if (WIN) {
+      const r = spawnSync('fsutil.exe', ['file', 'setCaseSensitiveInfo', cs, 'enable'], { encoding: 'utf8', timeout: 20000, windowsHide: true });
+      if (r.status !== 0) { t.skip(`NAMED SKIP: fsutil exit ${r.status}`); return; }
+    }
+    const proj = path.join(cs, 'proj');
+    fs.mkdirSync(proj);
+    // Probe BEFORE the case-variant sibling exists (F993-1's shape): on a folding volume PROJ would be proj, so the mkdir would EEXIST.
+    if (volumeCaseFolds(proj, false)) { t.skip('NAMED SKIP: this folder folds case, so there is no case-variant sibling to refuse'); return; }
+    const sib = path.join(cs, 'PROJ');
+    fs.mkdirSync(sib);
+    const child = path.join(sib, 'a.txt'); fs.writeFileSync(child, 'x');
+    assert.strictEqual(volumeCaseFolds(proj, false), false, 'precondition: the probe measures the folder case-SENSITIVE');
+    assert.strictEqual(pathWithin(child, proj), false, 'pathWithin refuses the case-variant');
+    assert.strictEqual(isContainedIn(child, proj), false, 'isContainedIn refuses the case-variant');
+    assert.strictEqual(containedIn(child, [proj]), false, 'containedIn refuses the case-variant');
+    assert.strictEqual(containedIn(path.join(proj, 'a.txt'), [proj]), true, 'sanity: the same spelling is inside');
+  } finally { fs.rmSync(cs, { recursive: true, force: true }); }
 });
 
 // EVALUATED AGAINST THE CASES THAT ACTUALLY RAN — not against an assumed table.
@@ -443,4 +466,83 @@ test('TWIN-PIN: the case-fold PROBE agrees across the twins on a genuinely case-
       'Both twins are capability-converted, so a disagreement here is real drift, not a pending landing.');
     assert.strictEqual(pathWithin(real, base), true, 'a genuine child of the declared store IS contained (twin)');
   } finally { fs.rmSync(cs.root, { recursive: true, force: true }); }
+});
+
+// ROUND 7 (F3), E1 row: a base the probe CANNOT measure (absent, so the outer stat
+// misses) answers the CALLER'S declared polarity, identically in both twins. The
+// PERMIT side (false) must not fold a case-variant child into the base; the REFUSE
+// side (true) must. Pinned on both twins, both polarities, never on a platform name.
+test('TWIN-PIN, polarity: an absent base (a probe MISS) answers the caller\'s declared side in both twins', () => {
+  const root = fs.realpathSync.native(os.tmpdir());
+  const base = path.join(root, 'CW-TWIN-POL-955-STRAßE-ABSENT'); // does not exist: the probe misses
+  const child = path.join(root, 'cw-twin-pol-955-straße-absent', 'a.txt');
+  for (const polarity of [false, true]) {
+    const a = pathWithin(child, base, polarity);
+    const b = containment(child, base, polarity) === 'inside';
+    assert.strictEqual(a, b, `TWIN DRIFT on a probe MISS (foldOnMiss=${polarity}): config-load pathWithin=${a} vs explode containment=${b}.`);
+  }
+  assert.strictEqual(pathWithin(child, base, false), false, 'PERMIT (foldOnMiss=false): a miss does not fold the case-variant child into the base');
+  assert.strictEqual(pathWithin(child, base, true), true, 'REFUSE (foldOnMiss=true): a miss folds, so the case-variant child is contained');
+});
+
+// ROUND 8 (F990-2): the link probe pinned on BOTH twins. Each row goes RED when the matching line of EITHER twin is reverted:
+// the lstat at the flipped name (config-load and explode), and the identity check on the cache (both twins).
+
+// A link at the flipped name is a DIFFERENT entry from the folder, so both twins must measure case-SENSITIVE and refuse the case-variant.
+test('TWIN-PIN, a link at the flipped name: config-load pathWithin and explode containment both refuse a case-variant of a held folder', (t) => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'CW-TWINPIN-LINK-')));
+  try {
+    if (WIN) {
+      const r = spawnSync('fsutil.exe', ['file', 'setCaseSensitiveInfo', root, 'enable'], { encoding: 'utf8', timeout: 20000, windowsHide: true });
+      if (r.status !== 0) { t.skip(`NAMED SKIP: fsutil exit ${r.status}`); return; }
+    }
+    const held = path.join(root, 'held'); fs.mkdirSync(held); fs.writeFileSync(path.join(held, 'secret.md'), 'x');
+    // round 7 (F993-1): the case-variant sibling is created by PROBE, never assumed. On a folding volume 'Held' IS 'held', so the mkdir
+    // throws EEXIST: that is the measurement, and the row skips by name rather than failing before its own assertions.
+    const other = path.join(root, 'Held');
+    try { fs.mkdirSync(other); } catch (e) {
+      if (e.code === 'EEXIST') { t.skip('NAMED SKIP: this folder folds case, so the case-variant sibling is the held folder itself'); return; }
+      throw e;
+    }
+    fs.writeFileSync(path.join(other, 'x.txt'), 'OTHER');
+    const link = path.join(root, 'HELD');
+    try { fs.symlinkSync(held, link, WIN ? 'junction' : 'dir'); } catch (e) { t.skip(`NAMED SKIP: a link cannot be made here (${e.code})`); return; }
+    try {
+      const child = path.join(other, 'x.txt');
+      const a = pathWithin(child, held, false);
+      const b = containment(child, held, false) === 'inside';
+      assert.strictEqual(a, b, `TWIN DRIFT at a link at the flipped name: config-load pathWithin=${a} vs explode containment=${b}.`);
+      assert.strictEqual(a, false, 'a link at the flipped name does not fold: the case-variant Held/ is outside held/ (both twins)');
+    } finally { try { fs.unlinkSync(link); } catch { fs.rmdirSync(link); } }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+// The identity pin: the SAME path string names a NEW folder in a case-SENSITIVE parent. The first precondition measures the parent FOLDING
+// (so the cache holds a true to replay); on case-sensitive POSIX it skips there. On a folding Windows volume fsutil makes the replacement
+// parent sensitive; on a folding volume that cannot, the replacement probe skips by name. A cache that replays on the path
+// string alone keeps the earlier measured true in BOTH twins; the identity check re-measures false in both.
+test('TWIN-PIN, a replaced folder: both twins re-measure when the identity at a path moves', (t) => {
+  // round 7 (F993-3): no platform gate. The replacement parent is probed below; a folding volume that cannot make it sensitive skips by name.
+  const top = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'CW-TWINPIN-ID-')));
+  try {
+    const A = path.join(top, 'A'); fs.mkdirSync(A);
+    const P = path.join(A, 'held'); fs.mkdirSync(P); fs.writeFileSync(path.join(P, 'f.md'), 'x');
+    const variant = path.join(A, 'HELD', 'f.md');
+    if (!pathWithin(variant, P, false)) { t.skip('NAMED SKIP: the temp parent is case-sensitive, so there is no insensitive answer to replay'); return; }
+    assert.strictEqual(containment(variant, P, false) === 'inside', true, 'precondition: explode measures the insensitive parent as folding, and caches it');
+    fs.rmSync(A, { recursive: true, force: true });
+    fs.mkdirSync(A);
+    if (WIN) {
+      const r = spawnSync('fsutil.exe', ['file', 'setCaseSensitiveInfo', A, 'enable'], { encoding: 'utf8', timeout: 20000, windowsHide: true });
+      if (r.status !== 0) { t.skip(`NAMED SKIP: fsutil exit ${r.status}`); return; }
+    }
+    // round 7 (F993-3): PROBE the replacement parent. Only a parent that measures case-sensitive can show the identity move; a folding one skips by name.
+    const probe = path.join(A, 'zz-precheck'); fs.mkdirSync(probe);
+    if (volumeCaseFolds(probe, false)) { t.skip('NAMED SKIP: the replacement parent cannot be made case-sensitive here, so there is no identity move to show'); return; }
+    fs.mkdirSync(P); fs.writeFileSync(path.join(P, 'f.md'), 'y');
+    const a = pathWithin(variant, P, false);
+    const b = containment(variant, P, false) === 'inside';
+    assert.strictEqual(a, b, `TWIN DRIFT after the identity moved: config-load pathWithin=${a} vs explode containment=${b}.`);
+    assert.strictEqual(a, false, 'the same path now names a new folder in a case-sensitive parent: the cached true is not replayed (both twins)');
+  } finally { fs.rmSync(top, { recursive: true, force: true }); }
 });

@@ -313,11 +313,11 @@ test('CWK-057 F1 (seam still works, both directions): a global true + the opt om
 // fixture-canonical.test.mjs records the same variant divergence as the CI-red class. Capability-probed, never platform-named:
 // the test skips VISIBLY where the volume generates no short alias.
 function shortNameOf(p) {
-  try { return execSync(`cmd /c for %I in ("${p}") do @echo %~sI`, { encoding: 'utf8' }).trim(); } catch { return p; }
+  // E2-6 (PR #18): no stderr pass-through (off Windows `cmd` is absent and would print a line per run) and an explicit timeout
+  try { return execSync(`cmd /c for %I in ("${p}") do @echo %~sI`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10000 }).trim(); } catch { return p; }
 }
 
 test('CWK-120 row 14: a main-side root spelled as an 8.3 SHORT name derives the same contract the clone does, and the handshake proceeds', (t) => {
-  if (process.platform !== 'win32') { t.skip('8.3 short names are a win32 form'); return; }
   const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cww-home-')));
   const longRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'CW-LONGDIRNAME-FOR-8DOT3-')));
   try {
@@ -330,4 +330,22 @@ test('CWK-120 row 14: a main-side root spelled as an 8.3 SHORT name derives the 
     const r = wizardHandshake({ contract, cwd: longRoot, home });
     assert.deepStrictEqual([r.ok, r.refuse, r.mismatches], [true, false, []], 'the clone, which lands in the long form, matches');
   } finally { clean(home, longRoot); }
+});
+
+// 29i fire 440, F435-2 (CodeRabbit t239, ruling 4): neutralScan takes cwd and passes it to discovery, so a subfolder GEMINI.md the working
+// folder carries is counted. A caller that omits cwd keeps the root walk.
+test('F435-2 neutralScan takes cwd: a subfolder GEMINI.md is counted from the working folder; an omitted cwd keeps the root walk', () => {
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwiz-f435-home-')));
+  const proj = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwiz-f435-proj-')));
+  try {
+    fs.mkdirSync(path.join(proj, '.git'));
+    const sub = path.join(proj, 'sub');
+    fs.mkdirSync(sub);
+    fs.writeFileSync(path.join(proj, 'GEMINI.md'), 'root rules\n', 'utf8');
+    fs.writeFileSync(path.join(sub, 'GEMINI.md'), 'sub rules\n', 'utf8');
+    const withCwd = neutralScan({ projectRoot: proj, home, platform: 'antigravity', cwd: sub });
+    const withoutCwd = neutralScan({ projectRoot: proj, home, platform: 'antigravity' });
+    assert.strictEqual(withCwd.measure.files, 2, 'the root and the subfolder GEMINI.md are both counted from the working folder');
+    assert.strictEqual(withoutCwd.measure.files, 1, 'an omitted cwd keeps the root walk: the root GEMINI.md only');
+  } finally { fs.rmSync(home, { recursive: true, force: true }); fs.rmSync(proj, { recursive: true, force: true }); }
 });

@@ -37,7 +37,7 @@ import os from 'node:os';
 import { inventory } from './fidelity-gate.mjs';
 import { readRepoFileBounded, volumeCaseFolds, MAX_DOC_BYTES } from './config-load.mjs';
 import { ownSandboxDir } from './repo-fs.mjs';
-import { physicalOrNull, containedIn } from './class-b.mjs';
+import { physicalOrNull, containedIn, heldPath } from './class-b.mjs';
 import { FAT_BIN_NAME, STORE_OLD_NAME, listBin, restoreFromBin, isBareId } from './tailings.mjs';
 
 const CLASSES = ['wikilinks', 'dates', 'versions', 'links', 'frontmatter', 'codespans', 'quotes', 'numbers'];
@@ -92,7 +92,9 @@ export function computeCandidates({ anchorText, currentText, approvedTexts = [] 
 // `physTarget` — ascending scan, first hit wins. An unverified snapshot
 // (marker missing — a dangling/rolled-back txn) is skipped: never treated as
 // ground truth. Returns { snapDir, snapFile, at } or null.
-function oldestAnchor(txDir, physTarget) {
+// 29pt fire 963, row 1: a snap-<n> is read only inside <project>/.claude/coalwash/snap-<n>/, hand-joined from the resolved project root
+// (physRoot) and literal names; a snap-<n> that is a link to another folder of the tx folder is no anchor.
+function oldestAnchor(txDir, physTarget, physRoot) {
   let dirs;
   try { dirs = fs.readdirSync(txDir); } catch { return null; }
   const snaps = dirs
@@ -103,7 +105,14 @@ function oldestAnchor(txDir, physTarget) {
     const dir = path.join(txDir, d);
     if (!fs.existsSync(path.join(dir, SNAP_MARKER))) continue;
     let manifest;
-    try { manifest = JSON.parse(readRepoFileBounded(path.join(dir, 'manifest.json'), null, MAX_DOC_BYTES)); } catch { continue; } // CWK-137: bounded
+    // E2-4: contained to txDir ITSELF -- a snap-<n> a cloned repo planted as a link (or a manifest that is one) resolves
+    // outside it and is refused, never read.
+    const snapNames = ['.claude', 'coalwash', d];
+    try {
+      const got = heldPath(physRoot, snapNames, path.join(dir, 'manifest.json'), { maxBytes: MAX_DOC_BYTES });
+      if (!got.buf) continue;
+      manifest = JSON.parse(got.buf.toString('utf8'));
+    } catch { continue; }
     if (!Array.isArray(manifest)) continue;
     const hit = manifest.find((m) => m && samePath(m.original, physTarget));
     if (!hit) continue;
@@ -116,7 +125,7 @@ function oldestAnchor(txDir, physTarget) {
     if (!isBareId(hit.snap)) continue;
     const snapFile = path.join(dir, hit.snap);
     if (!fs.existsSync(snapFile)) continue; // manifest says so but the copy is gone — keep looking
-    return { snapDir: dir, snapFile, at };
+    return { snapDir: dir, snapFile, at, snapNames };
   }
   return null;
 }
@@ -124,19 +133,39 @@ function oldestAnchor(txDir, physTarget) {
 // Every bin record (fat-bin + store.old) naming `physTarget`, recorded AT OR
 // AFTER `sinceAt` — CW's own approved drops for this file since the anchor.
 // Content via tailings.mjs's own pull-only restoreFromBin (never a fresh read).
-function approvedSince(projectRoot, physTarget, sinceAt) {
+// 29bs fire 590 §2: the cumulative decoded-byte budget of one approved list, named like apply.mjs's STAGED_BYTES_MAX.
+export const APPROVED_BYTES_MAX = 16 * MAX_DOC_BYTES;
+
+// The budgeted form: { texts, cut }. Past maxBytes of decoded content, decoding stops, the record that crosses the budget is dropped
+// un-retained, and cut is set. A cut list can only make candidates look UNAPPROVED, never fewer: a missing approval is a false alarm,
+// and an approval that was never read must never silence a candidate.
+export function approvedSinceBudget(projectRoot, physTarget, sinceAt, maxBytes = APPROVED_BYTES_MAX) {
   const texts = [];
+  const decoded = new Set(); // 29n F470-b: one record decodes once, however many times the bin lists it (bin:id is the record)
+  let bytes = 0;
+  let cut = false;
   for (const name of [FAT_BIN_NAME, STORE_OLD_NAME]) {
     for (const item of listBin(projectRoot, name)) {
       if (!item || item.at < sinceAt || !samePath(item.original, physTarget)) continue;
+      if (decoded.has(name + ':' + item.id)) continue;
+      decoded.add(name + ':' + item.id);
       const content = restoreFromBin(projectRoot, name, item.id);
       // restoreFromBin hands back BYTES (G3-3). This is an ANALYSIS path — it
       // scans the text for structured tokens — so it decodes HERE, at the call,
       // which is where that choice belongs and where it is visible.
-      if (content !== null) texts.push(content.toString('utf8'));
+      if (content === null) continue;
+      if (bytes + content.length > maxBytes) { cut = true; break; }
+      bytes += content.length;
+      texts.push(content.toString('utf8'));
     }
+    if (cut) break;
   }
-  return texts;
+  return { texts, cut };
+}
+
+// The array form (29n witness and any caller that wants only the texts): the budget applies, the cut flag is not returned.
+export function approvedSince(projectRoot, physTarget, sinceAt) { // exported for the 29n witness (a seam, no behaviour change)
+  return approvedSinceBudget(projectRoot, physTarget, sinceAt).texts;
 }
 
 // The filesystem-driven report. Returns null (fail-silent, rail c) when the
@@ -150,15 +179,18 @@ export function anchorDiff(filePath, { projectRoot, home = os.homedir() } = {}) 
     const physRoot = physicalOrNull(projectRoot);
     const phys = physicalOrNull(filePath);
     if (!physRoot || !phys || !containedIn(phys, [physRoot])) return null; // fail-closed, out of tree
-    const anchor = oldestAnchor(ownSandboxDir(projectRoot, '.claude', 'coalwash'), phys); // CWK-137: throws on a planted link -> the catch below -> null
+    const txDir = ownSandboxDir(projectRoot, '.claude', 'coalwash'); // CWK-137: throws on a planted link -> the catch below -> null
+    const anchor = oldestAnchor(txDir, phys, physRoot);
     if (!anchor) return null; // no ground truth on disk for this file — nothing to compare
-    // CWK-137: both reads bounded and kind-gated; a refusal is `unreadable` (null).
-    const anchorText = readRepoFileBounded(anchor.snapFile, null, MAX_DOC_BYTES);
+    // CWK-137: both reads bounded and kind-gated; a refusal is `unreadable` (null). E2-4: the snapshot copy is contained to
+    // txDir ITSELF; `phys` keeps root null: it is the realpath containedIn checked against the project above.
+    const snapGot = heldPath(physRoot, anchor.snapNames, anchor.snapFile, { maxBytes: MAX_DOC_BYTES }); // row 1: held to its snap-<n>/
+    const anchorText = snapGot.buf ? snapGot.buf.toString('utf8') : null;
     const currentText = readRepoFileBounded(phys, null, MAX_DOC_BYTES);
     if (anchorText === null || currentText === null) return null; // unreadable — fail-silent, never guess
-    const approvedTexts = approvedSince(projectRoot, phys, anchor.at);
-    const { candidates, counts } = computeCandidates({ anchorText, currentText, approvedTexts });
-    return { file: phys, snapshotPath: anchor.snapDir, snapshotAt: anchor.at, approvedCount: approvedTexts.length, candidates, counts };
+    const approved = approvedSinceBudget(projectRoot, phys, anchor.at);
+    const { candidates, counts } = computeCandidates({ anchorText, currentText, approvedTexts: approved.texts });
+    return { file: phys, snapshotPath: anchor.snapDir, snapshotAt: anchor.at, approvedCount: approved.texts.length, approvedCut: approved.cut, candidates, counts };
   } catch {
     return null; // never throw — a read-only advisory must never surface as an error mid-wash
   }
@@ -170,5 +202,6 @@ export function anchorDiff(filePath, { projectRoot, home = os.homedir() } = {}) 
 export function anchorDiffLine(report) {
   if (!report || !report.candidates.length) return '';
   const rel = path.basename(report.file);
-  return `[CoalWash] ${rel}: ${report.candidates.length} structured-token candidate(s) missing since an older generation (snapshot ${path.basename(report.snapshotPath)}) — not in the current file or in ${report.approvedCount} recorded drop(s) since; check the snapshot before re-deriving, never assume lost.`;
+  const cutNote = report.approvedCut ? ` The recorded-drop list was cut at its ${APPROVED_BYTES_MAX}-byte budget, so a candidate may be listed here although an approval for it exists beyond the cut.` : '';
+  return `[CoalWash] ${rel}: ${report.candidates.length} structured-token candidate(s) missing since an older generation (snapshot ${path.basename(report.snapshotPath)}) — not in the current file or in ${report.approvedCount} recorded drop(s) since; check the snapshot before re-deriving, never assume lost.${cutNote}`;
 }

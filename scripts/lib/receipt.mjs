@@ -54,6 +54,66 @@ export function oneLineResult(opts) {
   return `[CoalWash] cut ~${ktok(raw)} tok (−${pct}%)`;
 }
 
+// CWK2-062 + INSPECT 170 + INSPECT 172 + INSPECT 182: the gate's PASS line. It names what the gate checks (the list
+// below), never "facts lost": the gate reads STRUCTURED tokens only (fidelity-gate.mjs), so a PASS proves no structured
+// drop beyond the plan's own approvedDrops, and nothing about prose. A drop value is caller data (a link target, a file
+// name, a fenced code line), so each member renders as a JSON string: quoted, with every C0 control escaped by JSON
+// itself. escapeRawControls then escapes the rest of the class. A backslash-u literal typed into source can arrive as
+// the raw character (AGENTS, the escape-transit hazard), so every escape here is built from code points.
+const FIDELITY_LISTED_MAX = 5;
+const FIDELITY_CHECKED = 'checked: links, dates, versions, frontmatter keys, code, quotes, numbers';
+const BACKSLASH = String.fromCharCode(92);
+const UNRENDERABLE = '<unrenderable>';
+// The whole class of characters a terminal, a log or a bidi-aware renderer can act on: Cc (C0, DEL, C1), Cf (the bidi
+// controls, the zero-width characters, the BOM, the tag characters), and the line and paragraph separators Zl and Zp.
+// A display spoof on a consent-adjacent line is the Trojan Source class (CVE-2021-42574); one property test covers it.
+const RAW_CONTROL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+function isRawControl(ch) {
+  return RAW_CONTROL.test(ch);
+}
+// The escape text for one raw character: \uXXXX in the BMP, \u{...} above it (a four-digit form cannot hold U+E0001).
+function escapeText(cp) {
+  const hex = cp.toString(16);
+  return cp > 0xffff ? `${BACKSLASH}u{${hex}}` : `${BACKSLASH}u${hex.padStart(4, '0')}`;
+}
+export function escapeRawControls(text) { // exported for estate-archive's printed keep and index fields (29n F470-a)
+  let out = '';
+  for (const ch of text) {
+    out += isRawControl(ch) ? escapeText(ch.codePointAt(0)) : ch;
+  }
+  return out;
+}
+// A member's text: a string is itself; anything else is its JSON text. null means the member cannot be rendered (a
+// BigInt, a cyclic object, a throwing toJSON or toString). Two unrenderable members share a key and collapse; no JSON
+// plan can carry one (INSPECT 182), so that stays as it is.
+function memberForm(member) {
+  try {
+    if (typeof member === 'string') return member;
+    return JSON.stringify(member) ?? String(member);
+  } catch {
+    return null;
+  }
+}
+// The unrenderable sentinel is printed bare, so it can never equal a quoted string entry (F182-3). A renderable member
+// is its form, JSON-quoted and escaped.
+function receiptText(entry) {
+  return entry.form === null ? UNRENDERABLE : escapeRawControls(JSON.stringify(entry.form));
+}
+// apply.mjs holds approvedDrops as a Set. Here a member's key is its type plus its form, so a string and a non-string
+// with the same rendered form (null and 'null') stay two drops (R172-3), while two equal strings stay one. The Set
+// matches these keys for strings and the other primitives; a JSON object or array is compared by identity there and by
+// its text here.
+function fidelityPassLine(approved) {
+  const entries = [...new Map(approved.map((m) => {
+    const form = memberForm(m);
+    return [`${typeof m}:${form ?? 'unrenderable'}`, { form }];
+  })).values()];
+  if (entries.length === 0) return `fidelity gate: PASS (no structured-token drop; ${FIDELITY_CHECKED})`;
+  const shown = entries.slice(0, FIDELITY_LISTED_MAX).map(receiptText).join(', ');
+  const more = entries.length > FIDELITY_LISTED_MAX ? ` +${entries.length - FIDELITY_LISTED_MAX} more` : '';
+  return `fidelity gate: PASS (no structured-token drop beyond the ${entries.length} the plan approved: ${shown}${more}; ${FIDELITY_CHECKED})`;
+}
+
 // r = {
 //   when?: ISO date string,
 //   beforeBytes, afterBytes,                    — whole class-B store (deterministic)
@@ -61,6 +121,11 @@ export function oneLineResult(opts) {
 //   oneTimeCostTokens?,                         — this run's spend (~est; 0 for a pure-mechanical Quick)
 //   removed, trimmed, kept, flaggedKept?,       — counts
 //   gatePass: bool, gateDrops?: number,
+//   approvedDrops?: string[],                   — CWK2-062: the plan's own "type:value"
+//     list (apply.mjs plan.approvedDrops). The PASS line names what the gate
+//     checked and, when this is non-empty, the count and the drops (at most
+//     FIDELITY_LISTED_MAX named, then "+N more"). The gate proves no STRUCTURED
+//     token dropped; it says nothing about prose facts, so no line claims it.
 //   breakEvenSessions?: number,
 //   dryRun?: bool,
 //   pendingUserKeeps?: number,                  — board #129: count of keeps.mjs's
@@ -88,7 +153,7 @@ export function buildReceipt(r) {
   lines.push(r.gatePass == null
     ? 'fidelity gate: unknown (fields not provided)'
     : r.gatePass
-      ? 'fidelity gate: PASS (0 facts lost — links/dates/versions/frontmatter all preserved)'
+      ? fidelityPassLine(Array.isArray(r.approvedDrops) ? r.approvedDrops : [])
       : `fidelity gate: FAIL — ${r.gateDrops || '?'} drop(s); the apply is BLOCKED until every drop is restored`);
   // wikilink-orphan advisory (apply.mjs deadLinkLine — one line, never a
   // block): present only when a deleted topic is still referenced.

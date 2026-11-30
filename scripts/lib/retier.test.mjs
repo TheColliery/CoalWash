@@ -20,7 +20,7 @@ import {
 } from './retier.mjs';
 import { tokensEst } from './caliper.mjs';
 import { restoreSession, ESTATE_INDEX_NAME } from './estate-archive.mjs';
-import { acquireLock, globalLockPath, txDirFor } from './apply.mjs';
+import { acquireLock, globalLockPath, txDirFor, LOCK_STALE_MS, __testHooks as applyHooks } from './apply.mjs';
 import { ccProjectSlug } from './class-b.mjs';
 import { CONFIG_SCHEMA, clampedRead } from './config-schema.mjs';
 import { STORE_OLD_NAME } from './tailings.mjs';
@@ -234,7 +234,12 @@ test('grad6 WAVE-16 finding 2: a bin-stash failure on the RE-TIER path is now th
     seedMainStore(home, proj); // zeta-old.md is unreferenced -> demoted -> deleted -> wizard-cut bin-stash
     const binDir = path.join(txDirFor(proj), STORE_OLD_NAME);
     fs.mkdirSync(binDir, { recursive: true });
-    fs.writeFileSync(path.join(binDir, '.bin.lock'), JSON.stringify({ sessionId: 'other-live-session', pid: 654321, at: now, token: ['other-live-session', '654321', '0'].join(':') }));  // assembled at runtime: the same bytes, and no secret-shaped literal for the house scan (CWK-174)
+    // acquireLock judges staleness by the lock file's mtime alone (now - mtimeMs > staleMs), and the bin lock's window is 5 s.
+    // The lock is planted an hour ahead on its row and its mtime, so it reads live for the whole run on any runner, with no wait.
+    const liveAhead = now + 60 * 60 * 1000;
+    const binLock = path.join(binDir, '.bin.lock');
+    fs.writeFileSync(binLock, JSON.stringify({ sessionId: 'other-live-session', pid: 654321, at: liveAhead, token: ['other-live-session', '654321', '0'].join(':') }));  // assembled at runtime: the same bytes, and no secret-shaped literal for the house scan (CWK-174)
+    fs.utimesSync(binLock, liveAhead / 1000, liveAhead / 1000);
     const res = runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home), now });
     assert.strictEqual(res.ok, true, runRetierReport(res));
     assert.ok(Array.isArray(res.flagged), 'runRetier\'s success return must expose flagged');
@@ -1396,4 +1401,519 @@ test('CWK-120 row 2: a malformed ENTRY is one failed restore and the REST of the
     assert.strictEqual(failed, manifest.length - 1, 'every malformed entry is counted as a failed restore');
     assert.strictEqual(fs.readFileSync(good, 'utf8'), 'PRISTINE-A', 'the well-formed entry after the malformed ones was still restored');
   } finally { clean(home, proj); }
+});
+
+// ---------------------------------------------------------------------------
+// fire 119 (18a): THE LOCK FENCE on RE-TIER. Its global lock can be taken over once it is LOCK_STALE_MS old; before each
+// write the run re-reads it and a robbed run stops with no clean-up and no rollback, keeping every archive copy it wrote.
+// The thefts below are what a second CoalWash run does: the held lock's mtime backdated past the stale window, then a real
+// acquireLock. The applyPlan legs use apply.mjs's onFence seam (RE-TIER itself ships none) and the blessed gzip injectable.
+// ---------------------------------------------------------------------------
+function treeOf(roots) {
+  const out = {};
+  const walk = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) { out[p] = 'dir'; walk(p); } else out[p] = fs.readFileSync(p).toString('base64');
+    }
+  };
+  for (const r of roots) if (fs.existsSync(r)) walk(r);
+  return out;
+}
+function stealAt(lockPath) {
+  const old = new Date(Date.now() - LOCK_STALE_MS - 60000);
+  fs.utimesSync(lockPath, old, old);
+  const thief = acquireLock(lockPath, { sessionId: 'thief' });
+  assert.ok(thief.acquired && thief.stale, `the thief took the stale lock over (${JSON.stringify(thief)})`);
+  return thief;
+}
+const gzOf = (home) => { const d = path.join(estateCfg(home).archiveDir); const out = []; const walk = (x) => { if (!fs.existsSync(x)) return; for (const e of fs.readdirSync(x, { withFileTypes: true })) { const p = path.join(x, e.name); if (e.isDirectory()) walk(p); else if (p.endsWith('.gz')) out.push(p); } }; walk(d); return out; };
+// Runs a RE-TIER pass with apply.mjs's onFence seam stealing `which` lock at the fence named `where`.
+function retierRobbedInApply(home, proj, where, lockPath) {
+  let thief = null;
+  applyHooks.onFence = (w) => { if (w === where && !thief) thief = stealAt(lockPath); };
+  try { return { res: runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home), now: Date.now() }), thief }; } finally { applyHooks.onFence = null; }
+}
+
+test('fire 119: a RE-TIER run robbed of its global lock before an archive copy stops there: nothing more is written, the memory store is untouched', () => {
+  const { home, proj } = sandbox();
+  try {
+    const dir = seedMainStore(home, proj);
+    let shot = null;
+    let thief = null;
+    const gzip = (buf) => {
+      if (!shot) { thief = stealAt(globalLockPath(home)); write(path.join(home, 'thief.txt'), 'THIEF'); shot = treeOf([home, proj]); }
+      return zlib.gzipSync(buf);
+    };
+    const res = runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home), gzip });
+    assert.ok(shot, 'the theft happened inside the run');
+    assert.strictEqual(res.ok, false, runRetierReport(res));
+    assert.strictEqual(res.robbed, 'global');
+    assert.strictEqual(res.lockLost, 'stolen', 'a foreign token is a theft (fire 122)');
+    assert.ok(res.error.includes('lock stolen') && res.error.includes('stopped before the archive copy of') && res.error.includes('nothing in the memory store was touched'), res.error);
+    assert.deepStrictEqual(treeOf([home, proj]), shot, 'the robbed run wrote nothing after the theft');
+    assert.strictEqual(fs.existsSync(path.join(dir, 'zeta-old.md')), true, 'the topic stays');
+    assert.strictEqual(thief.owns(), true, 'the robbed run\'s release left the thief\'s lock in place');
+  } finally { clean(home, proj); }
+});
+
+test('fire 119: a RE-TIER run robbed after its archive copies stops before the transaction, keeping the copies', () => {
+  const { home, proj } = sandbox();
+  const real = fs.renameSync; // the archive copy is a temp and a rename now, so the rename to .gz is the event
+  try {
+    const dir = seedMainStore(home, proj);
+    let shot = null;
+    fs.renameSync = function patched(from, to, ...rest) {
+      const out = real.call(fs, from, to, ...rest);
+      if (!shot && String(to).endsWith('.gz')) { stealAt(globalLockPath(home)); shot = treeOf([home, proj]); }
+      return out;
+    };
+    let res;
+    try { res = runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home) }); } finally { fs.renameSync = real; }
+    assert.ok(shot, 'the theft happened after an archive copy was written');
+    assert.strictEqual(res.robbed, 'global', runRetierReport(res));
+    assert.ok(res.error.includes('stopped before the transaction'), res.error);
+    assert.deepStrictEqual(treeOf([home, proj]), shot, 'nothing written or removed after the theft');
+    assert.strictEqual(fs.existsSync(path.join(dir, 'zeta-old.md')), true, 'the topic stays');
+    assert.strictEqual(gzOf(home).length, 1, 'its archive copy stays');
+  } finally { fs.renameSync = real; clean(home, proj); }
+});
+
+test('fire 119: when the transaction under RE-TIER is robbed after its deletes, RE-TIER keeps the archive copies (a deleted topic is never left without its copy)', () => {
+  const { home, proj } = sandbox();
+  try {
+    const dir = seedMainStore(home, proj);
+    const { res } = retierRobbedInApply(home, proj, 'the commit record', path.join(txDirFor(proj), '.coalwash.lock'));
+    assert.strictEqual(res.robbed, 'project', runRetierReport(res));
+    assert.ok(res.error.includes('stopped before the commit record') && res.error.includes('RE-TIER kept its 1 archive copy(ies)'), res.error);
+    assert.strictEqual(fs.existsSync(path.join(dir, 'zeta-old.md')), false, 'the delete had landed');
+    const gz = gzOf(home);
+    assert.strictEqual(gz.length, 1, 'its archive copy stays');
+    assert.ok(zlib.gunzipSync(fs.readFileSync(gz[0])).toString('utf8').startsWith('ZETA-ORIGINAL-BYTES'), 'and holds the deleted topic');
+  } finally { clean(home, proj); }
+});
+
+test('fire 119: a RE-TIER run robbed of its global lock during the transaction stops before the dig-index rows (the topic stays restorable from the archive)', () => {
+  const { home, proj } = sandbox();
+  try {
+    const dir = seedMainStore(home, proj);
+    const { res } = retierRobbedInApply(home, proj, 'the Full-clean record', globalLockPath(home));
+    assert.strictEqual(res.robbed, 'global', runRetierReport(res));
+    assert.ok(res.error.includes('stopped before the dig-index rows'), res.error);
+    assert.strictEqual(fs.existsSync(path.join(dir, 'zeta-old.md')), false, 'the transaction committed');
+    assert.strictEqual(fs.existsSync(path.join(estateCfg(home).archiveDir, ESTATE_INDEX_NAME)), false, 'no dig-index row was appended');
+    assert.strictEqual(gzOf(home).length, 1, 'the archive copy stays');
+  } finally { clean(home, proj); }
+});
+
+test('fire 119: a RE-TIER run robbed of its global lock before a probe-miss rollback stops without rolling back', () => {
+  const { home, proj } = sandbox();
+  try {
+    // the BREAK-3h fixture: an anchor split across two demoted topics is a genuine probe miss
+    const dir = memDir(home, proj);
+    write(path.join(dir, 'MEMORY.md'), bigIndex());
+    write(path.join(dir, 'alpha-topic.md'), 'ALPHA referenced by the index.\n');
+    let a = '# topicA\n\n';
+    for (let i = 0; i < 20; i++) a += `- [[a${i}]] co-anchor\n- [[a${i}]] again\n`;
+    write(path.join(dir, 'topic-a.md'), a + '- [[split anchor]] here\n- [[split anchor]] again\n');
+    let b = '# topicB\n\n';
+    for (let i = 0; i < 20; i++) b += `- [[b${i}]] co-anchor\n- [[b${i}]] again\n`;
+    write(path.join(dir, 'topic-b.md'), b + '- [[split anchor]] once\n');
+    const { res } = retierRobbedInApply(home, proj, 'the Full-clean record', globalLockPath(home));
+    assert.strictEqual(res.robbed, 'global', runRetierReport(res));
+    assert.ok(res.error.includes('stopped before the rollback') && res.error.includes('probe missed'), res.error);
+    assert.ok(Array.isArray(res.anchorMisses) && res.anchorMisses.length > 0, 'the misses are still reported');
+    assert.strictEqual(fs.existsSync(path.join(dir, 'topic-a.md')), false, 'no rollback ran');
+    assert.strictEqual(gzOf(home).length, 2, 'both archive copies stay');
+  } finally { clean(home, proj); }
+});
+
+// fire 122: another program holding the lock file open with a share mode that refuses reads makes its READ opens fail with
+// EBUSY; this does exactly that, n times once armed (the house's fs-patch seam, as the fire-119 legs use).
+function faultLockReads(lockPath, { n = Infinity } = {}) {
+  const real = fs.openSync;
+  const want = path.resolve(lockPath);
+  const f = { armed: false, n, hits: 0 };
+  fs.openSync = function patched(p, flags, ...rest) {
+    const isRead = typeof flags === 'number' && (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR)) === 0;
+    if (f.armed && isRead && f.n > 0 && path.resolve(String(p)) === want) { f.n--; f.hits++; throw Object.assign(new Error(`EBUSY: resource busy or locked, open '${p}'`), { code: 'EBUSY' }); }
+    return real.call(fs, p, flags, ...rest);
+  };
+  f.restore = () => { fs.openSync = real; };
+  return f;
+}
+
+test('fire 122: a RE-TIER run whose global lock file stays unreadable stops with an honest refusal (no theft claimed) and names the lock it left', () => {
+  const { home, proj } = sandbox();
+  const fault = faultLockReads(globalLockPath(home));
+  try {
+    const dir = seedMainStore(home, proj);
+    const gzip = (buf) => { fault.armed = true; return zlib.gzipSync(buf); };
+    const res = runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home), gzip });
+    fault.restore();
+    assert.strictEqual(res.robbed, 'global', runRetierReport(res));
+    assert.strictEqual(res.lockLost, 'unreadable');
+    assert.ok(res.error.startsWith(`lock unreadable: this RE-TIER run could not read its own lock file ${globalLockPath(home)} for about 1 second(s) (EBUSY)`), res.error);
+    assert.ok(!res.error.includes('took over'), res.error);
+    assert.strictEqual(fs.existsSync(path.join(dir, 'zeta-old.md')), true, 'the topic stays');
+    assert.ok(res.lockLeft && res.lockLeft.includes('so it was left in place'), JSON.stringify(res));
+    assert.ok(runRetierReport(res).includes(`LOCK LEFT: ${res.lockLeft}`), runRetierReport(res));
+    assert.strictEqual(fs.existsSync(globalLockPath(home)), true);
+  } finally { fault.restore(); clean(home, proj); }
+});
+
+test('fire 123: an unexpected error inside a RE-TIER run still names a lock its release had to leave behind', () => {
+  const { home, proj } = sandbox();
+  const fault = faultLockReads(globalLockPath(home));
+  try {
+    seedMainStore(home, proj);
+    // the seam: the estate config throws on its first read, which happens inside the locked run, and from then on the
+    // global lock file cannot be read, so the release has to leave it
+    const estate = estateCfg(home);
+    Object.defineProperty(estate, 'compressAfterDays', { get() { fault.armed = true; throw new Error('simulated failure'); } });
+    let caught = null;
+    try { runRetier({ projectRoot: proj, home, retier: R, estate }); } catch (e) { caught = e; }
+    fault.restore();
+    assert.ok(caught, 'the error still leaves the run as a throw');
+    assert.ok(caught.lockLeft && caught.lockLeft.includes(`The lock file ${globalLockPath(home)} could not be read to confirm it is this run's own (EBUSY), so it was left in place`), String(caught && caught.message));
+    assert.strictEqual(caught.message, `simulated failure. ${caught.lockLeft}`, 'the note is its own sentence (N125-2)');
+    assert.strictEqual(fs.existsSync(globalLockPath(home)), true);
+  } finally { fault.restore(); clean(home, proj); }
+});
+
+test('N125-3: a failed RE-TIER run prints a lock its transaction left behind once, never again on a LOCK LEFT line', () => {
+  const { home, proj } = sandbox();
+  const txLock = path.join(txDirFor(proj), '.coalwash.lock');
+  const fault = faultLockReads(txLock);
+  try {
+    seedMainStore(home, proj);
+    applyHooks.onFence = (w) => { if (w === 'the commit record') fault.armed = true; };
+    let res;
+    try { res = runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home) }); } finally { applyHooks.onFence = null; fault.restore(); }
+    assert.strictEqual(res.lockLost, 'unreadable', runRetierReport(res));
+    assert.ok(res.lockLeft && res.lockLeft.includes(txLock), JSON.stringify(res));
+    const report = runRetierReport(res);
+    assert.strictEqual(report.split(res.lockLeft).length - 1, 1, `the note is printed once (${report})`);
+    assert.ok(!report.includes('LOCK LEFT:'), report);
+  } finally { applyHooks.onFence = null; fault.restore(); clean(home, proj); }
+});
+
+test('N125-3: when the transaction underneath and the RE-TIER run both leave a lock, the result names both and the report prints each once', () => {
+  const { home, proj } = sandbox();
+  const txLock = path.join(txDirFor(proj), '.coalwash.lock');
+  const faultTx = faultLockReads(txLock);
+  const faultGlobal = faultLockReads(globalLockPath(home));
+  try {
+    seedMainStore(home, proj);
+    applyHooks.onFence = (w) => { if (w === 'the commit record') { faultTx.armed = true; faultGlobal.armed = true; } };
+    let res;
+    try { res = runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home) }); } finally { applyHooks.onFence = null; faultGlobal.restore(); faultTx.restore(); }
+    assert.ok(res.lockLeft && res.lockLeft.includes(txLock) && res.lockLeft.includes(globalLockPath(home)), JSON.stringify(res));
+    const report = runRetierReport(res);
+    for (const lock of [txLock, globalLockPath(home)]) {
+      assert.strictEqual(report.split(`The lock file ${lock} `).length - 1, 1, `${lock} is named once (${report})`);
+    }
+  } finally { applyHooks.onFence = null; faultGlobal.restore(); faultTx.restore(); clean(home, proj); }
+});
+
+// 29g fire 412 step 6 (unit D): an AG-only box has no Claude Code memory layout. RE-TIER refuses by name and writes nothing.
+test('D6 retier: an AG-only home is refused with the platform flag, and nothing is created', () => {
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwrt-ag-home-')));
+  const proj = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwrt-ag-proj-')));
+  try {
+    fs.writeFileSync(path.join(proj, 'GEMINI.md'), '# rules\n', 'utf8');
+    const scan = retierScan({ projectRoot: proj, home, retier: R });
+    assert.strictEqual(scan.platform, 'unknown');
+    assert.match(scan.verdict, /unknown platform/, 'the scan names the platform flag');
+    const res = runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home) });
+    assert.strictEqual(res.refused, true);
+    assert.strictEqual(res.platform, 'unknown');
+    assert.match(res.reason, /unknown platform/, 'the refusal names the platform flag');
+    assert.deepStrictEqual(fs.readdirSync(home), [], 'an AG-only home gains nothing');
+  } finally { clean(home, proj); }
+});
+
+test('a link at the archive destination is replaced by the archive write, and the other name keeps its bytes', (t) => {
+  const { home, proj } = sandbox();
+  const outDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-bi-arch-')));
+  const realWrite = fs.writeFileSync;
+  const realRename = fs.renameSync;
+  try {
+    const other = path.join(outDir, 'other.gz');
+    write(other, 'other bytes');
+    const probe = path.join(outDir, 'probe.gz');
+    try { fs.linkSync(other, probe); fs.rmSync(probe); } catch (e) {
+      if (e && ['EPERM', 'EACCES', 'EXDEV', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP'].includes(e.code)) { t.skip('no hard links on this volume'); return; }
+      throw e;
+    }
+    seedMainStore(home, proj);
+    // Plant a hard link at the first archive destination, through whichever write the archive uses (a plain write on the old code, a rename on the new one).
+    let planted = false;
+    const plant = (p) => { if (!planted && String(p).endsWith('.gz')) { planted = true; fs.linkSync(other, p); } };
+    fs.writeFileSync = function patched(p, ...rest) { plant(p); return realWrite.call(fs, p, ...rest); };
+    fs.renameSync = function patched(from, to, ...rest) { plant(to); return realRename.call(fs, from, to, ...rest); };
+    try { runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home) }); } finally { fs.writeFileSync = realWrite; fs.renameSync = realRename; }
+    assert.ok(planted, 'an archive copy was written');
+    assert.strictEqual(fs.readFileSync(other, 'utf8'), 'other bytes', 'the other name keeps its bytes');
+  } finally { clean(home, proj, outDir); }
+});
+
+// 29bs fire 593 item 4: a dig row refused AFTER the commit is ok:false, and the result still carries the committed facts (snapshot, archive,
+// kept list). The linked file keeps its bytes. A real RE-TIER run: the archive index name is a hard link to an outside file, so the
+// refusal is the real appendIndexRow refusal, not a seam.
+test('fire 593: a refused dig row after the commit returns the committed facts, and the linked file keeps its bytes', (t) => {
+  const { home, proj } = sandbox();
+  const now = Date.now();
+  try {
+    const dir = memDir(home, proj);
+    const zetaBody = '# zeta\n\n' + Array(25).fill('- [[zeta-secret]] a unique anchor that lives ONLY in this topic').join('\n') + '\n';
+    write(path.join(dir, 'MEMORY.md'), bigIndex());
+    write(path.join(dir, 'alpha-topic.md'), 'ALPHA-KEEP referenced\n');
+    write(path.join(dir, 'zeta-old.md'), zetaBody);
+    const archiveDir = estateCfg(home).archiveDir;
+    fs.mkdirSync(archiveDir, { recursive: true });
+    const outside = path.join(home, 'outside.txt');
+    fs.writeFileSync(outside, 'OUTSIDE-BEFORE\n');
+    try { fs.linkSync(outside, path.join(archiveDir, ESTATE_INDEX_NAME)); } catch (e) {
+      if (e && ['EPERM', 'EACCES', 'EXDEV', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP'].includes(e.code)) { t.skip('no hard link can be made on this host'); return; }
+      throw e;
+    }
+    const res = runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home, { indexEnabled: true }), now });
+    assert.strictEqual(res.ok, false, runRetierReport(res));
+    assert.match(String(res.error), /dig-index row\(s\) were refused/, 'the refusal is named: ' + res.error);
+    assert.ok(res.snapshotDir && fs.existsSync(res.snapshotDir), 'the committed run names a snapshot that exists: ' + res.snapshotDir);
+    assert.strictEqual(res.archiveDir, archiveDir, 'the archive is returned');
+    assert.strictEqual(res.indexRows, 0, 'no row landed');
+    assert.ok(Array.isArray(res.kept), 'the kept list is returned');
+    assert.ok(Array.isArray(res.stores), 'the stores are returned');
+    assert.strictEqual(fs.readFileSync(outside, 'utf8'), 'OUTSIDE-BEFORE\n', 'the linked file kept its bytes');
+  } finally { clean(home, proj); }
+});
+
+// 29bs fire 595:a store the scan skipped at its index name reaches the scan result (skips on a host with no file symlinks).
+test('a store skipped at its index name reaches the scan result', (t) => {
+  const { home, proj } = sandbox();
+  try {
+    const dir = path.join(proj, '.claude', 'agent-memory', 'role-slot');
+    write(path.join(dir, 'topic.md'), '# topic\n');
+    try { fs.symlinkSync(path.join(dir, 'topic.md'), path.join(dir, 'MEMORY.md'), 'file'); } catch (e) {
+      if (e && ['EPERM', 'EACCES', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP'].includes(e.code)) { t.skip('no file symlinks on this host'); return; }
+      throw e;
+    }
+    const scan = retierScan({ projectRoot: proj, home, retier: R });
+    assert.ok(scan.skipped.some((s) => s.label === 'agent:role-slot' && s.reason), JSON.stringify(scan.skipped));
+  } finally { clean(home, proj); }
+});
+
+// 29bs fire 599 item 2: a store skipped at its index name refuses the run before any plan is made, so no topic moves.
+test('fire 599: a store skipped at its index name refuses the run before any topic moves', (t) => {
+  const { home, proj } = sandbox();
+  const now = Date.now();
+  try {
+    const dir = memDir(home, proj);
+    const zetaBody = '# zeta\n\n' + Array(25).fill('- [[zeta-secret]] a unique anchor that lives ONLY in this topic').join('\n') + '\n';
+    write(path.join(dir, 'MEMORY.md'), bigIndex());
+    write(path.join(dir, 'alpha-topic.md'), 'ALPHA-KEEP referenced\n');
+    write(path.join(dir, 'zeta-old.md'), zetaBody);
+    const roleDir = path.join(proj, '.claude', 'agent-memory', 'role-slot');
+    write(path.join(roleDir, 'topic.md'), '# topic\n');
+    try { fs.symlinkSync(path.join(roleDir, 'topic.md'), path.join(roleDir, 'MEMORY.md'), 'file'); } catch (e) {
+      if (e && ['EPERM', 'EACCES', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP'].includes(e.code)) { t.skip('no file symlinks on this host'); return; }
+      throw e;
+    }
+    const res = runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home), now });
+    assert.strictEqual(res.ok, false, runRetierReport(res));
+    assert.match(String(res.reason), /skipped at their index name/, String(res.reason));
+    const printed = runRetierReport(res); // fire 602: the report prints the reason, never "undefined"
+    assert.match(printed, /skipped at their index name/, printed);
+    assert.doesNotMatch(printed, /undefined/, printed);
+    assert.ok(fs.existsSync(path.join(dir, 'zeta-old.md')), 'no topic moved: zeta-old.md is still in the main store');
+  } finally { clean(home, proj); }
+});
+
+// 29bs fire 602: a refused result for a skipped store prints its reason, never "undefined". Built by hand, as the printed-fields test builds
+// its scan, so it runs on this box; the real return is pinned by the fire 599 test (a symlink leg, skipped here).
+test('fire 602: a refused result for a skipped store prints its reason, never undefined', () => {
+  const res = {
+    ok: false,
+    refused: true,
+    env: {},
+    kept: [],
+    reason: "1 store(s) skipped at their index name (agent:role-slot: the MEMORY.md name resolves to topic.md, not this store's index): the census would miss their references, so nothing was changed",
+  };
+  const printed = runRetierReport(res);
+  assert.match(printed, /agent:role-slot/, printed);
+  assert.match(printed, /skipped at their index name/, printed);
+  assert.doesNotMatch(printed, /undefined/, printed);
+});
+
+// Work at each input's own bound: the greedy demotion keeps a running token count and builds its text once. The reference below is the
+// greedy form it replaces, kept here as the answer key; the work count is the instrument, never a clock.
+import * as RT616 from './retier.mjs';
+import { tokensEst as tokensEst616 } from './caliper.mjs';
+
+function refPlan616(indexText, env) {
+  const text = String(indexText);
+  const tokensBefore = tokensEst616(text);
+  const lines = text.split('\n');
+  // The pointer rule is stated here literally, not taken from the module: a reference that calls the function under test cannot catch that function's own defect.
+  const pointerText = `](${RT616.OVERFLOW_BASENAME})`;
+  const mask = RT616.demotableLineMask(lines).map((on, i) => on && !lines[i].includes(pointerText));
+  const hasPointer = lines.some((l) => l.includes(pointerText));
+  const cand = [];
+  for (let i = 0; i < lines.length; i++) if (mask[i]) cand.push({ i, tok: tokensEst616(lines[i]) });
+  cand.sort((a, b) => b.tok - a.tok || a.i - b.i);
+  const moved = new Set();
+  const assemble = () => {
+    const kept = lines.filter((_, i) => !moved.has(i));
+    if (moved.size && !hasPointer) {
+      if (kept.length && kept[kept.length - 1] === '') kept.splice(kept.length - 1, 0, RT616.OVERFLOW_POINTER);
+      else kept.push(RT616.OVERFLOW_POINTER);
+    }
+    return kept.join('\n');
+  };
+  for (const c of cand) {
+    if (tokensEst616(assemble()) <= env.fillCeiling) break;
+    moved.add(c.i);
+  }
+  const indexNew = assemble();
+  const movedLines = [...moved].sort((a, b) => a - b).map((i) => lines[i]);
+  const tokensAfter = tokensEst616(indexNew);
+  return { movedLines, indexNew, tokensBefore, tokensAfter, pointerAdded: moved.size > 0 && !hasPointer, shortfall: tokensAfter > env.fillCeiling };
+}
+
+test('the demotion plan matches the greedy reference on random indexes, with and without a pointer line', () => {
+  let x = 5;
+  // the high bits: the low bits of this generator repeat with the short period of the modulus, and a pointer piece was never drawn
+  const rnd = () => { x = (Math.imul(x, 1103515245) + 12345) & 0x7fffffff; return x >>> 16; };
+  const pieces = ['', '- [a](a.md) alpha words', '- [b](b.md) béta ünï — text', 'x'.repeat(40), `- [RE-TIER overflow](${RT616.OVERFLOW_BASENAME}) — pointer`, 'plain prose line'];
+  for (let k = 0; k < 400; k++) {
+    const n = rnd() % 25;
+    const lines = [];
+    for (let i = 0; i < n; i++) {
+      const piece = pieces[rnd() % pieces.length];
+      lines.push(piece === '' ? '' : `${piece} ${rnd() % 97}`); // a blank piece stays blank, so blank lines reach the planner
+    }
+    const text = lines.join('\n');
+    const env = { fillCeiling: rnd() % 120 };
+    assert.deepStrictEqual(RT616.planIndexDemotion(text, env), refPlan616(text, env), `index ${JSON.stringify(text).slice(0, 120)} ceiling ${env.fillCeiling}`);
+  }
+});
+
+test('the demotion plan does linear work in its lines, however many lines it moves', () => {
+  const lines = 3000;
+  const text = Array.from({ length: lines }, (_, i) => `- [t${i}](t${i}.md) line ${i} with some words`).join('\n');
+  const c = { visits: 0 };
+  RT616.planIndexDemotion(text, { fillCeiling: 1 }, c);
+  assert.ok(c.visits > 0 && c.visits <= 3 * lines + 10, `line visits: ${c.visits} for ${lines} lines`); // > 0: the counter must have moved
+});
+
+// ── fire 619: the indexed reference count (text-index.mjs) ─────────────────
+// The reference below is the pre-619 unreferencedTopics, copied whole: an
+// indexOf loop per needle over the full corpus. The differential holds the
+// indexed version to it, output for output.
+import { unreferencedTopics as unrefTopics619 } from './retier.mjs';
+
+function refRuns619(h, n2) {
+  let n = 0;
+  let i = h.indexOf(n2);
+  while (i !== -1) { n++; i = h.indexOf(n2, i + n2.length); }
+  return n;
+}
+const REF_DELIM_619 = /[-_\s]+/g;
+const refNorm619 = (s) => s.replace(REF_DELIM_619, ' ');
+function refCountOcc619(hay, needle, delimHay = hay) {
+  if (!needle) return 0;
+  const h = hay.toLowerCase();
+  const n2 = needle.toLowerCase();
+  return Math.max(refRuns619(h, n2), refRuns619(refNorm619(delimHay.toLowerCase()), refNorm619(n2)));
+}
+const REF_WIKI_619 = /\[\[([^[\]]*)\]\]/g;
+function refWiki619(hay) {
+  let out = '';
+  let m;
+  REF_WIKI_619.lastIndex = 0;
+  while ((m = REF_WIKI_619.exec(hay))) out += `${m[1]}\n`;
+  return out;
+}
+function refDecode619(s) {
+  return s.replace(/%([0-9A-Fa-f]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+}
+function refUnref619(store, all) {
+  const out = [];
+  const wiki = refWiki619(all);
+  const decoded = refDecode619(all).toLowerCase();
+  for (const t of store.topics) {
+    const stem = t.basename.replace(/\.md$/i, '');
+    const ownBase = refCountOcc619(t.text, t.basename);
+    const ownStem = refCountOcc619(t.text, stem);
+    let allBase = refCountOcc619(all, t.basename, wiki);
+    let allStem = refCountOcc619(all, stem, wiki);
+    allBase = Math.max(allBase, refRuns619(decoded, t.basename.toLowerCase()));
+    allStem = Math.max(allStem, refRuns619(decoded, stem.toLowerCase()));
+    const singular = stem.length > 1 && stem.endsWith('s') ? stem.slice(0, -1) : null;
+    if (singular) allStem = Math.max(allStem, refCountOcc619(all, singular, wiki));
+    if (allBase > ownBase || allStem > ownStem) continue;
+    out.push(t);
+  }
+  out.sort((a, b) => a.mtimeMs - b.mtimeMs || (a.basename < b.basename ? -1 : 1));
+  return out;
+}
+
+test('fire 619 differential: unreferencedTopics equals the indexOf reference over random topics and corpora, overlaps and folded forms included', () => {
+  let seed = 619;
+  const rnd = () => { seed = (Math.imul(seed, 1103515245) + 12345) | 0; return (seed >>> 8) / 16777216; };
+  const pick = (xs) => xs[Math.floor(rnd() * xs.length)];
+  const names = ['aaa', 'a-b', 'a_b', 'ab', 'the-plan', 'guidelines', 'x%2Dy', 'topic-name', 'aaaa', 'ab c'];
+  const bits = ['aaa', 'aaaaa', ' ', '-', '_', '[[', ']]', 'the plan', 'guideline', '%2D', 'topic name', 'a', 'b', ' x ', 'topic-name', 'the-plan'];
+  for (let round = 0; round < 120; round++) {
+    const topics = [];
+    const count = 1 + Math.floor(rnd() * 6);
+    for (let i = 0; i < count; i++) {
+      const base = `${pick(names)}${pick(['', 's', 'x'])}.md`;
+      const text = Array.from({ length: 1 + Math.floor(rnd() * 8) }, () => pick(bits)).join(' ');
+      topics.push({ basename: base, path: `/p/${base}`, text, mtimeMs: Math.floor(rnd() * 5), pinned: false });
+    }
+    const corpus = Array.from({ length: 2 + Math.floor(rnd() * 14) }, () => pick(bits)).join(pick([' ', '', '\n']));
+    const store = { topics };
+    const got = unrefTopics619(store, corpus).map((t) => t.basename);
+    const want = refUnref619(store, corpus).map((t) => t.basename);
+    assert.deepStrictEqual(got, want, `round ${round} corpus=${JSON.stringify(corpus)}`);
+  }
+});
+
+test('fire 619 counted: unreferencedTopics examines a bounded number of positions, not topics times corpus', () => {
+  const T = 420; // 420 topics x five needles clear the index gate
+  const topics = [];
+  // each name carries its own 4-character prefix, so a needle walks one position; topics that share a prefix walk them all (fire 619 residual)
+  const code = (i) => `q${i.toString(36).padStart(3, '0')}`;
+  for (let i = 0; i < T; i++) topics.push({ basename: `${code(i)}.md`, path: `/p/${code(i)}.md`, text: 'x'.repeat(1000) + ` ref ${code(i)}`, mtimeMs: i, pinned: false });
+  const corpus = topics.map((t) => t.text).join('\n');
+  const c = { visits: 0 };
+  unrefTopics619({ topics }, corpus, c);
+  assert.ok(c.visits > 0, 'the indexed walk is wired: the counter moved');
+  assert.ok(c.visits <= 10 * T, `visits ${c.visits} must stay near one per topic, not corpus length times topics`);
+});
+
+// At the index gate (420 topics x five needles) the indexed count must answer what the per-topic reference answers.
+test('fire 628 at 420 topics, the indexed reference count returns the old per-topic answer, referenced and unreferenced topics alike', () => {
+  const code = (i) => `q${i.toString(36).padStart(3, '0')}`;
+  const topics = [];
+  for (let i = 0; i < 420; i++) topics.push({ basename: `${code(i)}.md`, path: `/p/${code(i)}.md`, text: 'x'.repeat(40), mtimeMs: i % 7, pinned: false });
+  const refs = [];
+  for (let i = 0; i < 420; i += 2) refs.push(`see ${code(i)} for details`);
+  const corpus = [...topics.map((t) => t.text), ...refs].join('\n');
+  const store = { topics };
+  const got = unrefTopics619(store, corpus).map((t) => t.basename);
+  const want = refUnref619(store, corpus).map((t) => t.basename);
+  assert.ok(want.length > 0 && want.length < topics.length, 'both referenced and unreferenced topics are present');
+  assert.deepStrictEqual(got, want);
+});
+
+// Under the gate: a store of a few topics builds no index for its corpus.
+test('a store of a few topics builds no index for its corpus', () => {
+  const topics = [{ basename: 'alpha-plan.md', path: '/p/alpha-plan.md', text: 'alpha plan', mtimeMs: 1, pinned: false }];
+  const c = { positions: 0, visits: 0 };
+  unrefTopics619({ topics }, 'some corpus text that mentions alpha plan', c);
+  assert.strictEqual(c.positions, 0, 'no index was built');
 });

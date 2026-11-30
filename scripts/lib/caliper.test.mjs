@@ -12,7 +12,7 @@ import {
   STATE_SCHEMA, SCHEMA_RESET_FIELDS,
   updateStampPath, oldUpdateStampPath, readUpdateStamp, writeUpdateStamp,
   BAND_RANK, recordCrossing, sanitizeCrossing, consumeCrossing,
-  FLOOR_MIN_TOKENS, CAPACITY_TOKENS, CC_INDEX_CAP_BYTES, CC_INDEX_CAP_LINES,
+  FLOOR_MIN_TOKENS, CAPACITY_TOKENS, CC_INDEX_CAP_CHARS, CC_INDEX_CAP_LINES,
   FAT_ARM_TOKENS, FAT_REARM_TOKENS, mechFatFromText,
   RUN_COST_MULTIPLIER, ECON_HORIZON_DAYS, STAMP_RING_MAX, REGAUGE_DELTA_TOKENS, ALWAYS_LOADED_PATHS_CAP,
   readBudgetFor, READ_BUDGET_DEFAULT,
@@ -22,6 +22,9 @@ import {
   __testHooks, deadProjectStateFiles, rootIsGone, rootState,
 } from './caliper.mjs';
 import { discoverClassB, ccProjectSlug } from './class-b.mjs';
+import { claudeBaseDir } from './config-load.mjs';
+// 29g fire 412 step 2: the state namespace is read through a namespace import, so a missing export fails only the D2 tests.
+import * as stateNs from './caliper.mjs';
 
 delete process.env.CLAUDE_CONFIG_DIR; // hermetic: sandbox home only
 delete process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW; // hermetic: discoverCapacity reads it by default (fire 32, P0)
@@ -150,12 +153,12 @@ test('capacity wall: the index LINES leg survives the index entry falling past t
     const idx = path.join(home, 'MEMORY.md');
     // A governance file big enough to eat the whole budget ahead of the index.
     fs.writeFileSync(gov, 'g'.repeat(5000), 'utf8');
-    // 250 short lines: OVER CC_INDEX_CAP_LINES (200), UNDER CC_INDEX_CAP_BYTES
-    // (25 KB) — so the LINES leg is the only one that can fire, which is what
-    // makes this fixture discriminate rather than pass via the bytes leg.
+    // 250 short lines: OVER CC_INDEX_CAP_LINES (200), UNDER CC_INDEX_CAP_CHARS
+    // (25,000) — so the LINES leg is the only one that can fire, which is what
+    // makes this fixture discriminate rather than pass via the characters leg.
     fs.writeFileSync(idx, Array.from({ length: 250 }, (_, i) => `row ${i}`).join('\n'), 'utf8');
     const idxBytes = fs.statSync(idx).size;
-    assert.ok(idxBytes < CC_INDEX_CAP_BYTES, 'fixture must sit UNDER the bytes cap or it proves the wrong leg');
+    assert.ok(idxBytes < CC_INDEX_CAP_CHARS, 'fixture must sit UNDER the characters cap or it proves the wrong leg');
     const entries = [
       { path: gov, bytes: fs.statSync(gov).size, scope: 'project', kind: 'governance', alwaysLoaded: true },
       { path: idx, bytes: idxBytes, scope: 'project', kind: 'memory-index', alwaysLoaded: true },
@@ -169,35 +172,37 @@ test('capacity wall: the index LINES leg survives the index entry falling past t
     // produces: fat=0 is un-armed, and an un-armed capHit is FULL/externalize.
     const v = bandVerdict({
       footprintTokens: 1000, mechFatTokens: 0, capacityTokens: CAPACITY_TOKENS,
-      indexBytes: m.index.bytes, indexLines: m.index.lines,
+      indexChars: m.index.chars, indexLines: m.index.lines,
     });
     assert.strictEqual(v.band, 'FULL', 'the wall must fire on the lines leg alone');
     assert.strictEqual(v.reason, 'externalize', 'un-armed capHit routes to externalize');
   } finally { clean(home, proj); }
 });
 
-// The bounded-read contract: an index entry OVER the bytes cap is not read at
-// all (the bytes leg already fires unconditionally), so no arbitrarily large
-// file can be pulled in by the fix above.
-test('capacity wall: an over-budget index ABOVE the bytes cap is not read for lines — the bytes leg already fires', () => {
+// The bounded-read contract (CWK2-067 rewrites the premise): an index OVER the
+// characters cap but UNDER the platform's read bound is still read — its
+// characters are the cap's unit, so the read is what measures them — and the
+// read is bounded at 100,000 bytes. Past that bound the index is not read at
+// all (the next test below), so no arbitrarily large file is pulled in here.
+test('capacity wall: an over-budget index ABOVE the characters cap but under the read bound is read, and trips on characters', () => {
   const { home, proj } = sandbox();
   try {
     const gov = path.join(home, 'CLAUDE.md');
     const idx = path.join(home, 'MEMORY.md');
     fs.writeFileSync(gov, 'g'.repeat(5000), 'utf8');
-    fs.writeFileSync(idx, 'x'.repeat(CC_INDEX_CAP_BYTES + 1), 'utf8'); // one byte over the cap, ZERO newlines
+    fs.writeFileSync(idx, 'x'.repeat(CC_INDEX_CAP_CHARS + 1), 'utf8'); // one character over the cap, ZERO newlines
     const entries = [
       { path: gov, bytes: fs.statSync(gov).size, scope: 'project', kind: 'governance', alwaysLoaded: true },
       { path: idx, bytes: fs.statSync(idx).size, scope: 'project', kind: 'memory-index', alwaysLoaded: true },
     ];
     const m = measureEntries(entries, { readBudgetBytes: 5000 });
-    assert.ok(m.index.bytes > CC_INDEX_CAP_BYTES, 'the bytes leg carries this case');
-    assert.strictEqual(m.index.lines, 0, 'no read was attempted above the cap');
+    assert.strictEqual(m.index.chars, CC_INDEX_CAP_CHARS + 1, 'read: the trimmed characters are measured');
+    assert.strictEqual(m.index.lines, 1, 'read: one line, no newlines');
     const v = bandVerdict({
       footprintTokens: 1000, mechFatTokens: 0, capacityTokens: CAPACITY_TOKENS,
-      indexBytes: m.index.bytes, indexLines: m.index.lines,
+      indexChars: m.index.chars, indexLines: m.index.lines,
     });
-    assert.strictEqual(v.band, 'FULL', 'the wall still fires — via bytes, not lines');
+    assert.strictEqual(v.band, 'FULL', 'the wall fires — via characters');
   } finally { clean(home, proj); }
 });
 
@@ -232,6 +237,191 @@ test('capacity wall: an UNREADABLE index still yields its stat-known bytes (only
 // fullPercent/fatMultiple walls) are retired WITH the definition they tested.
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// CWK2-067: the memory-index cap is measured in CHARACTERS, the platform's unit.
+// Claude Code 2.1.310 (scratchpad/18a/cwk2-067-evidence.md): the TRIMMED text's
+// JavaScript string length against 25,000; its line count is the trimmed text's
+// newlines + 1 against 200; the index is read with a 100,000-byte bound. The
+// numbers below are the platform's, stated as literals on purpose: the spec is
+// the platform's, not this file's constant.
+// ---------------------------------------------------------------------------
+const PLATFORM_INDEX_CAP_CHARS = 25000;
+const PLATFORM_INDEX_READ_BOUND_BYTES = 100000;
+const indexEntry = (p, bytes) => ({ path: p, bytes, scope: 'project', kind: 'memory-index', alwaysLoaded: true });
+
+test('CWK2-067: an ASCII index of 25,100 characters trips the cap (25,100 bytes sat under the old 25,600-byte cap)', () => {
+  const { home, proj } = sandbox();
+  try {
+    const idx = path.join(home, 'MEMORY.md');
+    fs.writeFileSync(idx, 'a'.repeat(25100), 'utf8');
+    const m = measureEntries([indexEntry(idx, fs.statSync(idx).size)]);
+    assert.strictEqual(m.index.chars, 25100, 'measured in characters, the platform unit');
+    const v = bandVerdict({ footprintTokens: 10, mechFatTokens: 0, indexChars: m.index.chars });
+    assert.strictEqual(v.band, 'FULL', `the index cap trips at ${PLATFORM_INDEX_CAP_CHARS} characters`);
+  } finally { clean(home, proj); }
+});
+
+test('CWK2-067: a Thai index of 9,000 characters (27,000 bytes, over the old byte cap) does NOT trip, and IS read', () => {
+  const { home, proj } = sandbox();
+  try {
+    const idx = path.join(home, 'MEMORY.md');
+    fs.writeFileSync(idx, THAI_WORD.repeat(1800), 'utf8'); // 9,000 characters, 3 bytes each
+    assert.strictEqual(fs.statSync(idx).size, 27000, 'fixture: 27,000 bytes');
+    const m = measureEntries([indexEntry(idx, fs.statSync(idx).size)]);
+    assert.strictEqual(m.index.chars, 9000, 'the index was read: its characters were measured, not skipped');
+    const v = bandVerdict({ footprintTokens: 10, mechFatTokens: 0, indexChars: m.index.chars });
+    assert.notStrictEqual(v.band, 'FULL', 'a Thai index under 25,000 characters does not trip');
+  } finally { clean(home, proj); }
+});
+
+test('CWK2-067: the cap and the line count use the TRIMMED text: leading and trailing whitespace do not count', () => {
+  const { home, proj } = sandbox();
+  try {
+    const idx = path.join(home, 'MEMORY.md');
+    // 1,000 spaces + 24,000 characters + 1,000 newlines: 26,000 raw characters (over the old byte cap), 24,000 trimmed, one line.
+    fs.writeFileSync(idx, ' '.repeat(1000) + 'a'.repeat(24000) + '\n'.repeat(1000), 'utf8');
+    const m = measureEntries([indexEntry(idx, fs.statSync(idx).size)]);
+    assert.strictEqual(m.index.chars, 24000, 'trimmed characters');
+    assert.strictEqual(m.index.lines, 1, 'trimmed line count: newlines of the trimmed text + 1');
+    const v = bandVerdict({ footprintTokens: 10, mechFatTokens: 0, indexChars: m.index.chars, indexLines: m.index.lines });
+    assert.notStrictEqual(v.band, 'FULL', 'whitespace padding trips neither leg');
+  } finally { clean(home, proj); }
+});
+
+test('CWK2-067: an index of exactly 100,000 bytes is read at the platform read bound, and its trimmed lines are counted', () => {
+  const { home, proj } = sandbox();
+  try {
+    const idx = path.join(home, 'MEMORY.md');
+    fs.writeFileSync(idx, 'x\n'.repeat(50000), 'utf8');
+    assert.strictEqual(fs.statSync(idx).size, PLATFORM_INDEX_READ_BOUND_BYTES, 'fixture: exactly the read bound');
+    const m = measureEntries([indexEntry(idx, fs.statSync(idx).size)]);
+    assert.strictEqual(m.index.lines, 50000, 'read: 50,000 trimmed lines (a raw split would give 50,001)');
+    assert.strictEqual(m.index.chars, 99999, 'read: 99,999 trimmed characters');
+  } finally { clean(home, proj); }
+});
+
+test('CWK2-067: an index of 100,001 bytes is past the read bound: it is NOT read, and it trips without a read', () => {
+  const { home, proj } = sandbox();
+  try {
+    const idx = path.join(home, 'MEMORY.md');
+    fs.writeFileSync(idx, 'a'.repeat(PLATFORM_INDEX_READ_BOUND_BYTES + 1), 'utf8'); // one byte past the bound, no newline
+    const m = measureEntries([indexEntry(idx, fs.statSync(idx).size)]);
+    assert.strictEqual(m.index.lines, 0, 'no read: a read would count one line');
+    const v = bandVerdict({ footprintTokens: 10, mechFatTokens: 0, indexChars: m.index.chars });
+    assert.strictEqual(v.band, 'FULL', 'past the read bound the index trips without being read');
+  } finally { clean(home, proj); }
+});
+
+test('CWK2-067: bandVerdict trips on indexChars at 25,000 and not at 24,999', () => {
+  assert.strictEqual(bandVerdict({ footprintTokens: 10, mechFatTokens: 0, indexChars: PLATFORM_INDEX_CAP_CHARS - 1 }).band, 'LEAN');
+  assert.strictEqual(bandVerdict({ footprintTokens: 10, mechFatTokens: 0, indexChars: PLATFORM_INDEX_CAP_CHARS }).band, 'FULL');
+});
+
+// ---------------------------------------------------------------------------
+// CWK2-188 (INSPECT 178): the shipped gauge (gaugeVerdict, the only path the hook and the CLI take) and the fallbacks,
+// where characters and bytes differ. Non-ASCII is built from code points: THAI_WORD above, CYRILLIC_DE here.
+// ---------------------------------------------------------------------------
+const CYRILLIC_DE = String.fromCodePoint(0x0434); // 2 UTF-8 bytes, 1 UTF-16 unit
+
+test('CWK2-188 L178-1 (K2): the shipped gauge reads a MEASURED Thai index in characters: 9,000 characters (27,000 bytes) does not trip', () => {
+  const { home, proj } = sandbox();
+  try {
+    const idx = path.join(home, 'MEMORY.md');
+    fs.writeFileSync(idx, THAI_WORD.repeat(1800), 'utf8'); // 9,000 characters, 27,000 bytes
+    const m = measureEntries([indexEntry(idx, fs.statSync(idx).size)]);
+    assert.strictEqual(m.index.chars, 9000, 'fixture: the index was measured in characters');
+    const gv = gaugeVerdict({ measure: m, envelope: ENV });
+    assert.notStrictEqual(gv.verdict.band, 'FULL', 'gaugeVerdict must hand the cap characters, not bytes');
+  } finally { clean(home, proj); }
+});
+
+test('CWK2-188 L178-1 (K7): a past-budget Thai index is READ, and its characters are measured: 8,400 characters (25,200 bytes) read 8,400', () => {
+  const { home, proj } = sandbox();
+  try {
+    const gov = path.join(home, 'CLAUDE.md');
+    const idx = path.join(home, 'MEMORY.md');
+    fs.writeFileSync(gov, 'g'.repeat(5000), 'utf8');
+    fs.writeFileSync(idx, THAI_WORD.repeat(1680), 'utf8'); // 8,400 characters, 25,200 bytes
+    const entries = [
+      { path: gov, bytes: fs.statSync(gov).size, scope: 'project', kind: 'governance', alwaysLoaded: true },
+      indexEntry(idx, fs.statSync(idx).size),
+    ];
+    const m = measureEntries(entries, { readBudgetBytes: 5000 }); // the governance file takes the whole budget
+    assert.strictEqual(m.index.chars, 8400, 'read past the budget: the characters, not the 25,200 bytes');
+    assert.strictEqual(bandVerdict({ footprintTokens: 10, mechFatTokens: 0, indexChars: m.index.chars }).band, 'LEAN', 'under the cap by characters');
+  } finally { clean(home, proj); }
+});
+
+test('CWK2-188 L178-1 (K9): an UNREADABLE index keeps its stat bytes as the characters bound, and that bound trips the cap', () => {
+  const { home, proj } = sandbox();
+  try {
+    const idx = path.join(home, 'MEMORY.md');
+    fs.writeFileSync(idx, THAI_WORD.repeat(1680), 'utf8'); // 25,200 bytes
+    const bytes = fs.statSync(idx).size;
+    const entries = [indexEntry(idx, bytes)];
+    fs.rmSync(idx); // the stat is captured; the READ will now fail
+    const m = measureEntries(entries);
+    assert.strictEqual(m.index.chars, bytes, 'the read failed: the stat bytes are the fire-safe upper bound on characters');
+    assert.strictEqual(bandVerdict({ footprintTokens: 10, mechFatTokens: 0, indexChars: m.index.chars }).band, 'FULL', 'the bound trips the cap');
+  } finally { clean(home, proj); }
+});
+
+test('CWK2-188 L178-1 (statOnly): a statOnly index is never read; its characters are its stat bytes, and 25,200 bytes trip', () => {
+  const m = measureEntries([{ ...indexEntry('/nonexistent/MEMORY.md', 25200), statOnly: true }]);
+  assert.strictEqual(m.index.chars, 25200, 'the stat bytes stand as the upper bound');
+  assert.strictEqual(m.index.lines, 0, 'never read, so no line count');
+  assert.strictEqual(bandVerdict({ footprintTokens: 10, mechFatTokens: 0, indexChars: m.index.chars }).band, 'FULL');
+});
+
+// CWK2-188 L178-4 (INSPECT 178): the reorg proof (condition 2b) sizes the RE-TIER index the way RE-TIER does, on its
+// tokensEst of the text, not bytes / 4. Each case: the measured index, and the gauge's demotable mass against the arm.
+test('CWK2-188 L178-4: a Thai 7,000-character index is UNDER RE-TIER\'s arm (4,667 tokensEst): the reorg proof demotes nothing', () => {
+  const { home, proj } = sandbox();
+  try {
+    const idx = path.join(home, 'MEMORY.md');
+    const text = THAI_WORD.repeat(1400); // 7,000 characters, 21,000 bytes
+    fs.writeFileSync(idx, text, 'utf8');
+    const m = measureEntries([indexEntry(idx, fs.statSync(idx).size)]);
+    assert.ok(tokensEst(text) < ENV.armAt, 'fixture: RE-TIER measures this index under the arm');
+    assert.strictEqual(m.index.tokens, tokensEst(text), 'the read index carries RE-TIER\'s own measure of its text');
+    const gv = gaugeVerdict({ measure: m, envelope: ENV });
+    assert.strictEqual(gv.demotableTokens, 0, 'the reorg proof agrees with RE-TIER: nothing to demote under the arm');
+  } finally { clean(home, proj); }
+});
+
+test('CWK2-188 L178-4: a Cyrillic 9,000-character index is OVER RE-TIER\'s arm (6,000 tokensEst): the reorg proof demotes the excess', () => {
+  const { home, proj } = sandbox();
+  try {
+    const idx = path.join(home, 'MEMORY.md');
+    const text = CYRILLIC_DE.repeat(9000); // 9,000 characters, 18,000 bytes
+    fs.writeFileSync(idx, text, 'utf8');
+    const m = measureEntries([indexEntry(idx, fs.statSync(idx).size)]);
+    assert.ok(tokensEst(text) >= ENV.armAt, 'fixture: RE-TIER measures this index over the arm');
+    const gv = gaugeVerdict({ measure: m, envelope: ENV });
+    assert.strictEqual(gv.demotableTokens, tokensEst(text) - ENV.fillCeiling, 'the demotable mass is RE-TIER\'s overflow past the fill ceiling');
+    assert.ok(gv.demotableTokens > 0, 'over the arm: the reorg proof sees the mass');
+  } finally { clean(home, proj); }
+});
+
+// CWK2-192 L191-2 (INSPECT 191): RE-TIER reads the index untrimmed, so the reorg proof must measure the untrimmed text.
+// A Thai 7,000-character index with 3,000 trailing spaces is 5,417 tokensEst untrimmed (over the arm) and 4,667 trimmed
+// (under it). The proof must say over, as RE-TIER does. A mutant that measures the trimmed text (T3) must fail this.
+test('CWK2-188 L178-4 (untrimmed): a Thai 7,000-character index with 3,000 trailing spaces is OVER the arm, as RE-TIER reads it untrimmed', () => {
+  const { home, proj } = sandbox();
+  try {
+    const idx = path.join(home, 'MEMORY.md');
+    const text = THAI_WORD.repeat(1400) + ' '.repeat(3000); // 7,000 characters + 3,000 trailing spaces
+    fs.writeFileSync(idx, text, 'utf8');
+    const m = measureEntries([indexEntry(idx, fs.statSync(idx).size)]);
+    assert.strictEqual(m.index.tokens, tokensEst(text), 'the proof measures the untrimmed text, as RE-TIER does');
+    assert.ok(tokensEst(text.trim()) < ENV.armAt, 'fixture: the TRIMMED text is under the arm');
+    assert.ok(tokensEst(text) >= ENV.armAt, 'fixture: the UNTRIMMED text is over the arm');
+    const gv = gaugeVerdict({ measure: m, envelope: ENV });
+    assert.strictEqual(gv.demotableTokens, tokensEst(text) - ENV.fillCeiling, 'the demotable mass is the untrimmed overflow');
+    assert.ok(gv.demotableTokens > 0, 'over the arm untrimmed: the reorg proof sees the mass');
+  } finally { clean(home, proj); }
+});
+
 test('bandVerdict: certain fat below the arm mark is LEAN; at/above FAT_ARM_TOKENS (un-armed) arms OBESE', () => {
   const at = (fat, wasOver = false) => bandVerdict({ footprintTokens: 50000, mechFatTokens: fat, wasOver });
   assert.strictEqual(at(FAT_ARM_TOKENS - 1).band, 'LEAN');
@@ -265,12 +455,12 @@ test('the 1:1 line (the task-#4 ruling verbatim): muscle +10 units moves the rep
   assert.strictEqual(b.hardCeilingTokens - a.hardCeilingTokens, 10, 'muscle +10 => threshold +10, exactly');
 });
 
-test('bandVerdict capacity wall arms FULL: true capacity, index bytes, index lines — each leg independent', () => {
+test('bandVerdict capacity wall arms FULL: true capacity, index characters, index lines — each leg independent', () => {
   const hard = bandVerdict({ footprintTokens: CAPACITY_TOKENS, mechFatTokens: 0 });
   assert.strictEqual(hard.band, 'FULL');
   assert.strictEqual(hard.reason, 'externalize', '~all muscle at the capacity line -> externalize, never wash-harder');
-  const bytes = bandVerdict({ footprintTokens: 10, mechFatTokens: 0, indexBytes: CC_INDEX_CAP_BYTES });
-  assert.strictEqual(bytes.band, 'FULL');
+  const chars = bandVerdict({ footprintTokens: 10, mechFatTokens: 0, indexChars: CC_INDEX_CAP_CHARS });
+  assert.strictEqual(chars.band, 'FULL');
   const lines = bandVerdict({ footprintTokens: 10, mechFatTokens: 0, indexLines: CC_INDEX_CAP_LINES });
   assert.strictEqual(lines.band, 'FULL');
 });
@@ -288,10 +478,10 @@ test('capHit splits on MEASURED fat: armed -> absolute-cap (wash first), un-arme
 test('index-cap capHit is independent of the fat axis entirely (the 0r/MED-B intent, re-based)', () => {
   // a small, un-armed store still routes FULL/externalize the instant a CC
   // index cap clears — the index legs are platform limits, not fat findings.
-  const bytes = bandVerdict({ footprintTokens: 10100, mechFatTokens: 0, indexBytes: CC_INDEX_CAP_BYTES });
-  assert.strictEqual(bytes.band, 'FULL');
-  assert.strictEqual(bytes.reason, 'externalize');
-  assert.strictEqual(bytes.over, false);
+  const chars = bandVerdict({ footprintTokens: 10100, mechFatTokens: 0, indexChars: CC_INDEX_CAP_CHARS });
+  assert.strictEqual(chars.band, 'FULL');
+  assert.strictEqual(chars.reason, 'externalize');
+  assert.strictEqual(chars.over, false);
   const lines = bandVerdict({ footprintTokens: 10100, mechFatTokens: 0, indexLines: CC_INDEX_CAP_LINES });
   assert.strictEqual(lines.reason, 'externalize');
 });
@@ -565,6 +755,22 @@ test('(c) containment: containedNewPath accepts an in-sandbox path, rejects an o
     assert.strictEqual(containedNewPath(path.join(base, 'projects', 'x', 'coalwash', 'state.json'), base), true, 'a to-be-created path under base passes');
     assert.strictEqual(containedNewPath(path.join(home, 'elsewhere', 'evil.json'), base), false, 'a sibling-of-base path is rejected (lexical ..)');
     assert.strictEqual(containedNewPath(path.join(os.tmpdir(), 'far', 'evil.json'), base), false, 'a fully-outside path is rejected');
+  } finally { clean(home, proj); }
+});
+
+test('CWK2-051: containedNewPath reads a real child folder named ..x / ..cfg as INSIDE, and a real ../sibling as outside', () => {
+  const { home, proj } = sandbox();
+  const base = path.join(home, '.claude');
+  fs.mkdirSync(path.join(base, '..x'), { recursive: true });
+  fs.mkdirSync(path.join(base, '..cfg'), { recursive: true });
+  try {
+    assert.strictEqual(containedNewPath(path.join(base, '..x', 'state.json'), base), true, 'a folder named ..x under base is inside');
+    assert.strictEqual(containedNewPath(path.join(base, '..cfg', 'deep', 'state.json'), base), true, 'a folder named ..cfg under base is inside');
+    assert.strictEqual(containedNewPath(path.join(base, '..', 'sibling', 'state.json'), base), false, 'a real ../sibling still escapes');
+    // base absent (a fresh install's ~/.claude): no existing sub-tree to escape through, so the lexical gate alone governs
+    const fresh = path.join(home, 'fresh-claude');
+    assert.strictEqual(containedNewPath(path.join(fresh, '..x', 'state.json'), fresh), true, 'absent base: ..x under it is inside');
+    assert.strictEqual(containedNewPath(path.join(fresh, '..', 'sibling', 'state.json'), fresh), false, 'absent base: a real ../sibling is refused by the lexical gate alone');
   } finally { clean(home, proj); }
 });
 
@@ -902,10 +1108,10 @@ test('WARP-HOLE STRUCTURAL GATE: statOnlyFootprintBytes opens ZERO file content 
 // is passed explicitly (the conductor resolves it from config; absent =>
 // condition 2b fails closed and the wizard ask cannot arm).
 const ENV = { targetTokens: 4125, armAt: 4950, disarmAt: 3712, fillCeiling: 3712 };
-function measureOf({ footprint, mechFat = 0, indexBytes = 0, indexLines = 0, total = footprint }) {
+function measureOf({ footprint, mechFat = 0, indexBytes = 0, indexChars = indexBytes, indexLines = 0, total = footprint }) {
   return {
     alwaysLoaded: { tokensEst: footprint, bytes: footprint * 4 },
-    index: { bytes: indexBytes, lines: indexLines },
+    index: { bytes: indexBytes, chars: indexChars, lines: indexLines },
     mechFat: { tokensEst: mechFat, dupTokens: mechFat, blankTokens: 0 },
     totalTokensEst: total,
   };
@@ -1696,7 +1902,7 @@ test('rc.2 SCHEMA (f): a FRESH install (no state file) → loadState is {} and w
 });
 
 test('rc.2 SCHEMA (e): the reset-list constant matches the fields actually cleared (the mechanism a future ruling extends)', () => {
-  assert.deepStrictEqual([...SCHEMA_RESET_FIELDS], ['lastCrossing', 'quickTried', 'quickTriedAt', 'lastEscalationFat', 'lastObeseFat', 'lastVerdict', 'fullCleanAt', 'fullCleanSession', 'fullCleanFiles', 'externalizeSession', 'externalizeAt']);
+  assert.deepStrictEqual([...SCHEMA_RESET_FIELDS], ['lastCrossing', 'quickTried', 'quickTriedAt', 'lastEscalationFat', 'lastObeseFat', 'lastVerdict', 'fullCleanAt', 'fullCleanSession', 'fullCleanFiles', 'externalizeSession', 'externalizeAt', 'postWash', 'returnAsk', 'returnSaidSession', 'returnAskedSession']);
   // STATE_SCHEMA stays 1 even though the OBESE re-loop (2026-07-25) added
   // `lastObeseFat` to the list, and CWK-081 (2026-09-10) added the four
   // episode fields after it — plus `fullCleanFiles`, the Full clean
@@ -1706,6 +1912,7 @@ test('rc.2 SCHEMA (e): the reset-list constant matches the fields actually clear
   // rc-era state simply has no watermark and starts its loop from zero — and,
   // for the CWK-081 four, has no recorded Full clean, so the capacity surface
   // routes to the ASK rather than asserting muscle. Safe direction either way.
+  // 720 (F718-1): 1 — no bump: postWash never shipped and is read by shape (see caliper.mjs STATE_SCHEMA).
   assert.strictEqual(STATE_SCHEMA, 1);
   // every write stamps the schema (round-trip through the public write API)
   const { home, proj } = sandbox();
@@ -2745,4 +2952,908 @@ test('CWK-157 dry derivation: deadProjectStateFiles names what WOULD go and dele
     assert.strictEqual(fs.existsSync(dead), true, 'read-only: the file is still there');
     assert.deepStrictEqual(deadProjectStateFiles(path.join(home, 'no-such-home')), [], 'an absent namespace is an empty answer, never a throw');
   } finally { clean(home, proj, live); }
+});
+
+// ---------------------------------------------------------------------------
+// 29g fire 412 step 2 (unit D): the AG state NAMESPACE. Claude Code's state and Antigravity's are separate: the namespace is a
+// SUBDIRECTORY (coalwash/ag/ and coal/coalwash/ag/), never a filename suffix, because a suffix collides (the CC project slug
+// "foo-ag" and the AG project slug "foo" both name state-foo-ag.json). With no namespace every path is the one it was before.
+// ---------------------------------------------------------------------------
+
+function nsSandbox() {
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-ns-home-')));
+  const proj = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-ns-proj-')));
+  fs.mkdirSync(path.join(proj, '.git'));
+  fs.mkdirSync(path.join(proj, 'sub'));
+  fs.mkdirSync(path.join(claudeBaseDir(home), 'projects', ccProjectSlug(proj)), { recursive: true });
+  return { home, proj };
+}
+function nsClean(...dirs) { for (const d of dirs) fs.rmSync(d, { recursive: true, force: true }); }
+function fileDigest(p) { return fs.existsSync(p) ? fs.readFileSync(p).toString('base64') : 'absent'; }
+
+// 29g fire 417, fix 2: the AG namespace state lives under ~/.gemini/coal/coalwash/ag/ and never under ~/.claude. The D2 witnesses below
+// were rewritten for that location: D2a (the paths), D2c (the stray prune no longer applies to AG), D2d (the dead sweep is per base).
+test('D2a namespace: the AG paths sit under ~/.gemini, and clearing the namespace restores the paths of today byte for byte', () => {
+  const { home, proj } = nsSandbox();
+  try {
+    const slug = ccProjectSlug(proj);
+    const base = claudeBaseDir(home);
+    const before = { derived: stateNs.statePath(proj, home), fb: stateNs.stateFallbackPath(proj, home) };
+    assert.strictEqual(before.derived, path.join(base, 'projects', slug, 'coalwash', 'state.json'), 'no namespace: the CC derived path is unchanged');
+    assert.strictEqual(before.fb, path.join(base, 'coal', 'coalwash', `state-${slug}.json`), 'no namespace: the CC fallback path is unchanged');
+    stateNs.setStateNamespace('ag');
+    try {
+      const agFile = path.join(home, '.gemini', 'coal', 'coalwash', 'ag', `state-${slug}.json`);
+      assert.strictEqual(stateNs.statePath(proj, home), agFile, 'AG state path: under ~/.gemini, never the Claude Code slug folder');
+      assert.strictEqual(stateNs.stateFallbackPath(proj, home), agFile, 'AG fallback path');
+    } finally { stateNs.setStateNamespace(null); }
+    assert.deepStrictEqual({ derived: stateNs.statePath(proj, home), fb: stateNs.stateFallbackPath(proj, home) }, before, 'after clearing, every path is byte-identical to today');
+  } finally { nsClean(home, proj); }
+});
+
+test('D2b namespace: the AG writer never reads or rewrites the CC legacy root file', () => {
+  const { home, proj } = nsSandbox();
+  try {
+    const legacy = path.join(claudeBaseDir(home), '.coalwash-state.json');
+    const now = Date.now();
+    const other = path.join(home, 'other-project');
+    fs.mkdirSync(path.dirname(legacy), { recursive: true });
+    fs.writeFileSync(legacy, JSON.stringify({ projects: {
+      [path.resolve(proj)]: { stateSchema: STATE_SCHEMA, lastVerdict: { band: 'OBESE', at: now }, stamps: [] },
+      [path.resolve(other)]: { stateSchema: STATE_SCHEMA, lastVerdict: { band: 'FULL', at: now }, stamps: [] },
+    } }), 'utf8');
+    const digest = fileDigest(legacy);
+    stateNs.setStateNamespace('ag');
+    try {
+      const seen = stateNs.loadState(proj, home);
+      assert.strictEqual(seen.lastVerdict, undefined, 'AG never adopts the CC legacy entry for its project');
+      stateNs.recordStamp(home, proj, 1, now);
+    } finally { stateNs.setStateNamespace(null); }
+    assert.strictEqual(fileDigest(legacy), digest, 'the CC legacy file is byte-identical after an AG write (no drop, no rewrite)');
+  } finally { nsClean(home, proj); }
+});
+
+test('D2c namespace: an AG write never reads or removes a Claude Code stray; a CC write still removes its own', () => {
+  const { home, proj } = nsSandbox();
+  try {
+    const base = claudeBaseDir(home);
+    const sub = path.join(proj, 'sub');
+    const subSlugDir = path.join(base, 'projects', ccProjectSlug(sub));
+    const ccStray = path.join(subSlugDir, 'coalwash', 'state.json');
+    fs.mkdirSync(path.dirname(ccStray), { recursive: true });
+    fs.writeFileSync(ccStray, JSON.stringify({ stateSchema: STATE_SCHEMA, projectRoot: sub }), 'utf8');
+    const now = Date.now();
+    stateNs.setStateNamespace('ag');
+    try { stateNs.recordStamp(home, proj, 1, now); } finally { stateNs.setStateNamespace(null); }
+    assert.ok(fs.existsSync(ccStray), 'an AG write never removes the CC stray');
+    stateNs.recordStamp(home, proj, 1, now);
+    assert.ok(!fs.existsSync(ccStray), 'a CC write removes its own stray');
+  } finally { nsClean(home, proj); }
+});
+
+test('D2d namespace: the dead-project sweep is per base: an AG write sweeps only ~/.gemini dead state, a CC write only ~/.claude', () => {
+  const { home, proj } = nsSandbox();
+  try {
+    const base = claudeBaseDir(home);
+    const deadRoot = path.join(home, 'gone-project'); // absent, under HOME: the sweep's own test says it is gone
+    const deadName = `state-${ccProjectSlug(deadRoot)}.json`;
+    const plant = (dir) => { fs.mkdirSync(dir, { recursive: true }); const f = path.join(dir, deadName); fs.writeFileSync(f, JSON.stringify({ stateSchema: STATE_SCHEMA, projectRoot: deadRoot }), 'utf8'); return f; };
+    const now = Date.now();
+    const ccDead = plant(path.join(base, 'coal', 'coalwash'));
+    const agDead = plant(path.join(home, '.gemini', 'coal', 'coalwash', 'ag'));
+    stateNs.setStateNamespace('ag');
+    try { stateNs.recordStamp(home, proj, 1, now); } finally { stateNs.setStateNamespace(null); }
+    assert.ok(fs.existsSync(ccDead), 'an AG write never sweeps the CC dead-project state');
+    assert.ok(!fs.existsSync(agDead), 'an AG write sweeps its own dead-project state');
+    const agDead2 = plant(path.join(home, '.gemini', 'coal', 'coalwash', 'ag'));
+    fs.rmSync(path.join(base, 'coal', 'coalwash', `state-${ccProjectSlug(proj)}.json`), { force: true });
+    stateNs.recordStamp(home, proj, 1, now);
+    assert.ok(!fs.existsSync(ccDead), 'a CC write sweeps its own dead-project state');
+    assert.ok(fs.existsSync(agDead2), 'a CC write never sweeps the AG dead-project state');
+  } finally { nsClean(home, proj); }
+});
+
+// 29h fire 430, F415-4: on the AG route the capacity probe reads none of Claude Code's window sources (the env var, the user's settings,
+// the project's settings). It takes the unmeasured path. The CC route still reads them (the control).
+test('F415-4 AG capacity: discoverCapacity with platform antigravity reads no Claude Code window source', () => {
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-f415-home-')));
+  const proj = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-f415-proj-')));
+  try {
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.claude', 'settings.json'), JSON.stringify({ autoCompactWindow: 50000 }), 'utf8');
+    fs.mkdirSync(path.join(proj, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(proj, '.claude', 'settings.json'), JSON.stringify({ autoCompactWindow: 40000 }), 'utf8');
+    const env = { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '30000' };
+    const cc = discoverCapacity({ home, projectRoot: proj, env });
+    assert.strictEqual(cc.source, 'auto-compact-window', 'control: the CC route reads the window');
+    const ag = discoverCapacity({ home, projectRoot: proj, env, platform: 'antigravity' });
+    assert.strictEqual(ag.source, 'conservative-default', `AG reads no CC window: ${JSON.stringify(ag)}`);
+    assert.strictEqual(ag.discovered, false);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); fs.rmSync(proj, { recursive: true, force: true }); }
+});
+
+// ---------------------------------------------------------------------------
+// Record identity: a state record another project wrote into this slug dir is not this project's.
+// ---------------------------------------------------------------------------
+
+test('record identity: a state record whose recorded root is another project is absent, so no floor and no verdict are read', () => {
+  const { home, proj } = sandbox();
+  const other = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-foreign-')));
+  try {
+    ccSlugDir(home, proj);
+    seedProj(home, proj, { projectRoot: other, leanFloorTokens: 9000, lastVerdict: { band: 'FULL', storeTotalBytes: 10 } });
+    const st = loadState(proj, home);
+    assert.strictEqual(st.leanFloorTokens, undefined, 'the colliding project\'s floor is not read');
+    assert.strictEqual(st.lastVerdict, undefined, 'the colliding project\'s verdict is not read');
+  } finally { clean(home, proj, other); }
+});
+
+test('record identity: the read a bin budget is taken from ignores a colliding project\'s smaller storeTotalBytes', () => {
+  const { home, proj } = sandbox();
+  const other = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-foreign2-')));
+  try {
+    ccSlugDir(home, proj);
+    seedProj(home, proj, { projectRoot: other, lastVerdict: { band: 'OBESE', storeTotalBytes: 10 } });
+    // apply.mjs reads its bin budget as this expression over loadState: a foreign record must give 0, never 10.
+    const budget = Number(loadState(proj, home)?.lastVerdict?.storeTotalBytes) || 0;
+    assert.strictEqual(budget, 0, 'another project does not lower this project\'s bin budget');
+  } finally { clean(home, proj, other); }
+});
+
+test('record identity: an own state record is returned whole', () => {
+  const { home, proj } = sandbox();
+  try {
+    ccSlugDir(home, proj);
+    seedProj(home, proj, { projectRoot: proj, leanFloorTokens: 4321 });
+    assert.strictEqual(loadState(proj, home).leanFloorTokens, 4321);
+  } finally { clean(home, proj); }
+});
+
+test('record identity: a state record with no recorded root is accepted whole, since old records never carried one', () => {
+  const { home, proj } = sandbox();
+  try {
+    ccSlugDir(home, proj);
+    seedProj(home, proj, { leanFloorTokens: 4321 });
+    assert.strictEqual(loadState(proj, home).leanFloorTokens, 4321, 'an old record keeps the user\'s lean floor');
+  } finally { clean(home, proj); }
+});
+
+test('record identity: an own state record reached through a junction to the project is returned whole', (t) => {
+  const { home, proj } = sandbox();
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-jnp-'));
+  try {
+    const link = path.join(parent, 'link');
+    try { fs.symlinkSync(proj, link, 'junction'); } catch (e) {
+      if (e && ['EPERM', 'EACCES', 'ENOTSUP', 'EOPNOTSUPP'].includes(e.code)) { t.skip('no privilege or no support for a junction on this host'); return; }
+      throw e;
+    }
+    ccSlugDir(home, proj);
+    seedProj(home, proj, { projectRoot: link, leanFloorTokens: 777 });
+    assert.strictEqual(loadState(proj, home).leanFloorTokens, 777, 'the junction names this project, so the record is its own');
+  } finally { clean(home, proj, parent); }
+});
+
+test('record identity: an own state record whose root is spelled in another case is returned whole on a volume that folds case', (t) => {
+  const { home, proj } = sandbox();
+  try {
+    const base = path.basename(proj);
+    const flipped = base === base.toUpperCase() ? base.toLowerCase() : base.toUpperCase();
+    const spelled = path.join(path.dirname(proj), flipped);
+    // Probe the spelling the test uses: the other-cased path to the project must resolve to this same folder.
+    let sameFolder = false;
+    try { sameFolder = fs.realpathSync.native(spelled) === fs.realpathSync.native(proj); } catch { sameFolder = false; }
+    if (!sameFolder) { t.skip('this volume does not resolve another-cased spelling of the project to the same folder, so the spelling cannot differ'); return; }
+    ccSlugDir(home, proj);
+    seedProj(home, proj, { projectRoot: spelled, leanFloorTokens: 555 });
+    assert.strictEqual(loadState(proj, home).leanFloorTokens, 555, 'the same folder under another case is still this project\'s');
+  } finally { clean(home, proj); }
+});
+
+test('record identity: an own record whose recorded root no longer exists is returned whole, comparing the same literal path', () => {
+  const { home, proj } = sandbox();
+  try {
+    ccSlugDir(home, proj);
+    seedProj(home, proj, { projectRoot: proj, leanFloorTokens: 888 });
+    fs.rmSync(proj, { recursive: true, force: true });
+    assert.strictEqual(loadState(proj, home).leanFloorTokens, 888, 'a deleted project still reads its own record');
+  } finally { clean(home, proj); }
+});
+
+test('record identity: a foreign record at the slug path and a foreign record at the coal fallback are both absent', () => {
+  const { home, proj } = sandbox();
+  const other = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-foreign3-')));
+  try {
+    ccSlugDir(home, proj);
+    seedProj(home, proj, { projectRoot: other, leanFloorTokens: 9000 });
+    const fb = stateFallbackPath(proj, home);
+    fs.mkdirSync(path.dirname(fb), { recursive: true });
+    fs.writeFileSync(fb, JSON.stringify({ projectRoot: other, leanFloorTokens: 8000, stateSchema: STATE_SCHEMA }), 'utf8');
+    assert.strictEqual(loadState(proj, home).leanFloorTokens, undefined, 'the fallback is checked too: no foreign floor is read from either path');
+  } finally { clean(home, proj, other); }
+});
+
+test('record identity: a foreign record at the slug path does not hide this project\'s own record at the coal fallback', () => {
+  const { home, proj } = sandbox();
+  const other = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-foreign4-')));
+  try {
+    ccSlugDir(home, proj);
+    seedProj(home, proj, { projectRoot: other, leanFloorTokens: 9000 });
+    const fb = stateFallbackPath(proj, home);
+    fs.mkdirSync(path.dirname(fb), { recursive: true });
+    fs.writeFileSync(fb, JSON.stringify({ projectRoot: proj, leanFloorTokens: 4000, stateSchema: STATE_SCHEMA }), 'utf8');
+    assert.strictEqual(loadState(proj, home).leanFloorTokens, 4000, 'the own record at the fallback is read');
+  } finally { clean(home, proj, other); }
+});
+
+// T-29LD-2: the CLI's state edits (restore, return-leave, dig-gauge) load, edit and save state.json. A hook that saves its own
+// field inside that window must keep it. The seam: right after the call's first read of state.json closes, a "hook" saves a
+// field the call does not own; the call's save must not put the old value back.
+function hookSavesAfterFirstRead(home, proj, patch, fn) {
+  const sp = path.resolve(statePath(proj, home));
+  const origOpen = fs.openSync;
+  const origClose = fs.closeSync;
+  const fds = new Set();
+  let fired = false;
+  fs.openSync = function (p, ...rest) {
+    const fd = origOpen.call(fs, p, ...rest);
+    if (!fired && path.resolve(String(p)) === sp) fds.add(fd);
+    return fd;
+  };
+  fs.closeSync = function (fd) {
+    const r = origClose.call(fs, fd);
+    if (!fired && fds.has(fd)) {
+      fired = true;
+      const j = JSON.parse(fs.readFileSync(sp, 'utf8'));
+      fs.writeFileSync(sp, JSON.stringify({ ...j, ...patch }), 'utf8');
+    }
+    return r;
+  };
+  try { fn(); } finally { fs.openSync = origOpen; fs.closeSync = origClose; }
+  return fired;
+}
+const NEW_CROSSING = { band: 'FULL', session: 'hook-session', consumed: false };
+
+test('T-29LD-2: return-leave keeps a crossing and a spawn count a hook saved while it ran', () => {
+  const { home, proj } = sandbox();
+  try {
+    ccSlugDir(home, proj);
+    seedProj(home, proj, { projectRoot: proj, lastVerdict: { fatTokens: 1000 }, lastCrossing: { band: 'OBESE', session: 'old', consumed: false }, returnAsk: true });
+    const fired = hookSavesAfterFirstRead(home, proj, { lastCrossing: NEW_CROSSING, subSpawns: 3 }, () => stateNs.answerReturnLeave(home, proj));
+    assert.ok(fired, 'the seam fired');
+    const s = loadState(proj, home);
+    assert.deepStrictEqual(s.lastCrossing, NEW_CROSSING, 'the crossing the hook saved survives, unconsumed');
+    assert.strictEqual(s.subSpawns, 3, 'the spawn count the hook saved survives');
+    assert.strictEqual(s.lastObeseFat, 1000, 'the call\'s own field is written');
+    assert.strictEqual(s.returnAsk, undefined, 'and its own mark is cleared');
+  } finally { clean(home, proj); }
+});
+
+test('T-29LD-2: a bin restore keeps a spawn count a hook saved while it ran', () => {
+  const { home, proj } = sandbox();
+  try {
+    ccSlugDir(home, proj);
+    seedProj(home, proj, { projectRoot: proj, lastObeseFat: 1000 });
+    const fired = hookSavesAfterFirstRead(home, proj, { subSpawns: 5 }, () => stateNs.acknowledgeRestore(home, proj, 400));
+    assert.ok(fired, 'the seam fired');
+    const s = loadState(proj, home);
+    assert.strictEqual(s.subSpawns, 5, 'the spawn count the hook saved survives');
+    assert.ok(s.lastObeseFat > 1000, 'the call\'s own watermark is raised');
+  } finally { clean(home, proj); }
+});
+
+test('T-29LD-2: a dig-gauge arm keeps a crossing a hook saved while it ran', () => {
+  const { home, proj } = sandbox();
+  try {
+    ccSlugDir(home, proj);
+    seedProj(home, proj, { projectRoot: proj, lastCrossing: { band: 'OBESE', session: 'old', consumed: false } });
+    const fired = hookSavesAfterFirstRead(home, proj, { lastCrossing: NEW_CROSSING }, () => stateNs.armDigGauge(home, proj, 'sess-a'));
+    assert.ok(fired, 'the seam fired');
+    const s = loadState(proj, home);
+    assert.deepStrictEqual(s.lastCrossing, NEW_CROSSING, 'the crossing the hook saved survives');
+    assert.strictEqual(s.digGaugeSession, 'sess-a', 'the call\'s own flag is written');
+  } finally { clean(home, proj); }
+});
+
+// F880-1: the save's re-load can fail (a transient EBUSY while a hook renames over the file); loadState then answers {}. A merge onto
+// that empty base would write this call's few fields and drop every other one. The re-load that finds no owned record must save
+// what the call loaded, whole. Made from the INSPECT 880 witness: every open of a state file after the call's first throws EBUSY.
+test('F880-1: a CLI state edit whose re-read fails keeps every field it did not change', () => {
+  const { home, proj } = sandbox();
+  const realOpen = fs.openSync;
+  let seen = -1;
+  try {
+    setLeanFloor(home, proj, 12345);
+    markQuickTried(home, proj);
+    fs.openSync = function (p, ...rest) {
+      if (seen >= 0 && /^state(-.*)?[.]json$/.test(path.basename(String(p)))) {
+        seen++;
+        if (seen >= 2) throw Object.assign(new Error('EBUSY: planted'), { code: 'EBUSY' });
+      }
+      return realOpen.call(fs, p, ...rest);
+    };
+    const before880 = fs.readFileSync(statePath(proj, home)); // E1 #14: the bytes the failed re-read must leave as they were
+    seen = 0;
+    const r880 = stateNs.armDigGauge(home, proj, 'sess-880');
+    fs.openSync = realOpen;
+    assert.ok(seen >= 2, 'the fault reached the re-load: ' + seen);
+    const s = loadState(proj, home);
+    assert.strictEqual(s.leanFloorTokens, 12345, 'the floor the call never touched is kept');
+    assert.strictEqual(s.quickTried, true, 'the quick mark the call never touched is kept');
+    // T-WHOLESAVE (1.19.9, the head's ruling): the re-read failed, so the edit may not write over the file; its own flag is either
+    // written or reported not saved, never claimed. (This assert read "the call's own flag is written" under the 1.19.8 whole-save.)
+    // E1 #14: one answer, never either branch: the re-read failed, so nothing was saved and the file is as it was
+    assert.strictEqual(r880.applied, false, 'the call reports its flag not saved: ' + JSON.stringify(r880));
+    assert.notStrictEqual(s.digGaugeSession, 'sess-880', 'and it is not in the file');
+    assert.ok(fs.readFileSync(statePath(proj, home)).equals(before880), 'the state file is byte for byte its pre-call bytes');
+  } finally { fs.openSync = realOpen; clean(home, proj); }
+});
+
+// Lab F1 (cw-lab-1198): a stale record at the FALLBACK path must never become the merge base for a state the edit loaded from the
+// main file. The main file is unreadable only at the save's re-read (a seam on its open), readable again after; the fallback holds an
+// older owned record missing the seeded fields. The save must keep what it loaded, and apply the edit, or say it was not applied.
+const SEEDED = { lastVerdict: { fatTokens: 1000 }, returnAsk: true, leanFloorTokens: 12345, quickTried: true, subSpawns: 5, lastCrossing: { band: 'OBESE', session: 'old', consumed: false } };
+function mainBusyOnSecondOpen(home, proj, fn) {
+  const main = path.resolve(statePath(proj, home));
+  const realOpen = fs.openSync;
+  let n = 0;
+  fs.openSync = function (p, ...rest) {
+    if (path.resolve(String(p)) === main && ++n === 2) throw Object.assign(new Error('EBUSY: planted'), { code: 'EBUSY' });
+    return realOpen.call(fs, p, ...rest);
+  };
+  try { return { result: fn(), opens: n }; } finally { fs.openSync = realOpen; }
+}
+for (const [name, call, check] of [
+  ['return-leave', (h, p, rep) => stateNs.answerReturnLeave(h, p, rep), (s) => s.lastObeseFat === 1000 && s.returnAsk === undefined],
+  ['restore', (h, p, rep) => stateNs.acknowledgeRestore(h, p, 400, null, rep), (s) => s.lastObeseFat > 777],
+  ['dig-gauge', (h, p) => stateNs.armDigGauge(h, p, 'sess-f1').applied, (s) => s.digGaugeSession === 'sess-f1'],
+]) {
+  test(`lab F1: ${name} never merges onto a stale fallback when its re-read of the main file fails`, () => {
+    const { home, proj } = sandbox();
+    try {
+      ccSlugDir(home, proj);
+      seedProj(home, proj, { projectRoot: proj, ...SEEDED, lastObeseFat: 777 });
+      const fb = stateFallbackPath(proj, home);
+      fs.mkdirSync(path.dirname(fb), { recursive: true });
+      fs.writeFileSync(fb, JSON.stringify({ projectRoot: proj, subSpawns: 1, stateSchema: STATE_SCHEMA }), 'utf8');
+      const rep = {};
+      const { result, opens } = mainBusyOnSecondOpen(home, proj, () => call(home, proj, rep));
+      assert.ok(opens >= 2, 'the fault reached the re-read: ' + opens);
+      const s = loadState(proj, home);
+      assert.strictEqual(s.leanFloorTokens, 12345, 'the floor is kept');
+      assert.strictEqual(s.quickTried, true, 'the quick mark is kept');
+      assert.strictEqual(s.subSpawns, 5, 'the spawn count is the loaded one, not the stale copy\'s');
+      if (result) assert.ok(check(s), `${name} reports applied, so its edit is in the file: ${JSON.stringify(s)}`);
+    } finally { clean(home, proj); }
+  });
+}
+
+// Lab F1 (b): another writer changes the very field this call changes, inside the window. The merge keeps theirs, so this call's change
+// is NOT applied, and the result must say so (falsy, with the field named), never a success.
+test('lab F1 (b): return-leave says its change was not applied when another writer changed the same field meanwhile', () => {
+  const { home, proj } = sandbox();
+  try {
+    ccSlugDir(home, proj);
+    seedProj(home, proj, { projectRoot: proj, ...SEEDED, lastObeseFat: 777 });
+    const rep = {};
+    let ret;
+    const fired = hookSavesAfterFirstRead(home, proj, { lastObeseFat: 888 }, () => { ret = stateNs.answerReturnLeave(home, proj, rep); });
+    assert.ok(fired, 'the seam fired');
+    assert.strictEqual(loadState(proj, home).lastObeseFat, 888, 'the other writer\'s value stands');
+    assert.ok(!ret, 'the call does not report success');
+    assert.ok(Array.isArray(rep.notApplied) && rep.notApplied.includes('lastObeseFat'), 'the report names the field: ' + JSON.stringify(rep));
+  } finally { clean(home, proj); }
+});
+
+// 1.19.9 state tickets (docket `tickets-1199.md`; the lab's se-leg rows, cw-lab-1198 RE-READ 21b). The seam: right after the
+// call's first read of `watched` closes, `act` runs once (a hook that writes, or an outside program).
+function afterFirstReadOf(watched, act, fn) {
+  const w = path.resolve(watched);
+  const origOpen = fs.openSync;
+  const origClose = fs.closeSync;
+  const fds = new Set();
+  let fired = false;
+  fs.openSync = function (p, ...rest) {
+    const fd = origOpen.call(fs, p, ...rest);
+    if (!fired && path.resolve(String(p)) === w) fds.add(fd);
+    return fd;
+  };
+  fs.closeSync = function (fd) {
+    const r = origClose.call(fs, fd);
+    if (!fired && fds.has(fd)) { fired = true; act(); }
+    return r;
+  };
+  try { return { result: fn(), fired: () => fired }; } finally { fs.openSync = origOpen; fs.closeSync = origClose; }
+}
+
+test('T-HOMEMOVE: an edit loaded from the fallback keeps the spawn and crossing a hook saved to the main file while it ran', () => {
+  const { home, proj } = sandbox();
+  try {
+    ccSlugDir(home, proj);
+    seedProj(home, proj, { projectRoot: proj, ...SEEDED, lastObeseFat: 777 });
+    const main = statePath(proj, home);
+    const fb = stateFallbackPath(proj, home);
+    fs.mkdirSync(path.dirname(fb), { recursive: true });
+    fs.renameSync(main, fb); // the state's home is the fallback when the edit loads
+    const rep = {};
+    const { result, fired } = afterFirstReadOf(fb, () => {
+      recordSubSpawn(home, proj, 4242); // the hook loads the fallback and saves the main file
+      recordCrossing(home, proj, 'FULL', 'OBESE', 4242, { session: 'hook-session' });
+    }, () => stateNs.acknowledgeRestore(home, proj, 400, null, rep));
+    assert.ok(fired(), 'the seam fired');
+    const s = JSON.parse(fs.readFileSync(main, 'utf8'));
+    assert.strictEqual(s.subSpawns, 6, 'the hook\'s spawn count survives: ' + JSON.stringify(s));
+    assert.strictEqual(s.lastSubSpawnAt, 4242, 'the hook\'s spawn stamp survives');
+    assert.strictEqual(s.leanFloorTokens, 12345, 'the seeded floor is kept');
+    assert.ok(s.lastObeseFat > 777, 'the call\'s own watermark is raised');
+    // E1 NIT #13: the crossing the hook recorded survives the call's save: band FULL, its session, not consumed
+    assert.ok(s.lastCrossing && typeof s.lastCrossing === 'object', 'the hook\'s crossing is in the file: ' + JSON.stringify(s));
+    assert.strictEqual(s.lastCrossing.band, 'FULL', JSON.stringify(s.lastCrossing));
+    assert.strictEqual(s.lastCrossing.session, 'hook-session', JSON.stringify(s.lastCrossing));
+    assert.notStrictEqual(s.lastCrossing.consumed, true, 'not consumed: ' + JSON.stringify(s.lastCrossing));
+    assert.ok(result, 'and it says so: ' + JSON.stringify(rep));
+  } finally { clean(home, proj); }
+});
+
+test('T-NEWERFB: a newer fallback record beside the main file is the one loaded, so its fields survive the save that reaps it', () => {
+  const { home, proj } = sandbox();
+  try {
+    ccSlugDir(home, proj);
+    setLeanFloor(home, proj, 111); // the main file, written by the engine
+    const main = statePath(proj, home);
+    const fb = stateFallbackPath(proj, home);
+    const m = JSON.parse(fs.readFileSync(main, 'utf8'));
+    // F2: "newer" is a higher revision counter (a save that followed the main file's), never a later clock stamp.
+    assert.ok(Number.isSafeInteger(m.saveRev), 'the engine\'s save writes a revision counter: ' + JSON.stringify(m));
+    fs.mkdirSync(path.dirname(fb), { recursive: true });
+    fs.writeFileSync(fb, JSON.stringify({ ...m, leanFloorTokens: 222, labNewer: true, saveRev: m.saveRev + 1 }), 'utf8');
+    const r = stateNs.armDigGauge(home, proj, 'sess-nfb');
+    assert.strictEqual(r.applied, true, 'the arm is applied');
+    assert.ok(!fs.existsSync(fb), 'the fallback is reaped by the save (one live home)');
+    const s = JSON.parse(fs.readFileSync(main, 'utf8'));
+    assert.strictEqual(s.labNewer, true, 'the newer record\'s field survives: ' + JSON.stringify(s));
+    assert.strictEqual(s.leanFloorTokens, 222, 'the newer floor survives');
+    assert.strictEqual(s.digGaugeSession, 'sess-nfb', 'the call\'s own flag is written');
+  } finally { clean(home, proj); }
+});
+
+// F2 (cw-lab-1199 §1): the newer of the two state paths was picked by the wall-clock `savedAt`, so a stale fallback stamped in the
+// future (dual-boot RTC, a VM restore, a clock change) beat a main file written later, and the edit saved that stale record over the
+// main file. The lab's row: `restore | future-stamped stale fallback (clock skew) | ... fillers=0/8 applied=false STALE ... saved=true`.
+// The third case: a main file an older binary wrote (no counter) beside a fallback with one: a missing counter prefers the main file.
+const F2_CASES = [
+  ['with no revision counter', () => ({}), null],
+  ['with an older revision counter', (m) => ({ saveRev: Number.isSafeInteger(m.saveRev) ? Math.max(0, m.saveRev - 1) : 0 }), null],
+  ['with a counter, beside a main file with none', () => ({ saveRev: 99 }), (m) => { const { saveRev: _r, ...rest } = m; return rest; }],
+];
+for (const [name, fbRev, mainAs] of F2_CASES) {
+  test(`F2: a stale fallback stamped in the future (${name}) never wins over the main file, so a restore keeps every main field`, () => {
+    const { home, proj } = sandbox();
+    try {
+      ccSlugDir(home, proj);
+      seedProj(home, proj, { projectRoot: proj, ...SEEDED, lastObeseFat: 777 });
+      setLeanFloor(home, proj, 12345); // the main file, written now by the engine (it carries whatever stamp this version writes)
+      const main = statePath(proj, home);
+      const fb = stateFallbackPath(proj, home);
+      if (mainAs) fs.writeFileSync(main, JSON.stringify(mainAs(JSON.parse(fs.readFileSync(main, 'utf8')))), 'utf8');
+      const m = JSON.parse(fs.readFileSync(main, 'utf8'));
+      fs.mkdirSync(path.dirname(fb), { recursive: true });
+      fs.writeFileSync(fb, JSON.stringify({ stateSchema: STATE_SCHEMA, projectRoot: path.resolve(proj), savedAt: Date.now() + 365 * 86400000, subSpawns: 1, labF1: 'stale', ...fbRev(m) }), 'utf8');
+      const rep = {};
+      const r = stateNs.acknowledgeRestore(home, proj, 400, null, rep);
+      const s = JSON.parse(fs.readFileSync(main, 'utf8'));
+      assert.strictEqual(s.labF1, undefined, 'the stale fallback is not the record saved: ' + JSON.stringify(s));
+      assert.strictEqual(s.subSpawns, 5, 'the main file\'s spawn count is kept');
+      assert.strictEqual(s.leanFloorTokens, 12345, 'the main file\'s floor is kept');
+      assert.strictEqual(s.quickTried, true, 'the main file\'s quickTried is kept');
+      assert.ok(s.lastObeseFat > 777, 'the restore\'s own watermark is raised on the main record');
+      const seen = [m.saveRev, fbRev(m).saveRev].filter(Number.isSafeInteger);
+      assert.ok(Number.isSafeInteger(s.saveRev) && seen.every((v) => s.saveRev > v), 'the save raises past every counter read: ' + s.saveRev);
+      assert.strictEqual(r, true, 'and it says it applied: ' + JSON.stringify(rep));
+    } finally { clean(home, proj); }
+  });
+}
+
+// T-RD-HOOKSTATE (29mm item R, inspect-906 §5 D1): the hook-side savers (loadState, then saveState whole) read a state file that
+// exists but could not be read as {}, then renamed the near-empty record over it: the floor, the crossing and the spawn bill gone.
+// A saver now skips the save when the main file could not be read, or when no owned record was readable and the fallback could
+// not be read; it stays fail-silent (no throw, nothing written, the bytes stand, and the unread fallback is not reaped).
+function readsFailEPERM(files, fn) {
+  const targets = new Set(files.map((f) => path.resolve(f)));
+  const realOpen = fs.openSync;
+  fs.openSync = function (p, flags, ...rest) {
+    if (targets.has(path.resolve(String(p))) && (flags === undefined || flags === 'r' || (typeof flags === 'number' && (flags & 3) === 0))) {
+      const e = new Error(`EPERM: operation not permitted, open '${p}'`); e.code = 'EPERM'; throw e;
+    }
+    return realOpen.call(fs, p, flags, ...rest);
+  };
+  try { return fn(); } finally { fs.openSync = realOpen; }
+}
+const HOOK_SAVERS = [
+  ['recordSubSpawn', (h, p) => recordSubSpawn(h, p, 4242)],
+  ['setLeanFloor', (h, p) => setLeanFloor(h, p, 777)],
+  ['markQuickTried', (h, p) => markQuickTried(h, p, 4242)],
+  ['recordCrossing', (h, p) => recordCrossing(h, p, 'FULL', 'OBESE', 4242, { session: 'hook-session' })],
+  ['recordStamp', (h, p) => recordStamp(h, p, 1, 4242)],
+  ['consumeCrossing', (h, p) => consumeCrossing(h, p, 4242)],
+];
+for (const [name, save] of HOOK_SAVERS) {
+  test(`T-RD-HOOKSTATE: ${name} never saves over a main state file whose read fails EPERM; no throw, the bytes stand`, () => {
+    const { home, proj } = sandbox();
+    try {
+      ccSlugDir(home, proj);
+      seedProj(home, proj, { projectRoot: proj, ...SEEDED, lastObeseFat: 777 });
+      const main = statePath(proj, home);
+      const before = fs.readFileSync(main, 'utf8');
+      assert.doesNotThrow(() => readsFailEPERM([main], () => save(home, proj)), 'a hook-side saver never throws');
+      assert.strictEqual(fs.readFileSync(main, 'utf8'), before, 'the state file it could not read is byte for byte unchanged');
+      assert.deepStrictEqual(fs.readdirSync(path.dirname(main)).filter((n) => n.endsWith('.tmp')), [], 'no temp is left');
+    } finally { clean(home, proj); }
+  });
+}
+test('T-RD-HOOKSTATE: with no main file and an unreadable fallback, a hook-side saver writes no main file and never reaps the fallback', () => {
+  const { home, proj } = sandbox();
+  try {
+    ccSlugDir(home, proj);
+    seedProj(home, proj, { projectRoot: proj, ...SEEDED, lastObeseFat: 777 });
+    const main = statePath(proj, home);
+    const fb = stateFallbackPath(proj, home);
+    fs.mkdirSync(path.dirname(fb), { recursive: true });
+    fs.renameSync(main, fb);
+    const before = fs.readFileSync(fb, 'utf8');
+    readsFailEPERM([fb], () => recordSubSpawn(home, proj, 4242));
+    assert.ok(!fs.existsSync(main), 'no near-empty main file is written to shadow the fallback');
+    assert.strictEqual(fs.readFileSync(fb, 'utf8'), before, 'the fallback it could not read stands, unreaped');
+  } finally { clean(home, proj); }
+});
+
+for (const mode of ['EBUSY', 'unparsable']) {
+  test(`T-RISESKIP: a restore whose load fails (${mode}) but whose save finds the record whole raises the watermark it answers for`, () => {
+    const { home, proj } = sandbox();
+    const realOpen = fs.openSync;
+    try {
+      ccSlugDir(home, proj);
+      seedProj(home, proj, { projectRoot: proj, ...SEEDED, lastObeseFat: 777 });
+      const main = path.resolve(statePath(proj, home));
+      const whole = fs.readFileSync(main, 'utf8');
+      let n = 0;
+      if (mode === 'unparsable') fs.writeFileSync(main, '{ not json', 'utf8');
+      fs.openSync = function (p, ...rest) {
+        if (path.resolve(String(p)) === main && ++n === 1) {
+          if (mode === 'EBUSY') throw Object.assign(new Error('EBUSY: planted'), { code: 'EBUSY' });
+        }
+        return realOpen.call(fs, p, ...rest);
+      };
+      const rep = {};
+      let ret;
+      if (mode === 'unparsable') {
+        ({ result: ret } = afterFirstReadOf(main, () => fs.writeFileSync(main, whole, 'utf8'), () => stateNs.acknowledgeRestore(home, proj, 400, null, rep)));
+      } else {
+        ret = stateNs.acknowledgeRestore(home, proj, 400, null, rep);
+      }
+      fs.openSync = realOpen;
+      assert.ok(n >= 1, 'the load read the main file');
+      const s = loadState(proj, home);
+      assert.strictEqual(s.leanFloorTokens, 12345, 'the floor is kept');
+      if (ret) assert.ok(s.lastObeseFat > 777, `the restore answers acknowledged, so its rise is in the file: ${JSON.stringify(s)}`);
+      else assert.ok(Array.isArray(rep.notApplied), 'a refusal says so');
+      assert.ok(ret, 'the rise is applied on the record found at save time');
+    } finally { fs.openSync = realOpen; clean(home, proj); }
+  });
+}
+
+// T-WHOLESAVE (F899-1; t363 #4, #14): a state edit never saves over a state file it could not read. "No record" (absent on both
+// paths) still takes the first write; "could not read" (an open or read error) takes none, and the edit reports saved: false.
+const STATE_NAME = /^state(-.*)?[.]json$/;
+for (const [name, call, ret] of [
+  ['restore', (h, p, rep) => stateNs.acknowledgeRestore(h, p, 400, null, rep), (r) => r],
+  ['dig-gauge', (h, p) => stateNs.armDigGauge(h, p, 'sess-ws'), (r) => r.applied],
+]) {
+  test(`T-WHOLESAVE: ${name} whose load and save re-read both fail saves nothing over the file and says not applied`, () => {
+    const { home, proj } = sandbox();
+    const realOpen = fs.openSync;
+    try {
+      ccSlugDir(home, proj);
+      seedProj(home, proj, { projectRoot: proj, ...SEEDED, lastObeseFat: 777 });
+      const main = statePath(proj, home);
+      const bytes = fs.readFileSync(main);
+      let opens = 0;
+      fs.openSync = function (p, ...rest) {
+        if (STATE_NAME.test(path.basename(String(p)))) { opens++; throw Object.assign(new Error('EBUSY: planted'), { code: 'EBUSY' }); }
+        return realOpen.call(fs, p, ...rest);
+      };
+      const rep = {};
+      const r = call(home, proj, rep);
+      fs.openSync = realOpen;
+      assert.ok(opens >= 2, 'the fault reached the load and the re-read: ' + opens);
+      assert.ok(fs.readFileSync(main).equals(bytes), 'the state file is byte for byte as it was: nothing was saved over it');
+      assert.ok(!ret(r), 'the edit does not report applied: ' + JSON.stringify(r));
+      if (name === 'restore') assert.strictEqual(rep.saved, false, 'and the report says the save did not land: ' + JSON.stringify(rep));
+    } finally { fs.openSync = realOpen; clean(home, proj); }
+  });
+}
+
+test('T-WHOLESAVE (t363 #14): an unstamped fallback that the load could not read but the save can is the record the edit is replayed onto', () => {
+  const { home, proj } = sandbox();
+  const realOpen = fs.openSync;
+  try {
+    ccSlugDir(home, proj);
+    const fb = path.resolve(stateFallbackPath(proj, home));
+    fs.mkdirSync(path.dirname(fb), { recursive: true });
+    fs.writeFileSync(fb, JSON.stringify({ projectRoot: proj, stateSchema: STATE_SCHEMA, ...SEEDED, lastObeseFat: 777 }), 'utf8'); // no savedAt
+    let n = 0;
+    fs.openSync = function (p, ...rest) {
+      if (path.resolve(String(p)) === fb && ++n === 1) throw Object.assign(new Error('EBUSY: planted'), { code: 'EBUSY' });
+      return realOpen.call(fs, p, ...rest);
+    };
+    const rep = {};
+    const r = stateNs.acknowledgeRestore(home, proj, 400, null, rep);
+    fs.openSync = realOpen;
+    assert.ok(n >= 2, 'the load hit the fault and the save read the fallback again: ' + n);
+    const s = loadState(proj, home);
+    assert.strictEqual(s.leanFloorTokens, 12345, 'the fallback\'s floor survives: ' + JSON.stringify(s));
+    assert.strictEqual(s.quickTried, true, 'and its quick mark');
+    assert.ok(s.lastObeseFat > 777, 'the rise is applied onto that record');
+    assert.ok(r, 'and the edit says so: ' + JSON.stringify(rep));
+  } finally { fs.openSync = realOpen; clean(home, proj); }
+});
+
+test('T-WHOLESAVE (t363 #4): a load that read the file, then a save whose re-read fails, keeps a hook\'s newer field and saves nothing', () => {
+  const { home, proj } = sandbox();
+  const realOpen = fs.openSync;
+  try {
+    ccSlugDir(home, proj);
+    seedProj(home, proj, { projectRoot: proj, ...SEEDED, lastObeseFat: 777 });
+    const main = path.resolve(statePath(proj, home));
+    let armed = false;
+    fs.openSync = function (p, ...rest) {
+      if (armed && path.resolve(String(p)) === main) throw Object.assign(new Error('EBUSY: planted'), { code: 'EBUSY' });
+      return realOpen.call(fs, p, ...rest);
+    };
+    const rep = {};
+    const { result, fired } = afterFirstReadOf(main, () => {
+      const j = JSON.parse(fs.readFileSync(main, 'utf8'));
+      fs.writeFileSync(main, JSON.stringify({ ...j, subSpawns: 9 }), 'utf8'); // a hook saves a newer field
+      armed = true; // and from here the file cannot be read
+    }, () => stateNs.acknowledgeRestore(home, proj, 400, null, rep));
+    fs.openSync = realOpen;
+    assert.ok(fired(), 'the seam fired');
+    const s = JSON.parse(fs.readFileSync(main, 'utf8'));
+    assert.strictEqual(s.subSpawns, 9, 'the hook\'s newer field survives: ' + JSON.stringify(s));
+    assert.strictEqual(s.lastObeseFat, 777, 'nothing of the edit was written');
+    assert.ok(!result, 'the edit does not report applied');
+    assert.strictEqual(rep.saved, false, 'and the report says the save did not land: ' + JSON.stringify(rep));
+  } finally { fs.openSync = realOpen; clean(home, proj); }
+});
+
+test('T-WHOLESAVE (t363 #4, dig-gauge): an edit that read the state file but whose save re-read fails writes nothing and reports the mark not saved', () => {
+  const { home, proj } = sandbox();
+  const realOpen = fs.openSync;
+  try {
+    ccSlugDir(home, proj);
+    setLeanFloor(home, proj, 12345);
+    const main = path.resolve(statePath(proj, home));
+    const bytes = fs.readFileSync(main);
+    let n = 0;
+    fs.openSync = function (p, ...rest) {
+      if (path.resolve(String(p)) === main && ++n >= 2) throw Object.assign(new Error('EBUSY: planted'), { code: 'EBUSY' });
+      return realOpen.call(fs, p, ...rest);
+    };
+    const r = stateNs.armDigGauge(home, proj, 'sess-r4');
+    fs.openSync = realOpen;
+    assert.ok(n >= 2, 'the load read the file and the re-read met the fault: ' + n);
+    assert.ok(fs.readFileSync(main).equals(bytes), 'nothing was written over the file the re-read could not read');
+    assert.strictEqual(r.applied, false, 'the mark is reported not saved: ' + JSON.stringify(r));
+  } finally { fs.openSync = realOpen; clean(home, proj); }
+});
+
+// F915-1 (with T-REAPUNREAD, F906-1): a save that could not read the fallback raised the counter only from what it read and then
+// reaped the fallback best-effort. A held fallback (neither readable nor removable) kept its higher counter, later won the load and
+// was saved over the main file; a fallback the save could not read but could remove was reaped unread. Now such a fallback is never
+// reaped, the main record says so (`fallbackUnread`), the load keeps the main file while that mark stands, and the next save that
+// can read the fallback raises past its counter and reaps it. The witness was scratchpad/29mw/w-reapfail.mjs.
+function heldFallback(pf, fn, { removable = false } = {}) {
+  const target = path.resolve(pf);
+  const realOpen = fs.openSync;
+  const realRm = fs.rmSync;
+  fs.openSync = function (p, ...rest) { if (path.resolve(String(p)) === target) { const e = new Error('EBUSY: planted'); e.code = 'EBUSY'; throw e; } return realOpen.call(fs, p, ...rest); };
+  if (!removable) fs.rmSync = function (p, ...rest) { if (path.resolve(String(p)) === target) { const e = new Error('EBUSY: planted'); e.code = 'EBUSY'; throw e; } return realRm.call(fs, p, ...rest); };
+  try { return fn(); } finally { fs.openSync = realOpen; fs.rmSync = realRm; }
+}
+function staleFallbackBeside(home, proj) {
+  ccSlugDir(home, proj);
+  setLeanFloor(home, proj, 12345);
+  markQuickTried(home, proj);
+  const pm = statePath(proj, home);
+  const pf = stateFallbackPath(proj, home);
+  fs.writeFileSync(pm, JSON.stringify({ ...JSON.parse(fs.readFileSync(pm, 'utf8')), saveRev: 3 }));
+  fs.mkdirSync(path.dirname(pf), { recursive: true });
+  fs.writeFileSync(pf, JSON.stringify({ ...JSON.parse(fs.readFileSync(pm, 'utf8')), leanFloorTokens: 777, quickTried: false, saveRev: 9 })); // the stale leftover
+  return { pm, pf };
+}
+test('F915-1: a fallback held through a save (neither readable nor removable) never later wins over the main file', () => {
+  const { home, proj } = sandbox();
+  try {
+    const { pm, pf } = staleFallbackBeside(home, proj);
+    const rep = {};
+    const ret = heldFallback(pf, () => stateNs.acknowledgeRestore(home, proj, 400, null, rep));
+    assert.strictEqual(ret, true, 'the edit on the main file applies: ' + JSON.stringify(rep));
+    assert.ok(fs.existsSync(pf), 'the held fallback is still there');
+    const next = loadState(proj, home);
+    assert.strictEqual(next.leanFloorTokens, 12345, 'the next load keeps the main file, not the stale fallback');
+    recordSubSpawn(home, proj, 4242);
+    const m = JSON.parse(fs.readFileSync(pm, 'utf8'));
+    assert.strictEqual(m.leanFloorTokens, 12345, 'the main file\'s floor survives the next hook save');
+    assert.strictEqual(m.quickTried, true, 'and its quickTried');
+    assert.ok(m.saveRev > 9, 'the save that could read the fallback raised past its counter: ' + m.saveRev);
+    assert.ok(!fs.existsSync(pf), 'and reaped it');
+    assert.strictEqual(m.fallbackUnread, undefined, 'the mark is cleared once the fallback is gone');
+  } finally { clean(home, proj); }
+});
+test('T-REAPUNREAD (F906-1): a fallback a save could not read is never reaped unread, and the main record marks it', () => {
+  const { home, proj } = sandbox();
+  try {
+    const { pm, pf } = staleFallbackBeside(home, proj);
+    const before = fs.readFileSync(pf, 'utf8');
+    heldFallback(pf, () => recordSubSpawn(home, proj, 4242), { removable: true });
+    assert.ok(fs.existsSync(pf), 'the unread fallback is not reaped');
+    assert.strictEqual(fs.readFileSync(pf, 'utf8'), before, 'and is byte for byte unchanged');
+    const m = JSON.parse(fs.readFileSync(pm, 'utf8'));
+    assert.strictEqual(m.fallbackUnread, true, 'the main record says a fallback stands unread');
+    assert.strictEqual(m.leanFloorTokens, 12345);
+  } finally { clean(home, proj); }
+});
+
+// T76-2 (INSPECT 920): saveState read the fallback BEFORE the main write and removed it by NAME after, with no check that the name
+// still held what was read, so a fallback record written in between was removed unread (the F906-1 class shrunk to a window). The
+// reap now compares the name's identity (dev+ino, or size and mtime where a volume gives no stable id) with the read's, and removes
+// only on a match; otherwise the fallback is kept. Since F924-1 main is never written a second time to carry the `fallbackUnread`
+// mark: a fallback that appears after the pre-rename check is kept unmarked and the save returns false. Seam: the fallback is written
+// while the main file's temp is renamed into place (between the fallback read and the reap).
+test('T76-2: a fallback written between the save\'s fallback read and its reap is kept, never removed unread, and the missing mark is said', () => {
+  const { home, proj } = sandbox();
+  try {
+    ccSlugDir(home, proj);
+    setLeanFloor(home, proj, 12345);
+    const pm = path.resolve(statePath(proj, home));
+    const pf = path.resolve(stateFallbackPath(proj, home));
+    const rec = JSON.parse(fs.readFileSync(pm, 'utf8'));
+    const planted = JSON.stringify({ ...rec, leanFloorTokens: 777, saveRev: 99 });
+    const realRename = fs.renameSync;
+    let fired = false;
+    fs.renameSync = function (a, b, ...rest) {
+      if (!fired && path.resolve(String(b)) === pm) { fired = true; fs.mkdirSync(path.dirname(pf), { recursive: true }); fs.writeFileSync(pf, planted); }
+      return realRename.call(fs, a, b, ...rest);
+    };
+    let ret;
+    try { ret = recordSubSpawn(home, proj, 4242); } finally { fs.renameSync = realRename; }
+    assert.ok(fired, 'the seam fired');
+    assert.ok(fs.existsSync(pf), 'the fallback written after the read is not removed unread');
+    assert.strictEqual(fs.readFileSync(pf, 'utf8'), planted, 'and is byte for byte what was written');
+    const m = JSON.parse(fs.readFileSync(pm, 'utf8'));
+    // F924-1 changed this leg: the fallback appears DURING the one rename onto main, after the pre-rename compare, and main is never
+    // written a second time, so the record carries no mark and the save says so (false) instead of re-marking main.
+    assert.strictEqual(m.fallbackUnread, undefined, 'main is not written a second time to carry the mark');
+    assert.strictEqual(ret, false, 'the save says the mark is missing');
+    assert.strictEqual(m.leanFloorTokens, 12345, 'the main record keeps its own fields');
+  } finally { clean(home, proj); }
+});
+
+// F924-1 (INSPECT 924): when the fallback changed after the read, saveState renamed `{ ...toWrite, fallbackUnread: true }` over the
+// main file a SECOND time without reading main again, so a record another writer saved to main between the two renames was lost and
+// its counter set back. Main is now renamed over once: the mark is decided before that rename, and a fallback that changes after it is
+// kept without the mark and the save says so (it returns false). Seams: during the first rename onto main a fallback is planted (the
+// T76-2 case, through the rename seam); a hook then writes main in place, at the open of the save's SECOND temp (between the two renames
+// in the old code) or, where there is no second temp, after the save returns.
+test('F924-1: a record another writer saves to main between the save\'s two renames survives, the fallback is kept, and the missing mark is said', () => {
+  const { home, proj } = sandbox();
+  try {
+    ccSlugDir(home, proj);
+    setLeanFloor(home, proj, 12345);
+    const pm = path.resolve(statePath(proj, home));
+    const pf = path.resolve(stateFallbackPath(proj, home));
+    const rec = JSON.parse(fs.readFileSync(pm, 'utf8'));
+    const planted = JSON.stringify({ ...rec, leanFloorTokens: 777, saveRev: 3 });
+    const realRename = fs.renameSync;
+    const realOpen = fs.openSync;
+    let n = 0;
+    let temps = 0;
+    fs.renameSync = function (a, b, ...rest) {
+      if (path.resolve(String(b)) === pm && ++n === 1) { fs.mkdirSync(path.dirname(pf), { recursive: true }); fs.writeFileSync(pf, planted); }
+      return realRename.call(fs, a, b, ...rest);
+    };
+    fs.openSync = function (p, flags, ...rest) {
+      const r = path.resolve(String(p));
+      if (flags === 'wx' && r.startsWith(pm + '.') && r.endsWith('.tmp') && ++temps === 2) {
+        const now = JSON.parse(fs.readFileSync(pm, 'utf8'));
+        fs.writeFileSync(pm, JSON.stringify({ ...now, subSpawns: 9, saveRev: 77 }));
+      }
+      return realOpen.call(fs, p, flags, ...rest);
+    };
+    let ret;
+    try { ret = recordSubSpawn(home, proj, 4242); } finally { fs.renameSync = realRename; fs.openSync = realOpen; }
+    // Where the save makes no second temp (no second write), the hook writes at the first moment the save no longer holds main: after it
+    // returns. Either way the hook's write lands after the save's first rename onto main.
+    if (temps < 2) { const now = JSON.parse(fs.readFileSync(pm, 'utf8')); fs.writeFileSync(pm, JSON.stringify({ ...now, subSpawns: 9, saveRev: 77 })); }
+    assert.strictEqual(n, 1, 'main is renamed over once');
+    const m = JSON.parse(fs.readFileSync(pm, 'utf8'));
+    assert.strictEqual(m.subSpawns, 9, 'the hook record written between the two renames is not overwritten');
+    assert.strictEqual(m.saveRev, 77, 'and its counter is not set back');
+    assert.ok(fs.existsSync(pf), 'the fallback that changed is kept');
+    assert.strictEqual(fs.readFileSync(pf, 'utf8'), planted, 'byte for byte');
+    assert.strictEqual(ret, false, 'the save says the fallbackUnread mark is missing');
+  } finally { clean(home, proj); }
+});
+
+// F924-1, the mark's own path: a fallback that appears after the save's fallback read and before its one rename onto main (seamed at the
+// pre-rename identity check, the first bigint lstat of the fallback name; with no fallback at the read, the read's open fails before
+// its own lstat) is kept and marked in that one record; main is renamed over once.
+test('F924-1: a fallback that changes before the one rename is kept and marked in the same record', () => {
+  const { home, proj } = sandbox();
+  try {
+    ccSlugDir(home, proj);
+    setLeanFloor(home, proj, 12345);
+    const pm = path.resolve(statePath(proj, home));
+    const pf = path.resolve(stateFallbackPath(proj, home));
+    const rec = JSON.parse(fs.readFileSync(pm, 'utf8'));
+    const planted = JSON.stringify({ ...rec, leanFloorTokens: 777, saveRev: 3 });
+    const realLstat = fs.lstatSync;
+    const realRename = fs.renameSync;
+    let planted1 = false;
+    let n = 0;
+    fs.lstatSync = function (p, ...rest) {
+      if (!planted1 && path.resolve(String(p)) === pf && rest[0] && rest[0].bigint === true) { planted1 = true; fs.mkdirSync(path.dirname(pf), { recursive: true }); fs.writeFileSync(pf, planted); }
+      return realLstat.call(fs, p, ...rest);
+    };
+    fs.renameSync = function (a, b, ...rest) { if (path.resolve(String(b)) === pm) n++; return realRename.call(fs, a, b, ...rest); };
+    let ret;
+    try { ret = recordSubSpawn(home, proj, 4242); } finally { fs.lstatSync = realLstat; fs.renameSync = realRename; }
+    assert.ok(planted1, 'the seam fired');
+    assert.strictEqual(n, 1, 'main is renamed over once');
+    assert.strictEqual(ret, true, 'the save lands with its mark');
+    const m = JSON.parse(fs.readFileSync(pm, 'utf8'));
+    assert.strictEqual(m.fallbackUnread, true, 'the one record says a fallback stands unread');
+    assert.strictEqual(m.subSpawns, 1, 'and carries the save');
+    assert.strictEqual(fs.readFileSync(pf, 'utf8'), planted, 'the fallback is kept byte for byte');
+  } finally { clean(home, proj); }
+});
+
+// M3a / F928-1: a dig-gauge arm whose state record changes beside state.json during the one rename onto it LANDED (the mark is in
+// state.json), so it reports applied with `reconciled: false`, never "NOT saved". Seam: the fallback is written during that rename.
+test('M3a: a dig-gauge arm whose fallback changes during the one rename onto main reports applied and unreconciled, the mark on disk', () => {
+  const { home, proj } = sandbox();
+  try {
+    ccSlugDir(home, proj);
+    setLeanFloor(home, proj, 12345);
+    const pm = path.resolve(statePath(proj, home));
+    const pf = path.resolve(stateFallbackPath(proj, home));
+    const rec = JSON.parse(fs.readFileSync(pm, 'utf8'));
+    const realRename = fs.renameSync;
+    let fired = false;
+    fs.renameSync = function (a, b, ...rest) {
+      if (!fired && path.resolve(String(b)) === pm) { fired = true; fs.mkdirSync(path.dirname(pf), { recursive: true }); fs.writeFileSync(pf, JSON.stringify({ ...rec, leanFloorTokens: 777, saveRev: 3 })); }
+      return realRename.call(fs, a, b, ...rest);
+    };
+    let ret;
+    try { ret = stateNs.armDigGauge(home, proj, 'sess-938'); } finally { fs.renameSync = realRename; }
+    assert.ok(fired, 'the seam fired');
+    assert.strictEqual(JSON.parse(fs.readFileSync(pm, 'utf8')).digGaugeSession, 'sess-938', 'the mark is on disk');
+    assert.strictEqual(ret.applied, true, 'a save that landed is reported applied: ' + JSON.stringify(ret));
+    assert.strictEqual(ret.reconciled, false, 'and unreconciled: ' + JSON.stringify(ret));
+    assert.ok(fs.existsSync(pf), 'the changed record is kept');
+  } finally { clean(home, proj); }
+});
+
+// E1 t401 #3 (29oy fire 947): fallbackEntrySame, the compare the save's reap acts on ('same' removes the fallback), fell back to size and
+// mtime when either side reports inode 0, with no dev compare: a fallback on another volume with the same size and mtime read 'same' and
+// was REAPED. dev is compared too. The record's ident is planted with ino '0' (an inode-0 read) and the file's own size and mtime.
+test('E1 t401 #3: fallbackEntrySame on an inode-0 ident reads changed when the dev differs, same when it matches', () => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cw-t401-fb-')));
+  try {
+    const fb = path.join(dir, 'state.json');
+    fs.writeFileSync(fb, '{"saveRev":3}');
+    const st = fs.lstatSync(fb, { bigint: true });
+    const ident = (dev) => ({ ident: { dev, ino: '0', size: Number(st.size), mtimeMs: Number(st.mtimeMs) } });
+    assert.strictEqual(__testHooks.fallbackEntrySame(fb, ident(String(st.dev))), 'same', 'control: the same dev, size and mtime');
+    assert.strictEqual(__testHooks.fallbackEntrySame(fb, ident(String(st.dev + 1n))), 'changed', 'another dev is another file: never reaped');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

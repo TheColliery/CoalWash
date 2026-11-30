@@ -23,6 +23,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { slugifyHeading, HeadingAnchors, headingAnchors, extractLinks, fragmentMatches, checkLinks } from './link-check.mjs';
 import { gitEnv } from './lib/git-env.mjs';
+import { removeTree } from './lib/test-plan.mjs';
 
 const ENGINE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'link-check.mjs');
 
@@ -175,7 +176,7 @@ test('fragmentMatches follows the HTML Standard: raw, then percent-decoded, then
 // A plain directory for the in-process checks — the tracked set is passed in, so no git.
 function docsTree(t) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cw-linkcheck-')));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => removeTree(root));
   const put = (rel, text) => { fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true }); fs.writeFileSync(path.join(root, rel), text); };
   put('docs/guide.md', '# Guide\n\n## Install\n\n## Install\n\n## ÉCOLE — note\n');
   put('src/tool.mjs', 'export {};\n');
@@ -223,12 +224,13 @@ test('checkLinks: an unreadable input file is a finding, never a skipped clean f
 // CWK-133: the scrub is scripts/lib/git-env.mjs's `gitEnv` (the whole GIT_* family out, the fixture's parent as the
 // ceiling), never a copy of it here.
 function cliRepo(t) {
-  const init = spawnSync('git', ['--version'], { encoding: 'utf8', env: gitEnv(os.tmpdir()) });
+  const init = spawnSync('git', ['--version'], { encoding: 'utf8', env: gitEnv(os.tmpdir()), timeout: 30000 });
+  if (init.error?.code === 'ETIMEDOUT') assert.fail('git --version hit its spawn clock: a killed clock is not an absent git');
   if (init.error || init.status !== 0) return null;
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cw-linkcheck-git-')));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => removeTree(root));
   const fixtureEnv = gitEnv(path.dirname(root));
-  const git = (...args) => spawnSync('git', ['-C', root, ...args], { encoding: 'utf8', env: gitEnv(path.dirname(root)) }); // 08d: the census reads gitEnv() at the spawn
+  const git = (...args) => spawnSync('git', ['-C', root, ...args], { encoding: 'utf8', env: gitEnv(path.dirname(root)), timeout: 30000 }); // 08d: the census reads gitEnv() at the spawn
   assert.strictEqual(git('init', '-q', '-b', 'main').status, 0, 'git init in the fixture');
   assert.ok(fs.statSync(path.join(root, '.git')).isDirectory(), 'FIXTURE RAIL: the fixture owns its .git');
   const run = (...files) => spawnSync(process.execPath, [ENGINE, ...files], { cwd: root, encoding: 'utf8', env: fixtureEnv });
@@ -267,8 +269,8 @@ test('CLI: an ambient absolute GIT_DIR cannot make the engine answer tracked-nes
   if (!fx) return t.skip('git unavailable');
   const { root, git } = fx;
   const decoy = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cw-linkcheck-decoy-')));
-  t.after(() => fs.rmSync(decoy, { recursive: true, force: true }));
-  const made = spawnSync('git', ['-C', decoy, 'init', '-q', '-b', 'main'], { encoding: 'utf8', env: gitEnv(path.dirname(decoy)) });
+  t.after(() => removeTree(decoy));
+  const made = spawnSync('git', ['-C', decoy, 'init', '-q', '-b', 'main'], { encoding: 'utf8', env: gitEnv(path.dirname(decoy)), timeout: 30000 });
   assert.strictEqual(made.status, 0, 'git init in the decoy');
   fs.writeFileSync(path.join(root, 'A.md'), '# Alpha\n\nsee [b](B.md)\n');
   fs.writeFileSync(path.join(root, 'B.md'), '# Beta\n');
@@ -285,7 +287,7 @@ test('CLI: an ambient absolute GIT_DIR cannot make the engine answer tracked-nes
 // A directory junction needs no admin rights on Windows; a host that cannot make one skips.
 test('CLI: invoked through a directory junction, the engine still runs (no files: refuses, exit 1)', (t) => {
   const holder = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-linkcheck-junction-'));
-  t.after(() => fs.rmSync(holder, { recursive: true, force: true })); // rmSync does not follow a junction (probed)
+  t.after(() => removeTree(holder)); // rmSync does not follow a junction (probed)
   const link = path.join(holder, 'scripts-link');
   try {
     fs.symlinkSync(path.dirname(ENGINE), link, 'junction');
@@ -378,4 +380,78 @@ test('CWK-162 A5: ordinary destinations print unchanged (Unicode letters, an em 
   assert.strictEqual(git('add', '-A').status, 0);
   const r = run('doc.md');
   assert.ok(r.stdout.includes('café—notes.md#über'), JSON.stringify(r.stdout));
+});
+
+// 29n fire 470 (T-D row 51): one stored inline-code span cannot expand without bound.
+import { unmask as f470Unmask } from './link-check.mjs';
+
+test('F470-d one stored span cannot expand past the output bound (many references to one span)', () => {
+  const span = 'x'.repeat(2000);
+  const placeholder = String.fromCodePoint(0xF1000); // CODE_BASE: the first inline-code placeholder (link-check.mjs)
+  const masked = placeholder.repeat(20000); // 20,000 references to one 2,000-char span: 40 MB unbounded
+  const out = f470Unmask(masked, [span]);
+  assert.ok(out.length < 2 * 1024 * 1024, `the expansion is bounded, not ${out.length} chars`);
+});
+
+// 29bs fire 590 §1: one expansion budget for the whole run. A span past it stays its placeholder and the document it cut is a named FAIL.
+function lcRoot(files) {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwg-lc-')));
+  for (const [rel, text] of Object.entries(files)) {
+    const p = path.join(root, rel);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, text);
+  }
+  return root;
+}
+
+test('fire 590 heading: a heading whose code span is past the run budget is a named FAIL for its file, and adds no anchor from cut text', () => {
+  const code = 'x'.repeat(100); // unbounded, the full anchor is title-xxx...; past the run budget it is shortened to title-
+  const root = lcRoot({ 'a.md': '## Title `' + code + '`\n', 'index.md': '[t](a.md#title-' + code + ')\n' });
+  try {
+    const r = checkLinks({ root, files: ['index.md'], tracked: null, expansionMax: 50 });
+    assert.ok(r.findings.some((f) => f.file === 'a.md' && /expansion budget/.test(f.msg)), 'the document whose heading was cut is named: ' + JSON.stringify(r.findings));
+    assert.ok(r.expansion, 'the run reports its expansion accounting');
+    assert.ok(r.expansion.spent <= 50, 'the run spends no more than its budget');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('fire 590 aggregate: documents each under the per-call bound, past the run budget in sum: one FAIL, and the spend stays at the budget', () => {
+  const span = 'y'.repeat(300);
+  const files = {};
+  let index = '';
+  for (let i = 0; i < 4; i++) {
+    files[`d${i}.md`] = '## `' + span + '`\n';
+    index += `[h${i}](d${i}.md#${span})\n`;
+  }
+  files['index.md'] = index;
+  const root = lcRoot(files);
+  try {
+    const r = checkLinks({ root, files: ['index.md'], tracked: null, expansionMax: 1000 });
+    assert.strictEqual(r.findings.length, 1, 'one FAIL for the run: ' + JSON.stringify(r.findings.map((f) => f.file + ': ' + f.msg)));
+    assert.strictEqual(r.findings[0].file, 'd3.md', 'the document the budget ran out in is named');
+    assert.ok(r.expansion.spent <= 1000, 'the spend stays at or under the budget: ' + r.expansion.spent);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('fire 590: a large normal document still passes with the default run budget', () => {
+  let md = '';
+  let index = '';
+  for (let i = 0; i < 2000; i++) {
+    md += `## Section ${i} with \`code${i}\`\n\n`;
+    index += `[s${i}](big.md#section-${i}-with-code${i})\n`;
+  }
+  const root = lcRoot({ 'big.md': md, 'index.md': index });
+  try {
+    const r = checkLinks({ root, files: ['index.md'], tracked: null });
+    assert.strictEqual(r.findings.length, 0, 'no finding on a normal document: ' + JSON.stringify(r.findings.slice(0, 3)));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a line with more code spans than the placeholder range holds is a named finding for its document, not an exception', () => {
+  // The placeholder range runs from U+F1000 to U+10FFFF: 126976 spans. One more than that on one line is past it.
+  const root = lcRoot({ 'doc.md': '`x` '.repeat(126977) + '\n' }); // a space between spans: adjacent runs would merge into one span
+  try {
+    const r = checkLinks({ root, files: ['doc.md'], tracked: null });
+    assert.ok(r.findings.some((f) => f.file === 'doc.md' && /code spans/.test(f.msg)), 'the document is named: ' + JSON.stringify(r.findings.slice(0, 2).map((f) => f.msg)));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

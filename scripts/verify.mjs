@@ -19,14 +19,37 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 let fails = 0;
-const ok = (m) => console.log(`  ok   ${m}`);
-const fail = (m) => { console.log(`  FAIL ${m}`); fails++; };
+// A report line is one line. A control or format character in a field (a line break from a manifest, an error
+// message) is printed as its escape, so no field can start a report line of its own. Built from code points, no typed escape.
+const BS = String.fromCharCode(92);
+const CONTROL_CLASS = new RegExp('[' + BS + 'p{Cc}' + BS + 'p{Cf}' + BS + 'p{Zl}' + BS + 'p{Zp}]', 'gu');
+// A code point above U+FFFF takes the braced form: a five-digit escape would read as a four-digit one followed by a digit.
+const escapeOne = (ch) => {
+  const cp = ch.codePointAt(0);
+  const hex = cp.toString(16);
+  return cp > 0xffff ? BS + 'u{' + hex + '}' : BS + 'u' + hex.padStart(4, '0');
+};
+const escapeControls = (m) => String(m).replace(CONTROL_CLASS, escapeOne);
+const ok = (m) => console.log(`  ok   ${escapeControls(m)}`);
+const fail = (m) => { console.log(`  FAIL ${escapeControls(m)}`); fails++; };
+// 29bs fire 590 §4: every checkout read goes through build-plugin's one bounded, kind-gated read. Loaded in a try, so a broken build-plugin is
+// a named FAIL and never a gate that dies before its first line. An absent file throws as the plain read did; a refused one throws its reason.
+let readCheckout = null;
+try { ({ readDistFile: readCheckout } = await import(pathToFileURL(path.join(repo, 'scripts', 'build-plugin.mjs')).href)); } catch (e) { fail(`build-plugin (checkout read): ${e.message}`); }
+function checkoutText(file) {
+  if (!readCheckout) throw new Error('the bounded checkout read is unavailable');
+  const o = readCheckout(file);
+  if (o.buf) return o.buf.toString('utf8');
+  throw new Error(o.absent ? `ENOENT: ${file}` : `refused (${o.why}): ${file}`);
+}
+// Every git spawn in this gate carries a deadline (CWK2-061 / N165-1): an unbounded wait is a hung gate, never a verdict.
+const GIT_SPAWN_TIMEOUT_MS = 60000;
 
 const LIBS = [
   'class-b.mjs', 'caliper.mjs', 'fidelity-gate.mjs', 'apply.mjs', 'keeps.mjs', 'receipt.mjs',
   'retention.mjs', 'cli.mjs', 'ask.mjs', 'tailings.mjs', 'broom.mjs', 'wizard.mjs', 'parcel.mjs', 'writeguard.mjs',
-  'anchor-diff.mjs', 'estate.mjs', 'estate-archive.mjs', 'retier.mjs', 'dig-gauge.mjs',
-  'config-schema.mjs', 'config-load.mjs', 'jsonc.mjs', 'repo-fs.mjs', 'git-env.mjs',
+  'anchor-diff.mjs', 'estate.mjs', 'estate-archive.mjs', 'estate-evidence.mjs', 'retier.mjs', 'dig-gauge.mjs',
+  'config-schema.mjs', 'config-load.mjs', 'jsonc.mjs', 'repo-fs.mjs', 'git-env.mjs', 'text-index.mjs',
 ];
 
 // LIBS is hand-listed, so it silently rots: a new lib nobody adds here is never
@@ -34,8 +57,8 @@ const LIBS = [
 // roster — listed-but-missing is caught by the file loop below, this catches
 // on-disk-but-unlisted. Tests + the deliberately-unshipped class-A engine are
 // gated by the suite and build-plugin respectively, not here.
-const UNLISTED_OK = new Set(['explode.mjs', 'detonate.mjs', 'secret-scan.mjs', 'release-shape.mjs', // + the dev-only libs (build-plugin DEV_ONLY_LIBS: the house secret scan, the release deriver; CWK-174)
-  'git-env-census.mjs', 'git-env-census.vectors.mjs', 'git-env-pins.mjs', 'wave-run.mjs', 'machine-reading.mjs', 'stdout-sync.mjs', 'test-plan.mjs']); // + the canon census and wave-run trios, and the room's wave-run numbers (09a)
+const UNLISTED_OK = new Set(['explode.mjs', 'detonate.mjs', 'secret-scan.mjs', 'release-shape.mjs', 'agy-probe.mjs', // + the dev-only libs (build-plugin DEV_ONLY_LIBS: the house secret scan, the release deriver, the agy probe; CWK-174, 29e)
+  'git-env-census.mjs', 'git-env-census.vectors.mjs', 'git-env-pins.mjs', 'wave-run.mjs', 'machine-reading.mjs', 'stdout-sync.mjs', 'test-plan.mjs', 'front-door-links.mjs']); // + the canon census and wave-run trios, and the room's wave-run numbers (09a)
 console.log('lib roster drift:');
 try {
   const onDisk = fs.readdirSync(path.join(repo, 'scripts', 'lib'))
@@ -72,7 +95,7 @@ for (const [label, p] of [
 
 console.log('skill frontmatter:');
 try {
-  const skill = fs.readFileSync(path.join(repo, 'skills', 'coalwash', 'SKILL.md'), 'utf8');
+  const skill = checkoutText(path.join(repo, 'skills', 'coalwash', 'SKILL.md'));
   const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(skill);
   if (!fm) fail('SKILL.md has no frontmatter block');
   else if (/^name:\s*coalwash\s*$/m.test(fm[1])) ok("SKILL.md frontmatter name = 'coalwash'");
@@ -120,7 +143,7 @@ try {
 } catch (e) { fail(`description target scan: ${e.message}`); }
 for (const [label, p, isSkill] of descTargets) {
   try {
-    const text = fs.readFileSync(p, 'utf8');
+    const text = checkoutText(p);
     const len = (frontmatterField(text, 'description') || '').length + (frontmatterField(text, 'when_to_use') || '').length;
     if (isSkill && len === 0) fail(`${label}: frontmatter description missing/unparsed`);
     else if (len > DESC_CAP) fail(`${label}: description+when_to_use ${len} chars exceeds the ${DESC_CAP}-char cap`);
@@ -135,7 +158,7 @@ for (const [label, p, isSkill] of descTargets) {
 // 0 chars and pass — that's the exact hole the exemplar's first draft had.
 console.log('plugin.json description cap:');
 try {
-  let pjText = fs.readFileSync(path.join(repo, '.claude-plugin', 'plugin.json'), 'utf8');
+  let pjText = checkoutText(path.join(repo, '.claude-plugin', 'plugin.json'));
   if (pjText.charCodeAt(0) === 0xFEFF) pjText = pjText.slice(1);
   const pj = JSON.parse(pjText);
   if (typeof pj.description !== 'string') fail(`.claude-plugin/plugin.json: description is not a string (${pj.description === undefined ? 'missing' : typeof pj.description})`);
@@ -146,11 +169,11 @@ try {
 
 console.log('version pins (.github issue templates):');
 try {
-  const pj = JSON.parse(fs.readFileSync(path.join(repo, '.claude-plugin', 'plugin.json'), 'utf8'));
+  const pj = JSON.parse(checkoutText(path.join(repo, '.claude-plugin', 'plugin.json')));
   const tplDir = path.join(repo, '.github', 'ISSUE_TEMPLATE');
   let pins = 0;
   for (const name of fs.readdirSync(tplDir)) {
-    const text = fs.readFileSync(path.join(tplDir, name), 'utf8');
+    const text = checkoutText(path.join(tplDir, name));
     for (const line of text.split(/\r?\n/)) {
       if (!line.includes('version-pin:')) continue;
       pins++;
@@ -163,19 +186,19 @@ try {
 
 console.log('plugin manifest:');
 try {
-  const pj = JSON.parse(fs.readFileSync(path.join(repo, '.claude-plugin', 'plugin.json'), 'utf8'));
+  const pj = JSON.parse(checkoutText(path.join(repo, '.claude-plugin', 'plugin.json')));
   if (pj.name === 'coalwash') ok("plugin.json name = 'coalwash'"); else fail(`plugin.json name = '${pj.name}' (want 'coalwash')`);
   if (/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(pj.version || '')) ok(`plugin.json version '${pj.version}' is semver (pre-release accepted)`);
   else fail(`plugin.json version '${pj.version}' not semver`);
   if (pj.license === 'Apache-2.0') ok('plugin.json license = Apache-2.0'); else fail(`plugin.json license = '${pj.license}' (series license is Apache-2.0)`);
-  const hj = fs.readFileSync(path.join(repo, 'hooks', 'hooks.json'), 'utf8');
+  const hj = checkoutText(path.join(repo, 'hooks', 'hooks.json'));
   if (hj.includes('${CLAUDE_PLUGIN_ROOT}/hooks/coalwash-conductor.js')) ok('hooks.json wires SessionStart via ${CLAUDE_PLUGIN_ROOT}/hooks');
   else fail('hooks.json does not wire ${CLAUDE_PLUGIN_ROOT}/hooks/coalwash-conductor.js');
 } catch (e) { fail(`plugin manifest: ${e.message}`); }
 
 console.log('marketplace.json:');
 try {
-  const mj = JSON.parse(fs.readFileSync(path.join(repo, '.claude-plugin', 'marketplace.json'), 'utf8'));
+  const mj = JSON.parse(checkoutText(path.join(repo, '.claude-plugin', 'marketplace.json')));
   if (mj.plugins?.[0]?.source === './plugin') ok('marketplace.json points at ./plugin');
   else fail(`marketplace.json plugins[0].source = '${mj.plugins?.[0]?.source}' (want './plugin')`);
   if (mj.plugins?.[0]?.version === undefined) ok('marketplace entry carries no version (plugin.json is the SSoT)');
@@ -192,7 +215,12 @@ try {
   const lib = (l) => import(pathToFileURL(path.join(repo, 'scripts', 'lib', l)).href);
   const { CONFIG_SCHEMA, validateConfig } = await lib('config-schema.mjs');
   const { stripJsonc } = await lib('jsonc.mjs');
-  let c = fs.readFileSync(path.join(repo, 'platform-configs', '.coalwash.json'), 'utf8');
+  // 29n F470-e (T-D): read at the room's own config ceiling (config-load's MAX_CONFIG_BYTES). An absent, oversized or refused file
+  // throws here, and the enclosing try reports it as a FAIL line: the gate never reads an unbounded file whole.
+  const { MAX_CONFIG_BYTES, readRepoFileBounded } = await lib('config-load.mjs');
+  const cfgPath = path.join(repo, 'platform-configs', '.coalwash.json');
+  let c = readRepoFileBounded(cfgPath, path.dirname(cfgPath), MAX_CONFIG_BYTES);
+  if (c === null) throw new Error(`platform-configs/.coalwash.json is absent, over the ${MAX_CONFIG_BYTES}-byte config ceiling, or refused`);
   if (c.charCodeAt(0) === 0xFEFF) c = c.slice(1);
   const cfg = JSON.parse(stripJsonc(c));
   const errors = validateConfig(cfg);
@@ -228,7 +256,7 @@ try {
     schema: CONFIG_SCHEMA,
     retiredKeys: RETIRED_KEYS,
     mdFiles, hookFiles, builderFiles,
-    read: (p) => fs.readFileSync(path.join(repo, p), 'utf8'),
+    read: (p) => checkoutText(path.join(repo, p)), // a refused read throws its reason (config-keys names it); an absent file throws as the plain read did
   });
   for (const x of r.findings) { if (x.level === 'FAIL') fail(x.msg); }
   const skips = r.findings.filter((x) => x.level === 'SKIP');
@@ -259,13 +287,17 @@ try {
   // check that uses it: a missing helper is one FAIL line here, never a link-time crash (node/runtime.md §1).
   const { gitEnv } = await import('./lib/git-env.mjs'); // a literal specifier, so the git-spawn census reads where gitEnv comes from
   // The env is built INLINE at each spawn (not held in a variable) so the git-spawn census below can see it is the helper's.
-  const lsAll = spawnSync('git', ['ls-files'], { cwd: repo, encoding: 'utf8', env: gitEnv(path.dirname(repo)) });
-  if (lsAll.error || lsAll.status !== 0) {
+  const lsAll = spawnSync('git', ['ls-files'], { cwd: repo, encoding: 'utf8', env: gitEnv(path.dirname(repo)), timeout: GIT_SPAWN_TIMEOUT_MS });
+  if (lsAll.error?.code === 'ETIMEDOUT') {
+    // A TIMED-OUT listing is a failure, never the "no git" skip below: git answered nothing, so nothing is proven either way.
+    fail(`git ls-files timed out after ${GIT_SPAWN_TIMEOUT_MS} ms — cannot tell a tracked path from an untracked one`);
+  } else if (lsAll.error || lsAll.status !== 0) {
     // A VISIBLE skip, never a silent carve-out: no git means no durability answer.
     console.log('  --   pointer check: git unavailable — cannot tell a tracked path from an untracked one; skipped');
   } else {
-    const { checkPointers, deriveIgnoredRoots } = await import(pathToFileURL(path.join(repo, 'scripts', 'pointer-check.mjs')).href);
+    const { checkPointers, deriveIgnoredRoots, classifyCheckIgnoreResult } = await import(pathToFileURL(path.join(repo, 'scripts', 'pointer-check.mjs')).href);
     const { projectConfigCandidates } = await import(pathToFileURL(path.join(repo, 'scripts', 'lib', 'config-load.mjs')).href);
+    const { escapesRoot } = await import(pathToFileURL(path.join(repo, 'scripts', 'lib', 'repo-fs.mjs')).href); // the one first-segment rule, never a lexical startsWith
     const tracked = new Set(lsAll.stdout.split('\n').filter(Boolean));
     const trackedDirs = new Set();
     for (const f of tracked) {
@@ -277,8 +309,10 @@ try {
     // enumerated, so the set cannot rot the day that order changes.
     const agentHomes = new Set();
     for (const c of projectConfigCandidates(repo, os.homedir())) {
-      const r = path.relative(repo, c).split(path.sep).join('/');
-      if (!r || r.startsWith('..') || path.isAbsolute(r) || !r.includes('/')) continue;
+      const raw = path.relative(repo, c); // escapesRoot reads the native separator, so it runs before the '/' rewrite
+      if (!raw || escapesRoot(raw)) continue;
+      const r = raw.split(path.sep).join('/');
+      if (!r.includes('/')) continue;
       const first = r.split('/')[0];
       if (first.startsWith('.') && first.length > 1) agentHomes.add(first);
     }
@@ -305,7 +339,14 @@ try {
       }
       return out;
     };
-    const readOrNull = (p) => { try { return fs.readFileSync(p, 'utf8'); } catch { return null; } };
+    // 29bs fire 590 §4: an absent surface keeps its meaning (null); a refused read (a link, a FIFO, an over-bound file) is a NAMED FAIL.
+    const readOrNull = (p) => {
+      if (!readCheckout) { fail(`cannot read ${path.relative(repo, p)}: the bounded checkout read is unavailable`); return null; }
+      const o = readCheckout(p);
+      if (o.buf) return o.buf.toString('utf8');
+      if (!o.absent) fail(`cannot read ${path.relative(repo, p)}: ${o.why} (a refused checkout read is named, never compared)`);
+      return null;
+    };
     const surfaces = [];
     for (const f of [...walkMd(path.join(repo, 'skills')), ...walkMd(path.join(repo, 'commands'))]) {
       surfaces.push({ label: rel(f), text: readOrNull(f) });
@@ -362,14 +403,11 @@ try {
       agentHomes,
       runCheckIgnore: (names) => {
         const ci = spawnSync('git', ['check-ignore', '-v', '--stdin'],
-          { cwd: repo, encoding: 'utf8', env: gitEnv(path.dirname(repo)), input: names.map((n) => n + '/').join('\n') + '\n' });
-        if (ci.error) { checkIgnoreFailure = `failed to spawn: ${ci.error.message}`; return ''; }
-        if (ci.status !== 0 && ci.status !== 1) {
-          const why = String(ci.stderr || '').split('\n')[0].trim();
-          checkIgnoreFailure = `exited ${ci.status}${why ? ` — ${why}` : ''}`;
-          return '';
-        }
-        return ci.stdout;
+          { cwd: repo, encoding: 'utf8', env: gitEnv(path.dirname(repo)), timeout: GIT_SPAWN_TIMEOUT_MS, input: names.map((n) => n + '/').join('\n') + '\n' });
+        // The verdict's classification lives in scripts/pointer-check.mjs (CWK2-060: a pipe error beside git's own exit is that exit).
+        const verdict = classifyCheckIgnoreResult(ci);
+        if (!verdict.ok) { checkIgnoreFailure = verdict.failure; return ''; }
+        return verdict.stdout;
       },
     });
     const ignoredRoots = ign.ignored;
@@ -406,7 +444,7 @@ try {
       ok(`every path this repo points at from ${surfaces.length} ship-text surface(s) (${findings.checked} in-scope citations) resolves to a TRACKED file — sections and symbols are NOT checked, see scripts/pointer-check.mjs`);
     }
     for (const f of findings) {
-      if (f.level === 'SKIP') console.log('  --   ' + f.msg);
+      if (f.level === 'SKIP') console.log('  --   ' + escapeControls(f.msg));
       else fail(f.msg);
     }
   }

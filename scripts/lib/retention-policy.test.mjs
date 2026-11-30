@@ -329,14 +329,60 @@ test('0i size-cap fail direction: weightless (no/zero bytes) and doubt (future a
   const r = retentionPlan([legacy, zero, heavy, newest, future], now, { budgetBytes: 100 });
   // Only `heavy` is evictable (newest is protected, legacy/zero weightless,
   // future doubt) — the layer evicts what it MAY, then reports what it cannot.
+  // INSPECT 109 (fire 112): the doubt item weighs NOTHING in the total, so keptBytes is `newest` alone (400); this
+  // assertion read 900 (newest + the future item) before the ruling, which let a doubt item evict a real copy.
   assert.strictEqual(r.destroy.length, 1, 'exactly one eviction is possible');
   assert.strictEqual(r.destroy[0].id, 'heavy');
   assert.ok(r.keep.some((s) => s.id === 'legacy') && r.keep.some((s) => s.id === 'zero') && r.keep.some((s) => s.id === 'future'), 'doubt/weightless all survive');
-  // Prometheus lesson inverted: bytes the layer cannot delete (newest + doubt)
+  // Prometheus lesson inverted: bytes the layer cannot delete (newest)
   // keep the bin over an unreachable cap — that is never silent.
-  assert.deepStrictEqual(r.capConflict, { budgetBytes: 100, keptBytes: 900 }, 'an unreachable cap is named, not silently missed');
+  assert.deepStrictEqual(r.capConflict, { budgetBytes: 100, keptBytes: 400 }, 'an unreachable cap is named, not silently missed');
 });
 
 test('0i: BIN_BUDGET_STORE_MULTIPLE is a positive, sane placeholder constant', () => {
   assert.ok(Number.isFinite(BIN_BUDGET_STORE_MULTIPLE) && BIN_BUDGET_STORE_MULTIPLE > 0);
+});
+
+// The eviction compaction: its answer is the splice loop it replaced, kept here as the reference. The counter is the instrument.
+import * as RET618 from './retention.mjs';
+
+test('the eviction compaction keeps the order of the kept items and kills the evicted ones in the same order as the splice loop', () => {
+  const refCompact = (keep, evicted, kill) => {
+    for (let k = keep.length - 1; k >= 0; k--) {
+      if (evicted.has(keep[k])) { kill(keep[k], 'size-cap'); keep.splice(k, 1); }
+    }
+  };
+  let x = 3;
+  const rnd = () => { x = (Math.imul(x, 1103515245) + 12345) & 0x7fffffff; return x; };
+  for (let trial = 0; trial < 300; trial++) {
+    const n = rnd() % 40;
+    const keep = Array.from({ length: n }, (_, i) => i * 7 + 1);
+    const evicted = new Set(keep.filter(() => rnd() % 3 === 0));
+    const a = keep.slice();
+    const b = keep.slice();
+    const killsA = [];
+    const killsB = [];
+    refCompact(a, evicted, (v) => killsA.push(v));
+    RET618.compactEvicted(b, evicted, (v) => killsB.push(v));
+    assert.deepStrictEqual(b, a, `kept order, trial ${trial}`);
+    assert.deepStrictEqual(killsB, killsA, `kill order, trial ${trial}`);
+  }
+});
+
+test('the eviction compaction writes each kept item at most once, counting the array writes themselves', () => {
+  // A per-item splice shifts every later element with its own array write, so the proxy counts those writes too.
+  const n = 3000;
+  const base = Array.from({ length: n }, (_, i) => i);
+  const evicted = new Set(base.filter((v) => v % 2 === 0));
+  let writes = 0;
+  const keep = new Proxy(base.slice(), {
+    set(target, prop, value) {
+      if (/^\d+$/.test(prop)) writes++;
+      target[prop] = value;
+      return true;
+    },
+  });
+  RET618.compactEvicted(keep, evicted, () => {});
+  assert.strictEqual(keep.length, n / 2);
+  assert.ok(writes > 0 && writes <= n / 2, `element writes: ${writes} for ${n / 2} kept items`);
 });

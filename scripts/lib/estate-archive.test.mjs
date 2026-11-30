@@ -20,7 +20,7 @@ import {
   readEstateKeyResolvedState, writeEstateKeyResolvedState,
 } from './estate-archive.mjs';
 import { ccProjectSlug } from './class-b.mjs';
-import { acquireLock, globalLockPath } from './apply.mjs';
+import { acquireLock, globalLockPath, LOCK_STALE_MS } from './apply.mjs';
 import { recordKeep } from './keeps.mjs';
 import { CONFIG_SCHEMA, clampedRead, validateConfig } from './config-schema.mjs';
 
@@ -502,18 +502,22 @@ test('archive-clobber TOCTOU (co-writer removes a verified .gz before the delete
     const archiveDir = path.join(home, 'arch');
     const slugDir = path.join(archiveDir, ccProjectSlug(proj));
     // A faithful stand-in for a sync client removing an already-verified .gz
-    // between our synchronous fs calls: on the 2nd gzip, delete the .gz the
-    // 1st file already wrote+verified. (In prod the co-writer acts at the OS
-    // level in the same window; the seam makes the race deterministic.)
-    let calls = 0;
-    const clobberGzip = (buf) => {
-      if (++calls === 2) {
-        const gz = fs.readdirSync(slugDir, { recursive: true }).map(String).find((n) => n.endsWith('.gz'));
-        if (gz) fs.rmSync(path.join(slugDir, gz), { force: true });
-      }
-      return zlib.gzipSync(buf);
+    // between our synchronous fs calls: right after the commit renames the 1st
+    // verified copy onto its .gz name, delete it. (In prod the co-writer acts at
+    // the OS level in the same window; the seam makes the race deterministic.)
+    // 29gx fire 756 moved the seam: a copy reaches its .gz name only at the
+    // commit now (it is staged and verified beside it first), so the clobber
+    // follows the first commit rename instead of the 2nd gzip.
+    let renames = 0;
+    const realRename = fs.renameSync;
+    fs.renameSync = function clobberAfterRename(a, b) {
+      const out = realRename.call(fs, a, b);
+      if (++renames === 1 && String(b).endsWith('.gz')) fs.rmSync(b, { force: true });
+      return out;
     };
-    const r = archiveSession(sess, { slug: c.slug, archiveDir, gzip: clobberGzip });
+    let r;
+    try { r = archiveSession(sess, { slug: c.slug, archiveDir }); } finally { fs.renameSync = realRename; }
+    assert.ok(renames >= 1, 'the seam fired: a copy was renamed onto its .gz name and then removed');
     assert.strictEqual(r.ok, false, 'aborts — the sole handle is gone, must not delete');
     assert.ok(/no longer verifies before delete/.test(r.reason), r.reason);
     for (const p of Object.values(files)) assert.ok(fs.existsSync(p), `original kept: ${p}`);
@@ -951,6 +955,52 @@ test('CWK-162 B3: a link planted deeper (<to>/<sid>/subagents) is refused the sa
   assert.deepStrictEqual(fs.readdirSync(outside), []);
 });
 
+// fire 67 (PR #18, thread r4231603560): the directory components were checked, the FINAL file path was not. A link already sitting at
+// <to>/<sid>.jsonl was replaced by the rename rather than written through, but the contract says a restore refuses links under its
+// destination. Each link kind is its own leg, decided by probing what this volume and user can create, skipped visibly otherwise.
+function c7Plant(t, to, kind) {
+  const outside = c7Dir('out');
+  t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+  const dest = path.join(to, `${SID_C7}.jsonl`);
+  const target = path.join(outside, 'victim.txt');
+  fs.writeFileSync(target, 'OUTSIDE\n');
+  try {
+    if (kind === 'file symlink') fs.symlinkSync(target, dest, 'file');
+    else if (kind === 'dangling file symlink') fs.symlinkSync(path.join(outside, 'gone.txt'), dest, 'file');
+    else if (kind === 'junction') fs.symlinkSync(outside, dest, 'junction');
+    else fs.linkSync(target, dest); // a hard link
+  } catch (e) { t.skip(`a ${kind} cannot be made here (${e.code})`); return null; }
+  return { outside, dest, target };
+}
+for (const kind of ['file symlink', 'dangling file symlink', 'junction', 'hard link']) {
+  test(`fire 67: a ${kind} already at <to>/<sid>.jsonl is refused, and what it points at is untouched`, (t) => {
+    const arch = c7Archive({ [`${SID_C7}.jsonl`]: Buffer.from('RESTORED-BYTES\n') });
+    const to = c7Dir('to');
+    t.after(() => { for (const d of [arch, to]) fs.rmSync(d, { recursive: true, force: true }); });
+    const p = c7Plant(t, to, kind);
+    if (!p) return;
+    const before = fs.lstatSync(p.dest);
+    const r = restoreSession(SID_C7, { archiveDir: arch, to });
+    assert.strictEqual(r.ok, false, JSON.stringify(r));
+    assert.match(r.error, kind === 'hard link' ? /restore refused on .*\.jsonl: the destination entry is not a single-link regular file/ : /restore refused on .*\.jsonl: the destination file is a link/, r.error);
+    assert.strictEqual(fs.readFileSync(p.target, 'utf8'), 'OUTSIDE\n', 'the link target keeps its bytes');
+    assert.deepStrictEqual(fs.readdirSync(p.outside).sort(), ['victim.txt'], 'nothing new lands outside the destination');
+    const after = fs.lstatSync(p.dest);
+    assert.strictEqual(after.ino, before.ino, 'the planted entry is left in place for a human to look at');
+  });
+}
+
+test('fire 67 control: an ordinary single-link file already at <to>/<sid>.jsonl is still replaced by the restored bytes', (t) => {
+  const bytes = Buffer.from('RESTORED-BYTES\n');
+  const arch = c7Archive({ [`${SID_C7}.jsonl`]: bytes });
+  const to = c7Dir('to');
+  t.after(() => { for (const d of [arch, to]) fs.rmSync(d, { recursive: true, force: true }); });
+  fs.writeFileSync(path.join(to, `${SID_C7}.jsonl`), 'an older restore\n');
+  const r = restoreSession(SID_C7, { archiveDir: arch, to });
+  assert.strictEqual(r.ok, true, JSON.stringify(r));
+  assert.ok(fs.readFileSync(path.join(to, `${SID_C7}.jsonl`)).equals(bytes));
+});
+
 test('CWK-162 B3 control: a plain destination restores byte-exactly, and a destination ROOT that is itself a link (the user\'s own choice) still works -- only components BELOW it are checked', (t) => {
   const bytes = Buffer.from('line one\nline two\n');
   const arch = c7Archive({ [`${SID_C7}/sub.jsonl`]: bytes, [`${SID_C7}/subagents/a.jsonl`]: bytes });
@@ -1026,6 +1076,27 @@ test('R14 NIT 3 / R15 (B6): a compressed file that grew past the size its handle
   assert.deepStrictEqual(asked, [1, 1], 'one byte for the 1 reported, one probe byte, never the whole file');
 });
 
+// 29jo fire 849 (INSPECT 818 L818-2): a compressed file that SHRANK after its handle reported its size (a read ends early) is refused
+// by name, as one that grew is; it was once read short and handed to the gunzip. Witness: the handle reports 5 bytes more than the
+// valid gzip holds, so the read stops short and the restore is refused, never restored from the bytes that were there.
+test('L818-2: a compressed file that shrank below the size its handle reported is refused as changed, never restored', (t) => {
+  const arch = c7Dir('arch');
+  const to = c7Dir('to');
+  t.after(() => { for (const d of [arch, to]) fs.rmSync(d, { recursive: true, force: true }); });
+  const gz = path.join(arch, 'slug', `${SID_C7}.jsonl.gz`);
+  fs.mkdirSync(path.dirname(gz), { recursive: true });
+  fs.writeFileSync(gz, zlib.gzipSync(Buffer.from('{"type":"user"}\n')));
+  const realOpen = fs.openSync;
+  const realFstat = fs.fstatSync;
+  let gzFd = null;
+  fs.openSync = function spy(p, ...rest) { const h = realOpen.call(fs, p, ...rest); if (String(p) === gz) gzFd = h; return h; };
+  fs.fstatSync = function spy(h, ...rest) { const st = realFstat.call(fs, h, ...rest); return h === gzFd ? { size: st.size + 5, isFile: () => true } : st; };
+  let r;
+  try { r = restoreSession(SID_C7, { archiveDir: arch, to }); } finally { fs.openSync = realOpen; fs.fstatSync = realFstat; }
+  assert.strictEqual(r.ok, false, JSON.stringify(r).slice(0, 200));
+  assert.match(r.error, /shrank/, 'refused as shorter than the handle reported');
+});
+
 test('CWK-162 B6: a compressed file over RESTORE_MAX_GZ_BYTES is refused by its size, before it is read', (t) => {
   const arch = c7Dir('arch');
   const to = c7Dir('to');
@@ -1047,4 +1118,668 @@ test('CWK-162 B6: a compressed file over RESTORE_MAX_GZ_BYTES is refused by its 
   assert.strictEqual(r.ok, false, JSON.stringify(r).slice(0, 200));
   assert.match(r.error, /compressed/);
   assert.strictEqual(readIt, false, 'its bytes were never read, by path or through the handle');
+});
+
+// ---------------------------------------------------------------------------
+// fire 119 (18a): THE LOCK FENCE on the ULTRA run. Its global lock can be taken over once it is LOCK_STALE_MS old; before each
+// write the run re-reads it and a robbed run stops, removing nothing. Each leg steals the lock the way a second run would
+// (mtime backdated past the stale window, then a real acquireLock) at one point of the session's archive, and proves what
+// the robbed run left.
+// ---------------------------------------------------------------------------
+function treeOf(roots) {
+  const out = {};
+  const walk = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) { out[p] = 'dir'; walk(p); } else out[p] = fs.readFileSync(p).toString('base64');
+    }
+  };
+  for (const r of roots) if (fs.existsSync(r)) walk(r);
+  return out;
+}
+function stealGlobal(home) {
+  const old = new Date(Date.now() - LOCK_STALE_MS - 60000);
+  fs.utimesSync(globalLockPath(home), old, old);
+  const thief = acquireLock(globalLockPath(home), { sessionId: 'thief' });
+  assert.ok(thief.acquired && thief.stale, `the thief took the stale lock over (${JSON.stringify(thief)})`);
+  return thief;
+}
+// Runs one warm session's ULTRA pass with fs[fn] patched so `after(nth call on a matching path)` fires once.
+function robbedEstate(fn, match, nth, { age = 40, estate = estateCfg() } = {}) {
+  const { home, proj } = sandbox();
+  const files = seedSession(home, proj, 'sess-f119', age);
+  const originals = [files.jsonl, files.meta, files.tool].map((p) => path.resolve(p));
+  const real = fs[fn];
+  let calls = 0;
+  let shot = null;
+  let thief = null;
+  fs[fn] = function patched(p, ...rest) {
+    const out = real.call(fs, p, ...rest);
+    if (!shot && match(path.resolve(String(p)), originals) && ++calls === nth) { thief = stealGlobal(home); shot = treeOf([home, proj]); }
+    return out;
+  };
+  let res;
+  try { res = runEstate({ projectRoot: proj, home, estate }); } finally { fs[fn] = real; }
+  return { home, proj, files, originals, res, shot, thief };
+}
+
+test('fire 119: an ULTRA run robbed of its global lock stops before its next archive copy: nothing more is written, every original kept, and the thief\'s write survives', () => {
+  const { home, proj } = sandbox();
+  try {
+    const files = seedSession(home, proj, 'sess-f119', 40);
+    let shot = null;
+    let thief = null;
+    const thiefFile = path.join(home, 'thief.txt');
+    const gzip = (buf) => {
+      if (!shot) { thief = stealGlobal(home); write(thiefFile, 'THIEF'); shot = treeOf([home, proj]); }
+      return zlib.gzipSync(buf);
+    };
+    const res = runEstate({ projectRoot: proj, home, estate: estateCfg(), gzip });
+    assert.ok(shot, 'the theft happened inside the run');
+    assert.strictEqual(res.ok, false, JSON.stringify(res));
+    assert.strictEqual(res.robbed, 'global');
+    assert.strictEqual(res.lockLost, 'stolen', 'a foreign token is a theft (fire 122)');
+    assert.ok(res.error.includes('lock stolen') && res.error.includes('stopped before the archive copy of') && res.error.includes('every original of this session is kept'), res.error);
+    assert.deepStrictEqual(treeOf([home, proj]), shot, 'the robbed run wrote and removed nothing after the theft');
+    for (const p of [files.jsonl, files.meta, files.tool]) assert.strictEqual(fs.existsSync(p), true, `${path.basename(p)} kept`);
+    assert.strictEqual(fs.readFileSync(thiefFile, 'utf8'), 'THIEF');
+    assert.strictEqual(thief.owns(), true, 'the robbed run\'s release left the thief\'s lock in place');
+    assert.ok(runEstateReport(res).includes('STOPPED: lock stolen'), runEstateReport(res));
+  } finally { clean(home, proj); }
+});
+
+test('fire 119: an ULTRA run robbed between two deletes stops before the next one: the other originals stay beside their archive copies', () => {
+  const r = robbedEstate('rmSync', (p, o) => o.includes(p), 1);
+  try {
+    assert.ok(r.shot, 'the theft happened after the first delete');
+    assert.strictEqual(r.res.robbed, 'global', JSON.stringify(r.res));
+    assert.ok(r.res.error.includes('stopped before deleting') && r.res.error.includes('1 original(s) had been deleted (or tried) and the other 2 stay'), r.res.error);
+    assert.deepStrictEqual(treeOf([r.home, r.proj]), r.shot, 'nothing written or removed after the theft');
+    assert.strictEqual(r.originals.filter((p) => fs.existsSync(p)).length, 2, 'two originals kept');
+  } finally { clean(r.home, r.proj); }
+});
+
+test('fire 119: an ULTRA run robbed after its last delete stops before removing the emptied session folder', () => {
+  const r = robbedEstate('rmSync', (p, o) => o.includes(p), 3);
+  try {
+    assert.ok(r.shot, 'the theft happened after the last delete');
+    assert.strictEqual(r.res.robbed, 'global', JSON.stringify(r.res));
+    assert.ok(r.res.error.includes('stopped before removing the emptied session folder'), r.res.error);
+    assert.deepStrictEqual(treeOf([r.home, r.proj]), r.shot, 'nothing written or removed after the theft');
+    assert.strictEqual(fs.existsSync(path.join(slugDirFor(r.home, r.proj), 'sess-f119')), true, 'the emptied session folder stays');
+  } finally { clean(r.home, r.proj); }
+});
+
+test('fire 119: an ULTRA run robbed after a session is archived stops before its index row (the session stays restorable from the archive)', () => {
+  const r = robbedEstate('rmdirSync', () => true, 1);
+  try {
+    assert.ok(r.shot, 'the theft happened while the emptied folder was being removed');
+    assert.strictEqual(r.res.robbed, 'global', JSON.stringify(r.res));
+    assert.ok(r.res.error.includes('stopped before the index row of session sess-f119'), r.res.error);
+    assert.strictEqual(r.res.archived.length, 1, 'the archived session is still reported');
+    const idx = path.join(resolveArchiveDir(estateCfg(), r.home), ESTATE_INDEX_NAME);
+    assert.strictEqual(fs.existsSync(idx) && fs.readFileSync(idx, 'utf8').includes('sess-f119'), false, 'no index row was appended');
+    assert.ok(restoreSession('sess-f119', { archiveDir: resolveArchiveDir(estateCfg(), r.home), to: path.join(r.proj, 'restored') }).ok, 'the archive alone restores it');
+  } finally { clean(r.home, r.proj); }
+});
+
+test('fire 119: an archive failure after a theft removes nothing: the partial copies stay (the new holder may own copies at those paths)', () => {
+  const { home, proj } = sandbox();
+  try {
+    const files = seedSession(home, proj, 'sess-f119', 40);
+    let calls = 0;
+    let shot = null;
+    const gzip = (buf) => {
+      if (++calls === 2) { stealGlobal(home); shot = treeOf([home, proj]); throw new Error('simulated gzip failure'); }
+      return zlib.gzipSync(buf);
+    };
+    const res = runEstate({ projectRoot: proj, home, estate: estateCfg(), gzip });
+    assert.ok(shot, 'the theft happened between two archive copies');
+    assert.strictEqual(res.robbed, 'global', JSON.stringify(res));
+    assert.ok(res.error.includes('stopped before removing the partial archive (after: archive failed') && res.error.includes('1 archive copy(ies) of this session already written stay in place'), res.error);
+    assert.deepStrictEqual(treeOf([home, proj]), shot, 'the partial copy was not removed, and nothing else changed');
+    for (const p of [files.jsonl, files.meta, files.tool]) assert.strictEqual(fs.existsSync(p), true, `${path.basename(p)} kept`);
+  } finally { clean(home, proj); }
+});
+
+test('fire 119: a cold-session ULTRA run robbed after its deletes stops before the death-log record', () => {
+  const r = robbedEstate('rmdirSync', () => true, 1, { age: 200, estate: estateCfg({ deleteCold: true }) });
+  try {
+    assert.ok(r.shot, 'the theft happened while the emptied folder was being removed');
+    assert.strictEqual(r.res.robbed, 'global', JSON.stringify(r.res));
+    assert.ok(r.res.error.includes('stopped before the death-log record of session sess-f119'), r.res.error);
+    const log = path.join(resolveArchiveDir(estateCfg(), r.home), ccProjectSlug(r.proj), 'death.log');
+    assert.strictEqual(fs.existsSync(log), false, 'no death-log record was written');
+  } finally { clean(r.home, r.proj); }
+});
+
+// fire 122: another program holding the lock file open with a share mode that refuses reads makes its READ opens fail with
+// EBUSY; this does exactly that, n times once armed (the house's fs-patch seam, as the fire-119 legs use).
+function faultLockReads(lockPath, { n = Infinity } = {}) {
+  const real = fs.openSync;
+  const want = path.resolve(lockPath);
+  const f = { armed: false, n, hits: 0 };
+  fs.openSync = function patched(p, flags, ...rest) {
+    const isRead = typeof flags === 'number' && (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR)) === 0;
+    if (f.armed && isRead && f.n > 0 && path.resolve(String(p)) === want) { f.n--; f.hits++; throw Object.assign(new Error(`EBUSY: resource busy or locked, open '${p}'`), { code: 'EBUSY' }); }
+    return real.call(fs, p, flags, ...rest);
+  };
+  f.restore = () => { fs.openSync = real; };
+  return f;
+}
+
+test('fire 122: an ULTRA run whose global lock file stays unreadable stops with an honest refusal (no theft claimed), keeps every original, and names the lock it left', () => {
+  const { home, proj } = sandbox();
+  const fault = faultLockReads(globalLockPath(home));
+  try {
+    const files = seedSession(home, proj, 'sess-f122', 40);
+    const gzip = (buf) => { fault.armed = true; return zlib.gzipSync(buf); };
+    const res = runEstate({ projectRoot: proj, home, estate: estateCfg(), gzip });
+    fault.restore();
+    assert.strictEqual(res.robbed, 'global', JSON.stringify(res));
+    assert.strictEqual(res.lockLost, 'unreadable');
+    assert.ok(res.error.startsWith(`lock unreadable: this ULTRA run could not read its own lock file ${globalLockPath(home)} for about 1 second(s) (EBUSY)`), res.error);
+    assert.ok(!res.error.includes('took over'), res.error);
+    for (const p of [files.jsonl, files.meta, files.tool]) assert.strictEqual(fs.existsSync(p), true, `${path.basename(p)} kept`);
+    assert.ok(res.lockLeft && res.lockLeft.includes('so it was left in place'), JSON.stringify(res));
+    assert.ok(runEstateReport(res).includes(`LOCK LEFT: ${res.lockLeft}`), runEstateReport(res));
+    assert.strictEqual(fs.existsSync(globalLockPath(home)), true, 'a lock it cannot prove is its own is never deleted');
+  } finally { fault.restore(); clean(home, proj); }
+});
+
+test('fire 122: an ULTRA run whose global lock file turns unreadable after a session is archived stops before its index row with the honest refusal', () => {
+  const { home, proj } = sandbox();
+  const fault = faultLockReads(globalLockPath(home));
+  const real = fs.rmdirSync;
+  try {
+    seedSession(home, proj, 'sess-f122i', 40);
+    fs.rmdirSync = function patched(p, ...rest) { fault.armed = true; return real.call(fs, p, ...rest); };
+    let res;
+    try { res = runEstate({ projectRoot: proj, home, estate: estateCfg() }); } finally { fs.rmdirSync = real; fault.restore(); }
+    assert.strictEqual(res.lockLost, 'unreadable', JSON.stringify(res));
+    assert.ok(res.error.startsWith('lock unreadable: this ULTRA run') && res.error.includes('stopped before the index row of session sess-f122i'), res.error);
+    assert.strictEqual(res.archived.length, 1);
+  } finally { fs.rmdirSync = real; fault.restore(); clean(home, proj); }
+});
+
+test('fire 123: an unexpected error inside an ULTRA run still names a lock its release had to leave behind', () => {
+  const { home, proj } = sandbox();
+  const fault = faultLockReads(globalLockPath(home));
+  try {
+    seedSession(home, proj, 'sess-f123', 40);
+    // the seam: the estate config throws on its first read, inside the locked run, and the lock then cannot be read
+    const estate = estateCfg();
+    Object.defineProperty(estate, 'compressAfterDays', { get() { fault.armed = true; throw new Error('simulated failure'); } });
+    let caught = null;
+    try { runEstate({ projectRoot: proj, home, estate }); } catch (e) { caught = e; }
+    fault.restore();
+    assert.ok(caught, 'the error still leaves the run as a throw');
+    assert.ok(caught.lockLeft && caught.lockLeft.includes(`The lock file ${globalLockPath(home)} could not be read to confirm it is this run's own (EBUSY), so it was left in place`), String(caught && caught.message));
+    assert.strictEqual(caught.message, `simulated failure. ${caught.lockLeft}`, 'the note is its own sentence (N125-2)');
+    assert.strictEqual(fs.existsSync(globalLockPath(home)), true);
+  } finally { fault.restore(); clean(home, proj); }
+});
+
+// 29g fire 412 step 6 (unit D): an AG-only box has no Claude Code session estate. The estate engine refuses by name, archives nothing,
+// and does not crash.
+test('D6 estate: an AG-only home is refused with the platform flag, archives nothing, and does not crash', () => {
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwea-ag-home-')));
+  const proj = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwea-ag-proj-')));
+  try {
+    fs.writeFileSync(path.join(proj, 'GEMINI.md'), '# rules\n', 'utf8');
+    const scan = EA.estateUltraScan({ projectRoot: proj, home, estate: estateCfg() });
+    assert.ok(scan.flags.some((f) => /unknown platform/.test(f)), 'the scan names the platform flag');
+    const r = EA.runEstate({ projectRoot: proj, home, estate: estateCfg() });
+    assert.strictEqual(r.ok, true, 'the no-op is ok:true, the documented shape for a box with nothing to do');
+    assert.strictEqual(r.platform, 'unknown');
+    assert.deepStrictEqual(r.archived, [], 'nothing archived');
+  } finally { clean(home, proj); }
+});
+
+// 29j fire 450, (d) F442-2 (ruling 4): estate-search takes its query from the words only. The --platform flag and its value are not part of it,
+// so an indexed hit is still found. Today the value joins the query and the search misses.
+test('F442-2 estate-search: --platform claude-code is not part of the query, so an indexed hit is still found', () => {
+  const { home, proj } = sandbox();
+  try {
+    seedSession(home, proj, 'sess-warm', 30);
+    const res = runEstate({ projectRoot: proj, home, estate: estateCfg() });
+    assert.strictEqual(res.archived.length, 1);
+    const cli = fileURLToPath(new URL('./cli.mjs', import.meta.url));
+    const r = spawnSync(process.execPath, [cli, 'estate-search', 'modloader', '--platform', 'claude-code'], {
+      cwd: proj, encoding: 'utf8', timeout: 60000,
+      env: { ...process.env, HOME: home, USERPROFILE: home, TEMP: home, TMP: home, CLAUDE_CONFIG_DIR: '' },
+    });
+    assert.strictEqual(r.status, 0, r.stderr);
+    assert.ok(r.stdout.includes('sess-warm'), `the indexed hit is found with the flag beside the query: ${r.stdout.slice(0, 200)}`);
+  } finally { clean(home, proj); }
+});
+
+// 29n fire 470 (T-E row 22, T-D row 21): printed keep fields are escaped; a keep anchor written twice is one anchor.
+import { collectTombstones as f470Collect, searchLines as f470Search } from './estate-archive.mjs';
+import { keepsPath as f470KeepsPath } from './keeps.mjs';
+
+test('F470-a the tombstone line prints a keep anchor and date with control characters escaped (CWE-117)', () => {
+  const rows = [{ sessionId: 's1', projectSlug: 'p', startISO: 'a', endISO: 'b', bytes: 10, msgCount: 1, firstUserLine: 'x' + String.fromCharCode(0x202e) + 'y',
+    laterRemoved: [{ anchor: 'bad\nFORGED line ' + String.fromCharCode(0x202e) + 'end', target: null, date: '2026-01-01\r\nfake' }] }];
+  const out = f470Search(rows, { hasDeathLog: false });
+  const lines = out.split('\n');
+  assert.ok(!lines.some((l) => l.startsWith('FORGED') || l.startsWith('fake')), `no raw line break from a keep text: ${JSON.stringify(out)}`);
+  assert.ok(!out.includes(String.fromCharCode(0x202e)), 'the bidi control is escaped on every printed field, not printed as itself');
+});
+
+test('F470-c a keep anchor written twice is one anchor, not two', () => {
+  const proj = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwe-f470c-')));
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwe-f470h-')));
+  try {
+    const kp = f470KeepsPath(proj);
+    fs.mkdirSync(path.dirname(kp), { recursive: true });
+    const keep = { target: 'a.md:3', anchor: 'the same adjudicated span', date: '2026-01-01' };
+    fs.writeFileSync(kp, JSON.stringify({ v: 1, keeps: [keep, { ...keep, date: '2026-01-02' }] }), 'utf8');
+    const t = f470Collect({ projectRoot: proj, home });
+    assert.strictEqual(t.anchors.length, 1, `one anchor for one text: ${JSON.stringify(t.anchors.map((a) => a.text))}`);
+  } finally {
+    fs.rmSync(proj, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// 29n fire 473 (F472-1, RED first): the keep-name renderer, shared by estate-search and estate-restore, escapes what a keep carries.
+import * as f472Estate from './estate-archive.mjs';
+
+test('F472-1 the shared keep-name renderer escapes a line break and a bidi control in an anchor and a date', () => {
+  const named = f472Estate.namedKeeps([{ anchor: 'bad\nFORGED ' + String.fromCharCode(0x202e), date: '2026-01-01\r\nfake' }]);
+  assert.ok(!/[\r\n]/.test(named), `no raw line break from a keep: ${JSON.stringify(named)}`);
+  assert.ok(!named.includes(String.fromCharCode(0x202e)), 'no raw bidi control from a keep');
+});
+
+// 29bs fire 590 §3: a restore has a SESSION budget as well as a per-file one: min(RESTORE_SESSION_CEIL_BYTES, max(RESTORE_FLOOR_BYTES,
+// sum of the compressed sizes * RESTORE_MAX_RATIO)). Past it the restore stops, names the session bound, and keeps the files already written.
+const SID_F590 = 'f5900590-bbbb-cccc-dddd-eeeeeeeeeeee';
+test('fire 590 restore: the session ceiling is exported at 4 GiB beside the per-file floor of 64 MiB', () => {
+  assert.strictEqual(EA.RESTORE_SESSION_CEIL_BYTES, 4 * 1024 * 1024 * 1024, 'the session ceiling is 4 GiB');
+  assert.strictEqual(C7_FLOOR, 64 * 1024 * 1024, 'the per-file floor is 64 MiB');
+});
+
+test('fire 590 restore: a session whose inflated files pass the session bound is refused by name, and the files already written stay', (t) => {
+  const big = Buffer.alloc(1024 * 1024, 'a'); // 1 MiB inflated, compresses to a few hundred bytes
+  const arch = c7Archive({ [`${SID_F590}/one.jsonl`]: big, [`${SID_F590}/two.jsonl`]: big, [`${SID_F590}/three.jsonl`]: big });
+  const to = c7Dir('f590');
+  t.after(() => { for (const d of [arch, to]) fs.rmSync(d, { recursive: true, force: true }); });
+  const r = restoreSession(SID_F590, { archiveDir: arch, to, sessionCeilBytes: 1.5 * 1024 * 1024 }); // the seam: a 1.5 MiB session bound
+  assert.strictEqual(r.ok, false, JSON.stringify(r));
+  assert.match(r.error, /session bound/, 'the refusal names the session bound: ' + r.error);
+  assert.strictEqual(r.files.length, 1, 'one 1 MiB file fits 1.5 MiB, the second does not: ' + r.files.length);
+  assert.ok(fs.existsSync(path.join(to, r.files[0].rel)), 'the file already written stays');
+});
+
+test('fire 590 restore: an ordinary multi-file session restores whole under the default session budget', (t) => {
+  const big = Buffer.alloc(1024 * 1024, 'b');
+  const arch = c7Archive({ [`${SID_F590}/one.jsonl`]: big, [`${SID_F590}/two.jsonl`]: big, [`${SID_F590}/three.jsonl`]: big });
+  const to = c7Dir('f590-ok');
+  t.after(() => { for (const d of [arch, to]) fs.rmSync(d, { recursive: true, force: true }); });
+  const r = restoreSession(SID_F590, { archiveDir: arch, to });
+  assert.strictEqual(r.ok, true, JSON.stringify(r));
+  assert.strictEqual(r.files.length, 3, 'all three files restore');
+});
+
+// 29bs fire 599: the session bound is the session ceiling, not the per-file floor added to the sum. Two compressible entries that each
+// pass the per-file bound restore whole when their inflated sum passes 64 MiB (real sizes: 40 MiB each, compressed to tens of KB).
+test('fire 599 restore: two compressible entries that each pass the per-file bound restore whole when their sum passes 64 MiB', (t) => {
+  const forty = Buffer.alloc(40 * 1024 * 1024, 'a');
+  const arch = c7Archive({ [`${SID_F590}/one.jsonl`]: forty, [`${SID_F590}/two.jsonl`]: forty });
+  const to = c7Dir('f599');
+  t.after(() => { for (const d of [arch, to]) fs.rmSync(d, { recursive: true, force: true }); });
+  const r = restoreSession(SID_F590, { archiveDir: arch, to });
+  assert.strictEqual(r.ok, true, String(r.error || JSON.stringify(r).slice(0, 200)));
+  assert.strictEqual(r.files.length, 2, 'both entries restore');
+  assert.ok(r.files.every((f) => f.bytes === 40 * 1024 * 1024), 'each restores whole');
+});
+
+// 29bt fire 604: the archive side and the restore side read one set of bounds. Every test runs in a sandbox root; the bounds are lowered
+// through the seams, and no test builds a gigabyte fixture.
+function f604Root(tag) { return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), `cwf604-${tag}-`))); }
+function f604Session(root, id, bufs) {
+  const dir = path.join(root, 'projects', id);
+  fs.mkdirSync(dir, { recursive: true });
+  const files = bufs.map((buf, i) => {
+    const name = i === 0 ? `${id}.jsonl` : `${id}.${i}.jsonl`;
+    const p = path.join(dir, name);
+    fs.writeFileSync(p, buf);
+    const st = fs.statSync(p);
+    return { path: p, rel: name, bytes: st.size, mtimeMs: st.mtimeMs };
+  });
+  return { id, files, bytes: files.reduce((n, f) => n + f.bytes, 0), newestMtimeMs: Math.max(...files.map((f) => f.mtimeMs)) };
+}
+function f604ListGz(dir) {
+  const out = [];
+  const walk = (d) => { if (!fs.existsSync(d)) return; for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (e.name.endsWith('.gz')) out.push(p); } };
+  walk(dir);
+  return out;
+}
+
+test('fire 604 archive: a session whose compressed copy is past the restore bound keeps every original and leaves no archive', () => {
+  const root = f604Root('a');
+  try {
+    const sess = f604Session(root, 'sess604a', [Buffer.alloc(200000, 'a')]);
+    const archiveDir = path.join(root, 'archive');
+    const r = EA.archiveSession(sess, { slug: 'slug', archiveDir, bounds: { ...EA.RESTORE_BOUNDS, maxGzBytes: 10 } });
+    assert.strictEqual(r.ok, false, JSON.stringify(r).slice(0, 200));
+    assert.match(String(r.reason), /compressed bound/, String(r.reason));
+    assert.ok(sess.files.every((f) => fs.existsSync(f.path)), 'every original stays');
+    assert.deepStrictEqual(f604ListGz(archiveDir), [], 'no archive copy remains');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('fire 604 archive: a session past the inflate bound, or past the session bound, is refused and nothing is deleted', () => {
+  const root = f604Root('b');
+  try {
+    const archiveDir = path.join(root, 'archive');
+    const one = f604Session(root, 'sess604b', [Buffer.alloc(5000, 'b')]);
+    const r1 = EA.archiveSession(one, { slug: 'slug', archiveDir, bounds: { ...EA.RESTORE_BOUNDS, floorBytes: 1, maxRatio: 1, ceilBytes: 1 } });
+    assert.strictEqual(r1.ok, false, JSON.stringify(r1).slice(0, 200));
+    assert.match(String(r1.reason), /inflates to/, String(r1.reason));
+    assert.ok(one.files.every((f) => fs.existsSync(f.path)), 'inflate refusal: every original stays');
+    const two = f604Session(root, 'sess604c', [Buffer.alloc(40, 'c'), Buffer.alloc(40, 'd')]);
+    const r2 = EA.archiveSession(two, { slug: 'slug', archiveDir, bounds: { ...EA.RESTORE_BOUNDS, sessionCeilBytes: 60 } });
+    assert.strictEqual(r2.ok, false, JSON.stringify(r2).slice(0, 200));
+    assert.match(String(r2.reason), /session bound/, String(r2.reason));
+    assert.ok(two.files.every((f) => fs.existsSync(f.path)), 'session refusal: every original stays');
+    assert.deepStrictEqual(f604ListGz(archiveDir), [], 'no archive copy remains for either session');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('fire 604 archive: an in-bound session archives, deletes its originals, and restores whole', () => {
+  const root = f604Root('c');
+  try {
+    const archiveDir = path.join(root, 'archive');
+    const sess = f604Session(root, 'sess604d', [Buffer.from('one\n'), Buffer.from('two\n')]);
+    const r = EA.archiveSession(sess, { slug: 'slug', archiveDir });
+    assert.strictEqual(r.ok, true, String(r.reason));
+    assert.ok(sess.files.every((f) => !fs.existsSync(f.path)), 'the originals are deleted');
+    const back = EA.restoreSession('sess604d', { archiveDir, to: path.join(root, 'to') });
+    assert.strictEqual(back.ok, true, String(back.error));
+    assert.strictEqual(fs.readFileSync(path.join(back.dir, 'sess604d.jsonl'), 'utf8'), 'one\n');
+    assert.strictEqual(fs.readFileSync(path.join(back.dir, 'sess604d.1.jsonl'), 'utf8'), 'two\n');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('fire 604 drift pin: the archive side and the restore side refuse the same sessions, for one table of sizes', () => {
+  const B = { maxGzBytes: 1e9, floorBytes: 1000, maxRatio: 2, ceilBytes: 5000, sessionCeilBytes: 3000 };
+  // The last two rows reach the exact ceiling and then read the transcript (sid.jsonl) last: an empty one restores whole, a one-byte one is refused.
+  const cases = [[500], [2000], [900, 900, 900], [1000, 1000, 1000, 1000], [3000], [800, 800, 800, 1], [0, 1000, 1000, 1000], [1, 1000, 1000, 1000]];
+  cases.forEach((sizes, i) => {
+    const root = f604Root(`d${i}`);
+    try {
+      const sid = `sess604e${i}`;
+      const bufs = sizes.map((n) => Buffer.alloc(n, 'e'));
+      const predicted = EA.restoreBoundReason(bufs.map((b) => ({ gzBytes: zlib.gzipSync(b).length, inflatedBytes: b.length })), B);
+      const sess = f604Session(root, sid, bufs);
+      const archiveDir = path.join(root, 'archive');
+      const ar = EA.archiveSession(sess, { slug: 'slug', archiveDir, bounds: B });
+      assert.strictEqual(ar.ok, predicted === null, `archive side for [${sizes}]: predicted ${predicted}; got ${JSON.stringify(ar).slice(0, 160)}`);
+      const archive2 = path.join(root, 'archive2');
+      bufs.forEach((b, k) => {
+        const name = k === 0 ? `${sid}.jsonl.gz` : `${sid}.${k}.jsonl.gz`;
+        fs.mkdirSync(path.join(archive2, 'slug'), { recursive: true });
+        fs.writeFileSync(path.join(archive2, 'slug', name), zlib.gzipSync(b));
+      });
+      const rs = EA.restoreSession(sid, { archiveDir: archive2, to: path.join(root, 'to'), bounds: B });
+      assert.strictEqual(rs.ok, predicted === null, `restore side for [${sizes}]: predicted ${predicted}; got ${JSON.stringify(rs).slice(0, 160)}`);
+      if (predicted === null) bufs.forEach((b, k) => { // an accepted session comes back whole, empty files included
+        const name = k === 0 ? `${sid}.jsonl` : `${sid}.${k}.jsonl`;
+        assert.ok(fs.readFileSync(path.join(rs.dir, name)).equals(b), `round trip whole: ${name}`);
+      });
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
+test('fire 604 tombstones: an anchor that crosses a window boundary is found, and the file is scanned in windows', () => {
+  // A six-byte anchor gives an overlap of 22 bytes, so 100-byte windows start at 0, 78, 156, 234 and 312. The first anchor starts at byte 95
+  // and crosses the end of window 0; the second sits wholly inside window 2 and in no other window.
+  const tsw = { anchors: [{ text: 'ZZ-TAB', textLc: 'zz-tab', target: 't', date: 'd' }, { text: 'QQ-TBB', textLc: 'qq-tbb', target: 't', date: 'd' }] };
+  const bufw = Buffer.from('x'.repeat(95) + 'ZZ-TAB' + 'y'.repeat(99) + 'QQ-TBB' + 'z'.repeat(150));
+  const rw = EA.scanBufferForTombstones(bufw, tsw, 100);
+  assert.strictEqual(rw.windows, 5, `five windows: ${rw.windows}`);
+  const labels = rw.hits.map((h) => h.anchor).sort();
+  assert.deepStrictEqual(labels, ['QQ-TBB', 'ZZ-TAB'], 'both anchors found: ' + JSON.stringify(labels));
+});
+
+test('fire 604 tombstones: a restore reports the scan it covered, byte for byte', () => {
+  const root = f604Root('e');
+  try {
+    const archiveDir = path.join(root, 'archive');
+    const body = 'head ' + 'x'.repeat(200) + ' ZZ-TOMB-ANCHOR-ZZ tail\n';
+    const sess = f604Session(root, 'sess604f', [Buffer.from(body)]);
+    assert.strictEqual(EA.archiveSession(sess, { slug: 'slug', archiveDir }).ok, true);
+    const anchor = 'ZZ-TOMB-ANCHOR-ZZ';
+    const ts = { anchors: [{ text: anchor, textLc: anchor.toLowerCase(), target: 'tgt', date: '2026-01-01' }] };
+    const back = EA.restoreSession('sess604f', { archiveDir, to: path.join(root, 'to'), tombstones: ts, tombstoneWindowBytes: 64 });
+    assert.strictEqual(back.ok, true, String(back.error));
+    assert.ok((back.laterRemoved || []).some((h) => h.anchor === anchor), 'the restore finds the anchor: ' + JSON.stringify(back.laterRemoved));
+    assert.strictEqual(back.tombstoneScan.bytes, Buffer.byteLength(body), 'the scan covered every byte');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+// 29bt fire 604: the refusal reaches the run report with its reason, and the session stays on disk.
+test('fire 604 run: a session the restore could not return is reported as failed with its bound, and it stays on disk', () => {
+  const { home, proj } = sandbox();
+  try {
+    seedSession(home, proj, 'sess-bound', 40);
+    const res = runEstate({ projectRoot: proj, home, estate: estateCfg(), bounds: { ...EA.RESTORE_BOUNDS, maxGzBytes: 10 } });
+    assert.strictEqual(res.archived.length, 0, 'nothing was archived');
+    const f = res.failed.find((x) => x.id === 'sess-bound');
+    assert.ok(f, 'the session is in the failed list: ' + JSON.stringify(res.failed));
+    assert.match(String(f.reason), /compressed bound/, String(f.reason));
+    assert.match(EA.runEstateReport(res), /compressed bound/, 'the printed report says why');
+    const still = classifySessions({ projectRoot: proj, home, estate: estateCfg() }).sessions.some((s) => s.id === 'sess-bound');
+    assert.ok(still, 'the session is still on disk');
+  } finally { clean(home, proj); }
+});
+
+// 29bt fire 606: two long anchors that share their first 77 characters have the same printed label. Both must be reported, from the scan
+// and from a restore.
+test('fire 606 labels: two long anchors sharing their first 77 characters are both reported, by the scan and by a restore', () => {
+  const head = 'P'.repeat(77);
+  const a = head + 'AAA-END';
+  const b = head + 'BBB-END';
+  const ts = { anchors: [
+    { text: a, textLc: a.toLowerCase(), target: 'ta', date: 'd1' },
+    { text: b, textLc: b.toLowerCase(), target: 'ta', date: 'd1' },
+  ] };
+  const buf = Buffer.from(a + ' ' + b);
+  const r = EA.scanBufferForTombstones(buf, ts);
+  assert.strictEqual(r.hits.length, 2, 'the scan reports both anchors: ' + JSON.stringify(r.hits.map((h) => h.anchor)));
+  const root = f604Root('f');
+  try {
+    const archiveDir = path.join(root, 'archive');
+    const sess = f604Session(root, 'sess606a', [Buffer.from(a + ' ' + b + '\n')]);
+    assert.strictEqual(EA.archiveSession(sess, { slug: 'slug', archiveDir }).ok, true);
+    const back = EA.restoreSession('sess606a', { archiveDir, to: path.join(root, 'to'), tombstones: ts });
+    assert.strictEqual(back.ok, true, String(back.error));
+    assert.strictEqual((back.laterRemoved || []).length, 2, 'the restore reports both anchors: ' + JSON.stringify(back.laterRemoved));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+// the legs the drift pin did not hold. The exact compressed size on both sides, a multi-byte anchor at every window edge,
+// a copy longer than its original, and a session the listing alone rules out.
+test('bounds: the archive and the restore agree at the exact compressed size', () => {
+  const root = f604Root('g');
+  try {
+    const buf = Buffer.alloc(3000, 'g');
+    const gzLen = zlib.gzipSync(buf).length;
+    for (const [maxGzBytes, want] of [[gzLen, true], [gzLen - 1, false]]) {
+      const B = { ...EA.RESTORE_BOUNDS, maxGzBytes };
+      const sid = `sess608g${maxGzBytes}`;
+      const sess = f604Session(root, sid, [buf]);
+      assert.strictEqual(EA.archiveSession(sess, { slug: 'slug', archiveDir: path.join(root, `a${maxGzBytes}`), bounds: B }).ok, want, `archive side at ${maxGzBytes}`);
+      const arch2 = path.join(root, `b${maxGzBytes}`);
+      fs.mkdirSync(path.join(arch2, 'slug'), { recursive: true });
+      fs.writeFileSync(path.join(arch2, 'slug', `${sid}.jsonl.gz`), zlib.gzipSync(buf));
+      assert.strictEqual(EA.restoreSession(sid, { archiveDir: arch2, to: path.join(root, `to${maxGzBytes}`), bounds: B }).ok, want, `restore side at ${maxGzBytes}`);
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('tombstones: a three-byte anchor is found at every offset, in a window it outgrows', () => {
+  const text = String.fromCharCode(0x6f22).repeat(20); // 20 UTF-16 units, 60 UTF-8 bytes
+  const ts = { anchors: [{ text, textLc: text, target: 't', date: 'd' }] };
+  for (let off = 0; off < 200; off++) {
+    const buf = Buffer.concat([Buffer.alloc(off, 0x2e), Buffer.from(text), Buffer.alloc(200, 0x2e)]);
+    assert.strictEqual(EA.scanBufferForTombstones(buf, ts, 16).hits.length, 1, `offset ${off}`);
+  }
+});
+
+test('archive: a copy that inflates past its original is refused by the bounded verify', () => {
+  const root = f604Root('i');
+  try {
+    const sess = f604Session(root, 'sess608i', [Buffer.alloc(1000, 'i')]);
+    const r = EA.archiveSession(sess, { slug: 'slug', archiveDir: path.join(root, 'archive'), gzip: (b) => zlib.gzipSync(Buffer.concat([b, b])) });
+    assert.strictEqual(r.ok, false);
+    assert.match(String(r.reason), /archive failed/, String(r.reason)); // an unbounded gunzip reads the whole copy and reports a mismatch instead
+    assert.ok(sess.files.every((f) => fs.existsSync(f.path)), 'the original stays');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('archive: a session the listing alone rules out is refused before any gzip', () => {
+  const root = f604Root('h');
+  try {
+    const sess = f604Session(root, 'sess608h', [Buffer.alloc(5000, 'h')]);
+    const r = EA.archiveSession(sess, { slug: 'slug', archiveDir: path.join(root, 'archive'), bounds: { ...EA.RESTORE_BOUNDS, floorBytes: 100, ceilBytes: 100 }, gzip: () => { throw new Error('gzip ran'); } });
+    assert.strictEqual(r.ok, false);
+    assert.match(String(r.reason), /inflates to/, String(r.reason));
+    assert.ok(sess.files.every((f) => fs.existsSync(f.path)), 'the original stays');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+// ── fire 619: the indexed tombstone search (text-index.mjs) ────────────────
+// The reference below is the pre-619 matchTombstones: an includes() per anchor
+// over the lowered window. The differential holds the indexed version to it,
+// hit for hit and in the same order.
+import { matchTombstones as mt619 } from './estate-archive.mjs';
+
+function refMatch619(text, tombstones) {
+  const anchors = tombstones && Array.isArray(tombstones.anchors) ? tombstones.anchors : [];
+  const hay = String(text || '').toLowerCase();
+  if (!anchors.length || !hay) return [];
+  const hits = [];
+  for (const a of anchors) {
+    if (a.textLc && hay.includes(a.textLc)) {
+      hits.push({ anchor: a.text.length > 80 ? `${a.text.slice(0, 77)}...` : a.text, identity: JSON.stringify([a.textLc, a.target, a.date]), target: a.target, date: a.date });
+    }
+  }
+  return hits;
+}
+
+test('fire 619 differential: matchTombstones equals the includes() reference hit for hit, in order, short and long anchors alike', () => {
+  let seed = 619;
+  const rnd = () => { seed = (Math.imul(seed, 1103515245) + 12345) | 0; return (seed >>> 8) / 16777216; };
+  const pick = (xs) => xs[Math.floor(rnd() * xs.length)];
+  const pieces = ['aaaa', 'aaa', 'ab', 'the plan', 'anc-1-zz', 'x', 'é', ' ', 'the-plan', 'aaaaa', 'zzzz', 'bb bb'];
+  for (let round = 0; round < 200; round++) {
+    const anchors = [];
+    const n = Math.floor(rnd() * 8);
+    for (let i = 0; i < n; i++) {
+      const textLc = Array.from({ length: 1 + Math.floor(rnd() * 3) }, () => pick(pieces)).join('').toLowerCase();
+      anchors.push({ text: textLc.toUpperCase(), textLc, target: `t${i}`, date: `d${i % 2}` });
+    }
+    if (rnd() < 0.2) anchors.push({ text: '', textLc: '', target: 'empty', date: 'd' });
+    const text = Array.from({ length: 1 + Math.floor(rnd() * 20) }, () => pick(pieces)).join(pick(['', ' ', '\n']));
+    const tomb = { anchors };
+    assert.deepStrictEqual(mt619(text, tomb), refMatch619(text, tomb), `round ${round} text=${JSON.stringify(text)}`);
+  }
+});
+
+test('fire 619 counted: an anchor whose prefix is absent costs no lookup, and a present one stops at its first hit', () => {
+  // 2100 anchors clear the index gate; the one present prefix occurs once, so its bucket is walked
+  const text = 'the filler text ' + 'q'.repeat(100000);
+  const absent = Array.from({ length: 2100 }, (_, i) => ({ text: `anc-${i}-zz`, textLc: `anc-${i}-zz`, target: 't', date: 'd' }));
+  const present = { text: 'filler text', textLc: 'filler text', target: 'p', date: 'd' };
+  const c = { visits: 0 };
+  const hits = mt619(text, { anchors: [...absent, present] }, c);
+  assert.strictEqual(hits.length, 1);
+  assert.strictEqual(hits[0].anchor, 'filler text');
+  assert.ok(c.visits > 0, 'the indexed lookup is wired: the counter moved');
+  assert.ok(c.visits <= 10, `visits ${c.visits}: 2000 absent anchors must add none, the present one stops at its first position`);
+});
+
+// Under the gate: a window with fewer anchors than the index gate builds no index at all.
+test('a window with fewer anchors than the index gate builds no index', () => {
+  const text = 'the filler text '.repeat(5000);
+  const tomb = { anchors: Array.from({ length: 10 }, (_, i) => ({ text: `anc-${i}`, textLc: `anc-${i}`, target: 't', date: 'd' })) };
+  const c = { positions: 0, visits: 0 };
+  assert.deepStrictEqual(mt619(text, tomb, c), []);
+  assert.strictEqual(c.positions, 0, 'no index was built');
+  assert.strictEqual(c.visits, 0);
+});
+
+// At the index gate (2,048 anchors) the indexed tombstone search must return the hits the includes() reference returns, in the same order.
+test('fire 628 at 2048 anchors, matchTombstones returns the hits the includes() reference returns, in the same order', () => {
+  const anchors = [];
+  for (let i = 0; i < 2100; i++) anchors.push({ text: `Anchor ${i}`, textLc: `anchor ${i}`, target: `t${i}`, date: 'd' });
+  const text = ['filler line one', 'the ANCHOR 7 is here', 'and anchor 1500 too', 'anchor 2099', 'nothing matches here'].join('\n');
+  const tomb = { anchors };
+  const got = mt619(text, tomb);
+  const want = refMatch619(text, tomb);
+  assert.ok(want.length >= 3, `the reference finds the planted anchors: ${want.length}`);
+  assert.deepStrictEqual(got, want);
+});
+
+// 917 SWEEP (the class "a gate reads could-not-read as nothing to protect"): chJournalGuard read a CoalHearth journal that EXISTS
+// but does not parse (a torn write, a hand edit) as "no session in progress", so the newest session banded WARM and the archive
+// (copy, then DELETE) could take a live transcript. A journal it cannot judge now counts as in progress, dated by the file's own
+// mtime: a fresh one protects the newest unit, a stale one (a months-old leftover) freezes nothing, as an in_progress journal does.
+for (const [name, bytes] of [['a torn write', '{"status":"in_progr'], ['not a JSON object', '["in_progress"]']]) {
+  test(`917 sweep: a FRESH CoalHearth journal that does not parse (${name}) protects the newest session, as an in-progress one does`, () => {
+    const { home, proj } = sandbox();
+    try {
+      seedSession(home, proj, 'sess-idle', 40);
+      seedSession(home, proj, 'sess-older', 100);
+      write(path.join(proj, '.claude', 'coalhearth', 'session_handoff.json'), bytes);
+      const band = Object.fromEntries(classifySessions({ projectRoot: proj, home, estate: estateCfg() }).sessions.map((s) => [s.id, s.band]));
+      assert.strictEqual(band['sess-idle'], 'active', 'a journal it cannot judge protects the newest unit (fail toward protecting)');
+      assert.strictEqual(band['sess-older'], 'warm', 'older units still archive');
+      assert.strictEqual(chJournalGuard(proj).inProgress, true);
+    } finally { clean(home, proj); }
+  });
+}
+test('917 sweep: a STALE CoalHearth journal that does not parse blocks nothing (a months-old leftover never freezes archiving)', () => {
+  const { home, proj } = sandbox();
+  try {
+    seedSession(home, proj, 'sess-idle', 40);
+    const j = path.join(proj, '.claude', 'coalhearth', 'session_handoff.json');
+    write(j, '{"status":"in_progr');
+    ageFile(j, 40);
+    const c = classifySessions({ projectRoot: proj, home, estate: estateCfg() });
+    assert.strictEqual(c.sessions.find((s) => s.id === 'sess-idle').band, 'warm');
+  } finally { clean(home, proj); }
+});
+
+// T76-1 (INSPECT 920): chJournalGuard read the journal's CONTENT through a handle but its AGE by a second stat of the NAME, so a file
+// renamed over the name in between dated the read content with the other file's mtime (a 30-day-old copy made a FRESH torn journal
+// read as stale, and the newest session lost its protection before the archive's copy-then-DELETE). The age now comes from the same
+// handle. Seam: the swap lands when the guard closes the handle it read (after the read, before any later stat), on both trees.
+test('T76-1: a journal swapped for an old file right after its read is dated by the file that was READ, not the one swapped in', () => {
+  const { home, proj } = sandbox();
+  try {
+    const dir = path.join(proj, '.claude', 'coalhearth');
+    const p = path.join(dir, 'session_handoff.json');
+    write(p, '{"status":"in_progr'); // a torn, FRESH journal: counts as in progress, dated by its mtime
+    const old = path.join(dir, 'old-copy.json');
+    write(old, '{"status":"done"}');
+    const thirty = (Date.now() - 30 * 86400000) / 1000;
+    fs.utimesSync(old, thirty, thirty);
+    const readMtime = fs.statSync(p).mtimeMs; // E1 NIT #17: the read file's own mtime, captured before the swap
+    const target = path.resolve(p);
+    const realOpen = fs.openSync;
+    const realClose = fs.closeSync;
+    const fds = new Set();
+    let swapped = false;
+    fs.openSync = function (q, ...rest) { const fd = realOpen.call(fs, q, ...rest); if (path.resolve(String(q)) === target) fds.add(fd); return fd; };
+    fs.closeSync = function (fd) { const r = realClose.call(fs, fd); if (!swapped && fds.has(fd)) { swapped = true; fs.renameSync(old, p); } return r; };
+    let g;
+    try { g = chJournalGuard(proj); } finally { fs.openSync = realOpen; fs.closeSync = realClose; }
+    assert.ok(swapped, 'the seam fired');
+    assert.strictEqual(g.inProgress, true);
+    assert.strictEqual(g.mtimeMs, readMtime, `the age is the read file's, not the swapped-in file's (${g.mtimeMs} vs ${readMtime})`);
+  } finally { clean(home, proj); }
 });

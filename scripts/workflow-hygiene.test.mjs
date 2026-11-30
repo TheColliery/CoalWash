@@ -4,8 +4,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WF_DIR = path.join(repo, '.github', 'workflows');
@@ -37,6 +38,13 @@ test('CWK-154 (2): EVERY job of EVERY workflow declares timeout-minutes (testing
   for (const w of workflows) {
     for (const j of jobsOf(w.text)) {
       const m = j.body.map((l) => /^    timeout-minutes:\s*(\d+)\b/.exec(l)).find(Boolean);
+      // 733: a job that CALLS a reusable workflow (job-level `uses:`) may not carry timeout-minutes: GitHub accepts only name, uses,
+      // with, secrets, strategy, needs, if, concurrency, permissions and cache-mode there (docs.github.com, reusing workflow
+      // configurations, read 2026-11-14). Its clock is the called workflow's own jobs. Such a job is skipped here, and must not try.
+      if (j.body.some((l) => /^    uses:\s*\S/.test(l))) {
+        assert.ok(!m, `${w.file}:${j.name} calls a reusable workflow, where GitHub rejects timeout-minutes`);
+        continue;
+      }
       if (!m) missing.push(`${w.file}:${j.name}`);
       else assert.ok(Number(m[1]) >= 1 && Number(m[1]) <= 60, `${w.file}:${j.name} timeout-minutes ${m[1]} is a real bound (1..60)`);
     }
@@ -76,6 +84,58 @@ test('CWK-154 (1): dependabot-auto-merge.yml passes the PR URL through env, neve
 
 test('CWK-154 (3): .gitignore names .coalboard/', () => {
   assert.match(read(path.join(repo, '.gitignore')), /^\.coalboard\/\s*$/m);
+});
+
+// 661: the runner names every skipped test on its own SKIPPED line, before the summary line, as the canon's own main() does. The
+// order is pinned in the runner's source, and the line itself is produced by a real run of a fixture holding one skipped test.
+test('661: the suite runner prints a SKIPPED line for each skipped test, before its summary line', async () => {
+  const src = read(path.join(repo, 'scripts', 'test.mjs'));
+  const at = src.indexOf('skippedLines(run.results)');
+  const summaryAt = src.indexOf('console.log(summary.line)');
+  assert.ok(at > 0, 'the runner prints skippedLines(run.results)');
+  assert.ok(summaryAt > at, 'the SKIPPED lines are printed before the summary line');
+  assert.match(src, /const \{ skippedLines \} = wave;/, 'the runner takes skippedLines from the wave runner it loaded');
+  const wave = await import(pathToFileURL(path.join(repo, 'scripts', 'lib', 'wave-run.mjs')).href);
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cw661-skip-')));
+  try {
+    fs.writeFileSync(path.join(dir, 'skip.fixture.mjs'), "import { test } from 'node:test';\ntest('platform leg', { skip: 'no symlink here' }, () => {});\n", 'utf8');
+    // 688 item 1: the child reports the temp and home folders it resolved, so the test can prove which environment ran it.
+    fs.writeFileSync(path.join(dir, 'env.fixture.mjs'), "import fs from 'node:fs';\nimport os from 'node:os';\nimport { test } from 'node:test';\ntest('env probe', () => {\n  fs.writeFileSync('env-probe.json', JSON.stringify({ tmpdir: os.tmpdir(), home: os.homedir(), TEMP: process.env.TEMP || '', TMP: process.env.TMP || '', TMPDIR: process.env.TMPDIR || '', USERPROFILE: process.env.USERPROFILE || '', HOME: process.env.HOME || '' }), 'utf8');\n});\n", 'utf8');
+    // 688 item 1: the child gets the sandbox shape of wave-run.test.mjs's sandboxEnv, never the real HOME, USERPROFILE or TEMP.
+    const sandbox = { ...process.env, HOME: dir, USERPROFILE: dir, TEMP: dir, TMP: dir, TMPDIR: dir };
+    const run = await wave.runWaves({ files: ['skip.fixture.mjs', 'env.fixture.mjs'], cwd: dir, env: sandbox, heapMb: 512, fileTimeoutMs: 60000, deadlineMs: 120000 });
+    const lines = wave.skippedLines(run.results);
+    assert.ok(lines.some((l) => l.startsWith('SKIPPED ') && l.endsWith(': "platform leg"')), `one SKIPPED line names the skipped test: ${JSON.stringify(lines)}`);
+    const probe = JSON.parse(fs.readFileSync(path.join(dir, 'env-probe.json'), 'utf8'));
+    const within = (p) => { const rel = path.relative(dir, path.resolve(p)); return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel)); };
+    for (const k of ['tmpdir', 'home', 'TEMP', 'TMP', 'TMPDIR', 'USERPROFILE', 'HOME']) {
+      const v = probe[k];
+      assert.ok(v && within(v), `the child's ${k} resolves inside the test folder (${dir}), got: ${v}`);
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+// 876: the runner prints one TIME line per file that ran, after the SKIPPED lines and before the summary line, as the canon's own main() does
+// (wave-run.mjs, 1c7a36a), so CI's log sizes the per-file clock. The order is pinned in the runner's source; the lines are produced by a real run.
+test('876: the suite runner prints a TIME line for each file that ran, after the SKIPPED lines and before its summary line', async () => {
+  const src = read(path.join(repo, 'scripts', 'test.mjs'));
+  const skipAt = src.indexOf('skippedLines(run.results)');
+  const at = src.indexOf('timeLines(run.results)');
+  const summaryAt = src.indexOf('console.log(summary.line)');
+  assert.ok(at > 0, 'the runner prints timeLines(run.results)');
+  assert.ok(at > skipAt && summaryAt > at, 'the TIME lines come after the SKIPPED lines and before the summary line');
+  assert.match(src, /const \{ timeLines \} = wave;/, 'the runner takes timeLines from the wave runner it loaded');
+  const wave = await import(pathToFileURL(path.join(repo, 'scripts', 'lib', 'wave-run.mjs')).href);
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cw876-time-')));
+  try {
+    fs.writeFileSync(path.join(dir, 'a.fixture.mjs'), "import { test } from 'node:test';\ntest('a', () => {});\n", 'utf8');
+    fs.writeFileSync(path.join(dir, 'b.fixture.mjs'), "import { test } from 'node:test';\ntest('b', () => {});\n", 'utf8');
+    const sandbox = { ...process.env, HOME: dir, USERPROFILE: dir, TEMP: dir, TMP: dir, TMPDIR: dir };
+    const run = await wave.runWaves({ files: ['a.fixture.mjs', 'b.fixture.mjs'], cwd: dir, env: sandbox, heapMb: 512, fileTimeoutMs: 60000, deadlineMs: 120000 });
+    const lines = wave.timeLines(run.results);
+    assert.equal(lines.length, 2, `one TIME line per file: ${JSON.stringify(lines)}`);
+    for (const l of lines) assert.match(l, /^TIME [ab]\.fixture\.mjs: \d+\.\d s$/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 // 09a: the suite runs through the canon wave runner, so the clocks are the room's numbers in scripts/lib/test-plan.mjs, handed to runWaves

@@ -28,8 +28,17 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gitEnv } from './lib/git-env.mjs';
+import { removeTree } from './lib/test-plan.mjs';
 
 const VERIFY = path.join(path.dirname(fileURLToPath(import.meta.url)), 'verify.mjs');
+// Every spawn in this file carries a clock (testing.md). verify.mjs measured 2.9-3.6 s a run on this box (fire 154, three runs)
+// and the git calls under a second, so 60 s is far past a live run and inside the suite's per-test clock (test-plan.mjs).
+// `finished` turns a killed run into a failure that names the clock, never an unrelated red on the next assertion.
+const SPAWN_TIMEOUT_MS = 60000;
+function finished(r, what) {
+  if (r.error && r.error.code === 'ETIMEDOUT') assert.fail(`${what} did not finish within ${SPAWN_TIMEOUT_MS} ms and was killed`);
+  return r;
+}
 
 test('verify.mjs REPORTS missing scripts/lib files instead of dying on them', () => {
   // verify.mjs derives `repo` from its OWN location, so a lone copy in an empty
@@ -41,7 +50,7 @@ test('verify.mjs REPORTS missing scripts/lib files instead of dying on them', ()
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.copyFileSync(VERIFY, dest);
 
-    const r = spawnSync(process.execPath, [dest], { encoding: 'utf8' });
+    const r = finished(spawnSync(process.execPath, [dest], { encoding: 'utf8', timeout: SPAWN_TIMEOUT_MS, killSignal: 'SIGKILL' }), 'verify.mjs');
     const stdout = r.stdout ?? '';
     const stderr = r.stderr ?? '';
 
@@ -55,7 +64,7 @@ test('verify.mjs REPORTS missing scripts/lib files instead of dying on them', ()
         `every missing lib gets its own enumerated FAIL line (${lib})\n${stdout}`);
     }
     assert.match(stdout, /\nVERIFY: FAIL \(\d+\)/, `the run must reach its own summary line\n${stdout}`);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { removeTree(root); }
 });
 
 // board #64: DESC_CAP walked skill/command frontmatter only; plugin.json's own
@@ -106,7 +115,9 @@ function copyGateTree(prefix) {
   try {
     for (const rel of [
       '.claude-plugin', '.github', 'LICENSE', 'NOTICE', 'commands', 'hooks',
-      'platform-configs', 'plugin', 'scripts', 'skills',
+      'plugin.json', 'hooks.json', 'assets', // the AG route's root manifest, hook table and logo (DIST_ITEMS)
+      'icon.png', // the plugin icon at the root (DIST_ITEMS; it sat inside .claude-plugin/ before the icon form)
+      'platform-configs', 'plugin', 'plugin-src', 'scripts', 'skills', // 29ax: the README source the dist copies (DIST_DOCS)
       // The config-key drift gate NAMES its ship-text surfaces rather than
       // existsSync-filtering them, so an absent one is REPORTED as unreadable
       // instead of silently shrinking the scan. That is the property worth
@@ -117,7 +128,7 @@ function copyGateTree(prefix) {
       if (!fs.existsSync(src)) continue;
       fs.cpSync(src, path.join(root, rel), { recursive: true, filter: notScratch });
     }
-  } catch (e) { fs.rmSync(root, { recursive: true, force: true }); throw e; }
+  } catch (e) { removeTree(root); throw e; }
   return root;
 }
 
@@ -125,7 +136,7 @@ test('verify.mjs: an over-cap .claude-plugin/plugin.json description FAILs the g
   const root = copyGateTree('cw-desccap-');
   try {
     const dest = path.join(root, 'scripts', 'verify.mjs');
-    const run = () => spawnSync(process.execPath, [dest], { encoding: 'utf8' });
+    const run = () => finished(spawnSync(process.execPath, [dest], { encoding: 'utf8', timeout: SPAWN_TIMEOUT_MS, killSignal: 'SIGKILL' }), 'verify.mjs');
 
     const clean = run();
     assert.strictEqual(clean.status, 0, `pristine copy must PASS\n${clean.stdout}${clean.stderr}`);
@@ -141,7 +152,41 @@ test('verify.mjs: an over-cap .claude-plugin/plugin.json description FAILs the g
     assert.strictEqual(over.status, 1, 'an over-cap plugin.json description must FAIL with exit 1');
     assert.match(over.stdout, /FAIL\s+\.claude-plugin\/plugin\.json: description 1100 chars exceeds the 1024-char cap/,
       `the FAIL line must name the file, the exact length, and the cap\n${over.stdout}`);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { removeTree(root); }
+});
+
+// A manifest field holding a line break must not print a report line of its own.
+test('verify.mjs: a line break inside a manifest field cannot forge a report line', () => {
+  const root = copyGateTree('cw-forge-');
+  try {
+    const dest = path.join(root, 'scripts', 'verify.mjs');
+    const pjPath = path.join(root, '.claude-plugin', 'plugin.json');
+    const pj = JSON.parse(fs.readFileSync(pjPath, 'utf8'));
+    pj.name = 'x' + String.fromCharCode(10) + '  ok   forged';
+    fs.writeFileSync(pjPath, JSON.stringify(pj, null, 2) + '\n', 'utf8');
+    const r = finished(spawnSync(process.execPath, [dest], { encoding: 'utf8', timeout: SPAWN_TIMEOUT_MS, killSignal: 'SIGKILL' }), 'verify.mjs');
+    const lines = r.stdout.split(String.fromCharCode(10));
+    assert.ok(!lines.some((l) => l.startsWith('  ok   forged')), `a forged report line reached stdout\n${r.stdout}`);
+    const BS = String.fromCharCode(92);
+    assert.ok(r.stdout.includes(BS + 'u000a'), `the escaped line feed must appear in stdout, proving the escape rather than only the absence\n${r.stdout}`);
+  } finally { removeTree(root); }
+});
+
+// A code point above U+FFFF has no four-digit escape: it prints in the braced form, so the escape reads back unambiguously.
+test('verify.mjs: a code point above U+FFFF prints as a braced escape', () => {
+  const root = copyGateTree('cw-astral-');
+  try {
+    const dest = path.join(root, 'scripts', 'verify.mjs');
+    const pjPath = path.join(root, '.claude-plugin', 'plugin.json');
+    const pj = JSON.parse(fs.readFileSync(pjPath, 'utf8'));
+    const tag = String.fromCodePoint(0xe0001);
+    pj.name = 'x' + tag;
+    fs.writeFileSync(pjPath, JSON.stringify(pj, null, 2) + '\n', 'utf8');
+    const r = finished(spawnSync(process.execPath, [dest], { encoding: 'utf8', timeout: SPAWN_TIMEOUT_MS, killSignal: 'SIGKILL' }), 'verify.mjs');
+    const BS = String.fromCharCode(92);
+    assert.ok(r.stdout.includes(BS + 'u{e0001}'), `U+E0001 must print as the braced escape\n${r.stdout}`);
+    assert.ok(!r.stdout.includes(tag), 'the raw code point must not reach stdout');
+  } finally { removeTree(root); }
 });
 
 test('verify.mjs: a truthy NON-STRING plugin.json description FAILs loud, never silently reads as 0 chars', () => {
@@ -152,11 +197,11 @@ test('verify.mjs: a truthy NON-STRING plugin.json description FAILs loud, never 
     pj.description = 123; // truthy non-string — must never read as 0 chars and pass
     fs.writeFileSync(pjPath, JSON.stringify(pj, null, 2) + '\n', 'utf8');
 
-    const r = spawnSync(process.execPath, [path.join(root, 'scripts', 'verify.mjs')], { encoding: 'utf8' });
+    const r = finished(spawnSync(process.execPath, [path.join(root, 'scripts', 'verify.mjs')], { encoding: 'utf8', timeout: SPAWN_TIMEOUT_MS, killSignal: 'SIGKILL' }), 'verify.mjs');
     assert.strictEqual(r.status, 1, 'a non-string description must FAIL, not silently pass as 0 chars');
     assert.match(r.stdout, /FAIL\s+\.claude-plugin\/plugin\.json: description is not a string \(number\)/,
       `must name the actual type, not silently report 0 chars\n${r.stdout}`);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { removeTree(root); }
 });
 
 // CWK-120 row 16: two messages named a place the gate never checks. The SessionStart FAIL said `${CLAUDE_PLUGIN_ROOT}/bin` while the
@@ -167,7 +212,7 @@ test('verify.mjs: a truthy NON-STRING plugin.json description FAILs loud, never 
 test('CWK-120 row 16: the hooks FAIL names the path the gate checks, and the dist ok line names exactly what DIST_ITEMS ships', async () => {
   const root = copyGateTree('cw-verify-text-');
   try {
-    const run = () => spawnSync(process.execPath, [path.join(root, 'scripts', 'verify.mjs')], { encoding: 'utf8' });
+    const run = () => finished(spawnSync(process.execPath, [path.join(root, 'scripts', 'verify.mjs')], { encoding: 'utf8', timeout: SPAWN_TIMEOUT_MS, killSignal: 'SIGKILL' }), 'verify.mjs');
     const clean = run();
     assert.strictEqual(clean.status, 0, `pristine copy must PASS\n${clean.stdout}${clean.stderr}`);
     const { DIST_ITEMS } = await import(pathToFileURL(path.join(REPO, 'scripts', 'build-plugin.mjs')).href);
@@ -182,7 +227,7 @@ test('CWK-120 row 16: the hooks FAIL names the path the gate checks, and the dis
     assert.strictEqual(bad.status, 1, 'a hooks.json that does not wire the conductor must FAIL the gate');
     assert.match(bad.stdout, /FAIL\s+hooks\.json does not wire \$\{CLAUDE_PLUGIN_ROOT\}\/hooks\/coalwash-conductor\.js/, `the FAIL must name the path the check reads\n${bad.stdout}`);
     assert.ok(!bad.stdout.includes('CLAUDE_PLUGIN_ROOT}/bin'), `the FAIL must not name the never-checked bin path\n${bad.stdout}`);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { removeTree(root); }
 });
 
 // CW-015 (b), r34: EVERY verify.mjs spawn above runs OUTSIDE a git repository, so
@@ -223,11 +268,11 @@ test('CWK-120 row 16: the hooks FAIL names the path the gate checks, and the dis
 // unavailable (the caller skips visibly). The dir is cleaned HERE if building it throws,
 // and by the caller's finally once this returns.
 function trackedTreeRepo() {
-  const listed = spawnSync('git', ['-C', REPO, 'ls-files', '-z'], { encoding: 'utf8', env: gitEnv(path.dirname(REPO)) });
+  const listed = finished(spawnSync('git', ['-C', REPO, 'ls-files', '-z'], { encoding: 'utf8', env: gitEnv(path.dirname(REPO)), timeout: SPAWN_TIMEOUT_MS, killSignal: 'SIGKILL' }), 'git ls-files');
   if (listed.error || listed.status !== 0) return null;
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cw-verify-git-')));
   try {
-    const git = (...args) => spawnSync('git', ['-C', root, ...args], { encoding: 'utf8', env: gitEnv(path.dirname(root)) });
+    const git = (...args) => finished(spawnSync('git', ['-C', root, ...args], { encoding: 'utf8', env: gitEnv(path.dirname(root)), timeout: SPAWN_TIMEOUT_MS, killSignal: 'SIGKILL' }), `git ${args.join(' ')}`);
     const init = git('init', '-q', '-b', 'main');
     assert.strictEqual(init.status, 0, `git init in the fixture failed\n${init.stderr}`);
     assert.ok(fs.statSync(path.join(root, '.git')).isDirectory(),
@@ -244,9 +289,9 @@ function trackedTreeRepo() {
     assert.strictEqual(added.status, 0, `git add in the fixture failed\n${added.stderr}`);
     const tracked = git('ls-files');
     assert.ok(tracked.stdout.includes('scripts/verify.mjs'), `the fixture index must hold the tree\n${tracked.stderr}`);
-    const run = () => spawnSync(process.execPath, [path.join(root, 'scripts', 'verify.mjs')], { encoding: 'utf8', env: gitEnv(path.dirname(root)) });
+    const run = () => finished(spawnSync(process.execPath, [path.join(root, 'scripts', 'verify.mjs')], { encoding: 'utf8', env: gitEnv(path.dirname(root)), timeout: SPAWN_TIMEOUT_MS, killSignal: 'SIGKILL' }), 'verify.mjs');
     return { root, git, run };
-  } catch (e) { fs.rmSync(root, { recursive: true, force: true }); throw e; }
+  } catch (e) { removeTree(root); throw e; }
 }
 
 test('verify.mjs inside a REAL git repo: the pointer-drift block RUNS, and a missing, an untracked and a gitignored citation each FAIL', (t) => {
@@ -288,7 +333,7 @@ test('verify.mjs inside a REAL git repo: the pointer-drift block RUNS, and a mis
       `the UNTRACKED citation must be named\n${planted.stdout}`);
     assert.match(planted.stdout, /FAIL\s+README\.md cites `scratchpad\/r34-probe-notes\.md`, which lives under the gitignored `scratchpad`/,
       `the GITIGNORED citation must be named\n${planted.stdout}`);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { removeTree(root); }
 });
 
 // r34 F1: `git check-ignore` exits 0 (something fed is ignored), 1 (nothing is), or
@@ -322,7 +367,7 @@ test('verify.mjs in a BARE repo: a check-ignore that cannot answer FAILs the gat
       `the resolution ok line rests on the ignore set, so it must not print either\n${r.stdout}`);
     assert.match(r.stdout, /\nVERIFY: FAIL \(1\)/,
       `exactly one failure, this one — any other count means the exit code is not this probe's\n${r.stdout}`);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { removeTree(root); }
 });
 
 // CWK-133: an ABSOLUTE GIT_DIR in the caller's environment (a linked worktree's hook exports one) must not decide which
@@ -334,18 +379,18 @@ test('verify.mjs inside a REAL git repo: an ambient absolute GIT_DIR cannot make
   const { root } = fx;
   const decoy = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cw-verify-decoy-')));
   try {
-    const made = spawnSync('git', ['-C', decoy, 'init', '-q', '-b', 'main'], { encoding: 'utf8', env: gitEnv(path.dirname(decoy)) });
+    const made = finished(spawnSync('git', ['-C', decoy, 'init', '-q', '-b', 'main'], { encoding: 'utf8', env: gitEnv(path.dirname(decoy)), timeout: SPAWN_TIMEOUT_MS, killSignal: 'SIGKILL' }), 'git init (decoy)');
     assert.strictEqual(made.status, 0, `git init in the decoy failed\n${made.stderr}`);
     // Observable on the check-ignore call too: were it to run against the DECOY's git dir, this exclude file (which
     // `check-ignore` reads from the git dir, not from the work tree) would mark every root the ship-text cites as ignored.
     fs.writeFileSync(path.join(decoy, '.git', 'info', 'exclude'), ['skills/', 'commands/', 'hooks/', 'scripts/', 'plugin/', 'references/', ''].join('\n'));
     const hostile = { ...gitEnv(path.dirname(root)), GIT_DIR: path.join(decoy, '.git') };
-    const r = spawnSync(process.execPath, [path.join(root, 'scripts', 'verify.mjs')], { encoding: 'utf8', env: hostile });
+    const r = finished(spawnSync(process.execPath, [path.join(root, 'scripts', 'verify.mjs')], { encoding: 'utf8', env: hostile, timeout: SPAWN_TIMEOUT_MS, killSignal: 'SIGKILL' }), 'verify.mjs');
     assert.strictEqual(r.status, 0, `the tracked tree must still PASS with a hostile GIT_DIR in the environment\n${r.stdout}${r.stderr}`);
     assert.match(r.stdout, /ok\s+every path this repo points at/, `the pointer block must have run and resolved\n${r.stdout}`);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-    fs.rmSync(decoy, { recursive: true, force: true });
+    removeTree(root);
+    removeTree(decoy);
   }
 });
 
@@ -373,5 +418,5 @@ test('verify.mjs inside a REAL git repo: a planted git spawn with env: process.e
     const bare = run();
     assert.strictEqual(bare.status, 1, `a spawn with no env: must FAIL the gate\n${bare.stdout}${bare.stderr}`);
     assert.match(bare.stdout, /FAIL\s+scripts\/zz-planted-spawn\.mjs:2 spawnSync\('git', \.\.\.\) carries no 'env:'/, `the FAIL must name the missing env\n${bare.stdout}`);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { removeTree(root); }
 });

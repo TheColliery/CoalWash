@@ -37,7 +37,7 @@
 //   the dead zone between the marks holds whatever state it already had.
 // Bands (nesting unchanged, LEAN < OBESE < FULL):
 //   LEAN  — no provable fat worth acting on. Silent.
-//   OBESE — certain fat armed but carry < wash: auto-Quick-silent, never asks.
+//   OBESE — certain fat armed but carry < wash: auto-Quick-silent, never asks (a return is asked; see the return branch).
 //   FULL/economic — certain fat armed AND **BOTH** break-evens hold (task #4
 //           condition 2): (a) cutting the CERTAIN FAT pays (breakEven over
 //           mechFat) AND (b) reorganising NON-COMPACT MUSCLE pays (breakEven
@@ -83,14 +83,14 @@ import zlib from 'node:zlib';
 import crypto from 'node:crypto'; // U7: CSPRNG suffix for the write temp below (zero-dep builtin)
 // findProjectRoot/physicalDir: the room's ONE root resolver — the stray-state
 // detector re-uses it rather than hand-rolling a second walk.
-import { claudeBaseDir, findProjectRoot, physicalDir, readRepoFileBounded, MAX_DOC_BYTES, MAX_CONFIG_BYTES } from './config-load.mjs';
+import { claudeBaseDir, findProjectRoot, physicalDir, readRepoFileBounded, repoReadOutcome, MAX_DOC_BYTES, MAX_CONFIG_BYTES } from './config-load.mjs';
 import { parseJsonc } from './jsonc.mjs';
 // task #13 (OS-citizen state): the per-project state path RIDES the CC memory
 // dir, so we reuse the SAME adapter discovery computes (ccMemoryDir/ccProjectSlug)
 // + the SAME realpath containment primitives (physicalOrNull/containedIn) the
 // write path uses — never a re-hardcoded path or a hand-rolled containment.
-import { ccMemoryDir, ccProjectSlug, physicalOrNull, containedIn } from './class-b.mjs';
-import { openPlainFile } from './repo-fs.mjs';
+import { ccMemoryDir, ccProjectSlug, physicalOrNull, containedIn, heldPath } from './class-b.mjs';
+import { openPlainFile, escapesRoot, writeOwnTemp, renameOwnTemp } from './repo-fs.mjs';
 
 // ---------------------------------------------------------------------------
 // constants — PLACEHOLDERS, calibrate at the fidelity benchmark (2026-07-08
@@ -197,8 +197,18 @@ export const FLOOR_MIN_TOKENS = 2500;
 export const CAPACITY_STANDARD_WINDOW_TOKENS = 200000;
 export const CAPACITY_AUTOCOMPACT_RESERVE_TOKENS = 33000;
 export const CAPACITY_TOKENS = CAPACITY_STANDARD_WINDOW_TOKENS - CAPACITY_AUTOCOMPACT_RESERVE_TOKENS;
-export const CC_INDEX_CAP_BYTES = 25 * 1024; // CC memory-index platform cap class (25KB)
-export const CC_INDEX_CAP_LINES = 200; // CC memory-index platform cap class (200 lines)
+// The memory-index caps, in the PLATFORM's own units (CWK2-067). Claude Code 2.1.310, measured 2026-10-25
+// (scratchpad/18a/cwk2-067-evidence.md): the index check compares the TRIMMED text's JavaScript string length
+// (UTF-16 code units) against 25,000, and its line count (the trimmed text's newlines + 1) against 200. Bytes
+// are not the unit of this cap. Version-bound: re-read at the next major Claude Code change.
+export const CC_INDEX_CAP_CHARS = 25000;
+export const CC_INDEX_CAP_LINES = 200;
+// The platform reads the index with a 4 x 25,000 = 100,000-byte bound. A UTF-8 character is at most 4 bytes, and a
+// 4-byte one is 2 UTF-16 units, so 100,000 bytes always hold at least 25,000 units: an index past this bound trips
+// without being read. That holds for the untrimmed read. Trimming can drop whitespace, so a whitespace-heavy head can
+// leave fewer than 25,000 units inside the bound; the saturation is then an over-trip, the fire-safe direction, never
+// an under-trip (INSPECT 178 L178-2).
+export const CC_INDEX_READ_CAP_BYTES = 4 * CC_INDEX_CAP_CHARS;
 export const RUN_COST_MULTIPLIER = 3; // one Full run ~ store read x2 (outsider+insider) + rewrite
 export const ECON_HORIZON_DAYS = 14; // carry-cost horizon the break-even is judged against
 export const STAMP_RING_MAX = 60; // per-project session-stamp ring buffer cap
@@ -297,6 +307,15 @@ export function mechFatFromText(text) {
   return { tokensEst: dupTokens + blankTokens, dupTokens, blankTokens };
 }
 
+// The memory index's cap units from its TRIMMED text, as the platform counts them (CWK2-067): characters are the
+// trimmed JavaScript string length, lines are its newlines + 1. tokens is RE-TIER's own measure of the whole text
+// (retier.mjs planStore: tokensEst of the index file), which the reorg proof uses too (INSPECT 178 L178-4). One helper,
+// both read paths.
+function indexUnitsOf(text) {
+  const trimmed = text.trim();
+  return { chars: trimmed.length, lines: trimmed.split('\n').length, tokens: tokensEst(text) };
+}
+
 // Measure a discovered class-B entry set. Reads content ONLY for always-loaded
 // entries (small by definition) up to `readBudgetBytes`; recall entries are
 // sized from stat bytes (deterministic) with the ASCII token heuristic.
@@ -311,7 +330,7 @@ export function measureEntries(entries, { readBudgetBytes = 262144, withGzip = f
     totalBytes: 0,
     totalTokensEst: 0,
     alwaysLoaded: { files: 0, bytes: 0, tokensEst: 0 },
-    index: { bytes: 0, lines: 0 },
+    index: { bytes: 0, chars: 0, lines: 0, tokens: null }, // chars + lines: the platform's units (CC_INDEX_CAP_CHARS, CC_INDEX_CAP_LINES); bytes: a stat fact; tokens: RE-TIER's measure, null until read
     mechFat: { tokensEst: 0, dupTokens: 0, blankTokens: 0 }, // task #4 — certain fat, accumulated from the texts read below
     gzipRatio: null,
     est: true, // token numbers are estimates — receipt must label "~est"
@@ -321,16 +340,20 @@ export function measureEntries(entries, { readBudgetBytes = 262144, withGzip = f
   for (const e of entries) {
     m.totalBytes += e.bytes;
     let tok = tokensEstFromBytes(e.bytes);
+    // CWK2-067: an index past the platform's read bound is never read, so the cap trips without a read.
+    const indexPastReadBound = e.kind === 'memory-index' && e.bytes > CC_INDEX_READ_CAP_BYTES;
     if (e.alwaysLoaded) {
       m.alwaysLoaded.files++;
       m.alwaysLoaded.bytes += e.bytes;
-      if (readSoFar + e.bytes <= readBudgetBytes) {
+      // CWK2-029 (b): a statOnly entry (a class-B file OUTSIDE the project, ~/.claude and its ancestor governance) is
+      // sized from stat and never read, whatever the budget or scanEverything says.
+      if (!e.statOnly && !indexPastReadBound && readSoFar + e.bytes <= readBudgetBytes) {
         try {
           // CWK-137: bounded and kind-gated. The budget above is judged on a STAT size
           // taken at discovery; the read itself trusted the path, so a file swapped or
           // grown in between -- or scanEverything's lifted budget -- read without limit.
           // A refusal takes the catch below: the stat estimate stands, 0 certain fat.
-          const text = readRepoFileBounded(e.path, null, MAX_DOC_BYTES);
+          const text = readRepoFileBounded(e.path, null, MAX_DOC_BYTES); // E2-4: root null kept: a class-B entry discovery already realpath-checked inside the home/project trees
           if (text === null) throw new Error('refused or unreadable');
           readSoFar += e.bytes;
           tok = tokensEst(text);
@@ -341,7 +364,7 @@ export function measureEntries(entries, { readBudgetBytes = 262144, withGzip = f
           m.mechFat.blankTokens += mf.blankTokens;
           if (e.kind === 'memory-index') {
             m.index.bytes = e.bytes;
-            m.index.lines = text.split('\n').length;
+            Object.assign(m.index, indexUnitsOf(text));
           }
         } catch {
           // stat-based estimate stands; unread => 0 certain fat (muscle).
@@ -351,7 +374,9 @@ export function measureEntries(entries, { readBudgetBytes = 262144, withGzip = f
           // index legs (a capacity wall that dies quietly is worse than one
           // that fires); lines stays 0, which is the safe direction for the
           // one leg we genuinely cannot compute.
-          if (e.kind === 'memory-index') m.index.bytes = e.bytes;
+          // CWK2-067: the characters of an index we could not read are unknown; its stat bytes are an UPPER bound
+          // (a character is at least one byte), so the cap stays fire-safe, the direction this leg has always taken.
+          if (e.kind === 'memory-index') { m.index.bytes = e.bytes; m.index.chars = e.bytes; }
         }
       } else if (e.kind === 'memory-index') {
         // THE CAP LEGS MUST NOT DEPEND ON DISCOVERY ORDER. `bytes` was always
@@ -363,20 +388,24 @@ export function measureEntries(entries, { readBudgetBytes = 262144, withGzip = f
         // corpus grew toward the wall it guards.
         //
         // The line count is recovered with a BOUNDED read, never by widening
-        // the global budget: an index over CC_INDEX_CAP_BYTES already trips
-        // the bytes leg unconditionally, so the lines leg only decides
-        // anything BELOW that cap — which bounds this read at 25 KB, once,
+        // the global budget: an index past CC_INDEX_READ_CAP_BYTES already
+        // trips the cap unconditionally (CWK2-067), so the read happens only
+        // BELOW that bound — which bounds it at 100,000 bytes, once,
         // for the single memory-index entry. `readSoFar` is deliberately not
         // charged: this is a cap check, not part of the fat scan, and the
         // overage is bounded by construction rather than by inspection.
         // The text is used for newlines ONLY and never reaches
         // mechFatFromText — the fat definition is untouched.
         m.index.bytes = e.bytes;
-        if (e.bytes <= CC_INDEX_CAP_BYTES) {
+        // Not measured in characters here, so the stat bytes stand as the fire-safe upper bound (see the read-error
+        // path above); past the read bound the index is saturated and trips without being read (CWK2-067).
+        m.index.chars = indexPastReadBound ? CC_INDEX_CAP_CHARS : e.bytes;
+        // INSPECT 99 L99-2: a statOnly index keeps its stat bytes and is never read, not even for its line count.
+        if (!e.statOnly && !indexPastReadBound) {
           try {
-            const t = readRepoFileBounded(e.path, null, MAX_DOC_BYTES); // CWK-137: bounded
-            if (t !== null) m.index.lines = t.split('\n').length;
-          } catch { /* unreadable: lines stays 0, same safe direction as the read-error path above */ }
+            const t = readRepoFileBounded(e.path, null, CC_INDEX_READ_CAP_BYTES); // CWK-137: bounded. CWK2-067: the platform's own read bound, not MAX_DOC_BYTES
+            if (t !== null) Object.assign(m.index, indexUnitsOf(t));
+          } catch { /* unreadable: chars keeps its stat bound, lines stays 0 — the same fire-safe direction as the read-error path above */ }
         }
       }
       m.alwaysLoaded.tokensEst += tok;
@@ -445,7 +474,7 @@ export function bandVerdict({
   footprintTokens,
   mechFatTokens = 0,
   capacityTokens = CAPACITY_TOKENS,
-  indexBytes = 0,
+  indexChars = 0,
   indexLines = 0,
   wasOver = false,
   economical = false,
@@ -466,7 +495,7 @@ export function bandVerdict({
   // muscle growth as capacity pressure (the task-#4 false positive).
   const capHit =
     footprintTokens >= capacityTokens ||
-    indexBytes >= CC_INDEX_CAP_BYTES ||
+    indexChars >= CC_INDEX_CAP_CHARS || // CWK2-067: the platform's unit, characters of the trimmed index
     indexLines >= CC_INDEX_CAP_LINES;
   // bmi survives as an INFORMATIONAL ratio only — footprint over MEASURED
   // muscle, no longer footprint over a stamped floor and no longer a band
@@ -616,7 +645,9 @@ export function gaugeVerdict({ measure, wasOver = false, wasEconLatched = false,
   // placement, so its overflow IS the demotable mass; the outsider's
   // semantic judgments beyond that are unquantifiable and deliberately not
   // counted). Under the envelope's arm mark = dead zone = nothing to demote.
-  const indexTokens = tokensEstFromBytes(measure.index.bytes);
+  // INSPECT 178 L178-4: the index is sized the way RE-TIER sizes it (tokensEst of its text), so this proof and
+  // retier-run agree on over/under the arm. Bytes / 4 is the fallback only for an index we did not read (ASCII-only).
+  const indexTokens = measure.index.tokens ?? tokensEstFromBytes(measure.index.bytes);
   const demotableTokens = (envelope && Number.isFinite(envelope.armAt) && Number.isFinite(envelope.fillCeiling) && indexTokens >= envelope.armAt)
     ? Math.max(0, indexTokens - envelope.fillCeiling)
     : 0;
@@ -633,7 +664,7 @@ export function gaugeVerdict({ measure, wasOver = false, wasEconLatched = false,
     footprintTokens,
     mechFatTokens,
     capacityTokens,
-    indexBytes: measure.index.bytes,
+    indexChars: measure.index.chars,
     indexLines: measure.index.lines,
     wasOver,
     economical: bothEconomical,
@@ -732,7 +763,7 @@ export function externalizableResidue(entries, { top = 3 } = {}) {
 // #10 — a derived path never writes outside ~/.claude).
 export function containedNewPath(target, base) {
   const relLex = path.relative(base, target);
-  if (relLex !== '' && (relLex.startsWith('..') || path.isAbsolute(relLex))) return false; // lexical escape
+  if (relLex !== '' && escapesRoot(relLex)) return false; // lexical escape
   const basePhys = physicalOrNull(base);
   if (!basePhys) return true; // base not created yet: no existing sub-tree to escape; lexical suffices
   let anc = path.resolve(target);
@@ -744,6 +775,17 @@ export function containedNewPath(target, base) {
   return containedIn(physicalOrNull(anc), [basePhys]);
 }
 
+// 29g fire 412 (unit D): the state NAMESPACE, process-scoped. Antigravity sets it to 'ag' so its per-project state never shares a file
+// with Claude Code's. The namespace is a SUBDIRECTORY (coalwash/ag/, coal/coalwash/ag/), never a filename suffix: a suffix collides
+// (the CC project slug "foo-ag" and the AG slug "foo" both name state-foo-ag.json). With no namespace every path is the one it was.
+let STATE_NAMESPACE = null;
+export function setStateNamespace(ns) {
+  if (ns !== null && !(typeof ns === 'string' && /^[a-z]+$/.test(ns))) throw new Error(`setStateNamespace: invalid namespace ${JSON.stringify(ns)}`);
+  STATE_NAMESPACE = ns;
+}
+// 29g fire 417, fix 2: the AG namespace's state lives under ~/.gemini (AG's own dir), never under ~/.claude, so an AG-only box never gets a
+// Claude Code base dir (detectPlatform would read claude-code there). Every AG state path is under this folder.
+function agStateBase(home) { return path.join(home, '.gemini', 'coal', 'coalwash', 'ag'); }
 // The per-project state path — beside the CC memory dir. Fail-closed to the
 // global coal/coalwash/ namespace (still inside ~/.claude) if the derived path
 // somehow escapes the sandbox (task #13 pt 2). Never throws: ccMemoryDir is a
@@ -751,6 +793,7 @@ export function containedNewPath(target, base) {
 // yields a deterministic path here and simply an empty read downstream (pt 5).
 // The fail-closed home: the global coal/ namespace, still inside ~/.claude.
 export function stateFallbackPath(projectRoot, home = os.homedir()) {
+  if (STATE_NAMESPACE) return path.join(agStateBase(home), `state-${ccProjectSlug(projectRoot)}.json`);
   return path.join(claudeBaseDir(home), 'coal', 'coalwash', `state-${ccProjectSlug(projectRoot)}.json`);
 }
 
@@ -766,6 +809,7 @@ function isExistingDir(p) {
   try { return fs.statSync(p).isDirectory(); } catch { return false; }
 }
 export function statePath(projectRoot, home = os.homedir()) {
+  if (STATE_NAMESPACE) return stateFallbackPath(projectRoot, home); // the AG namespace never uses a Claude Code slug folder (fire 417)
   const base = claudeBaseDir(home);
   const slugDir = path.dirname(ccMemoryDir(projectRoot, home)); // <base>/projects/<slug>
   const derived = path.join(slugDir, 'coalwash', 'state.json');
@@ -981,7 +1025,9 @@ function probeCompactWindow(home, projectRoot, env) {
     return null; // any doubt -> no window, the other probes answer (Phoenix #4)
   }
 }
-export function discoverCapacity({ home = os.homedir(), projectRoot, env = process.env } = {}) {
+export function discoverCapacity({ home = os.homedir(), projectRoot, env = process.env, platform } = {}) {
+  // 29h F415-4: the AG route exposes no window (29g ruling 3), so none of Claude Code's window sources is read there.
+  if (platform === 'antigravity') return conservativeCapacity();
   const found = probeStatsCache(home) || probeCapacityFile(home) || conservativeCapacity();
   const window = probeCompactWindow(home, projectRoot, env);
   return window !== null && window < found.capacityTokens ? { capacityTokens: window, source: 'auto-compact-window', discovered: true } : found;
@@ -994,14 +1040,40 @@ function projKey(projectRoot) {
 // Parse a state JSON file → a plain object, or null on any doubt (missing,
 // corrupt, wrong-shape, unreadable). Shared by the new-path + old-root reads and
 // the capacity adapter's P2 file.
+// `root`, when given, holds the read to that folder in the same call that opens it (F957-3: the stray sweep passes the Claude base).
 function readStateFile(p) {
+  // Kind-gated and bounded: a special file at a fallback state name cannot block the read (the fallback path is project-named).
+  return parseStateOutcome(repoReadOutcome(p, null, MAX_CONFIG_BYTES));
+}
+// A state record from a reader's outcome ({ buf } or a refusal), or null.
+function parseStateOutcome(o) {
   try {
-    let raw = fs.readFileSync(p, 'utf8');
+    if (!o || !o.buf) return null;
+    let raw = o.buf.toString('utf8');
     if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1);
     const parsed = parseJsonc(raw);
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
   } catch {
     return null;
+  }
+}
+
+// T-WHOLESAVE (F899-1): a state path read as one of four answers, so "no record" is never confused with "could not read".
+// 'absent' (ENOENT/ENOTDIR: nothing there) · 'unreadable' (the file is there and the open or read failed: a lock, EBUSY, EPERM, a
+// non-file, over the bound) · 'foreign' (read, but holds no record this project owns: another project's, or content that is not a
+// JSON object, which a save may repair) · 'owned' (with `rec`). A throw anywhere reads as 'unreadable', the side that writes nothing.
+function readStateAt(p, projectRoot) {
+  try {
+    const o = repoReadOutcome(p, null, MAX_CONFIG_BYTES);
+    if (!o.buf) return o.why === 'absent' || o.code === 'ENOENT' || o.code === 'ENOTDIR' ? { kind: 'absent' } : { kind: 'unreadable', why: o.why };
+    let raw = o.buf.toString('utf8');
+    if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1);
+    let parsed = null;
+    try { parsed = parseJsonc(raw); } catch { parsed = null; }
+    const rec = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? ownedRecord(parsed, projectRoot) : null;
+    return rec ? { kind: 'owned', rec, ident: o.ident } : { kind: 'foreign', ident: o.ident };
+  } catch {
+    return { kind: 'unreadable' };
   }
 }
 
@@ -1033,6 +1105,9 @@ function readStateFile(p) {
 // unaffected (neither depends on hardCeilingTokens), and the next
 // SessionStart re-gauges unconditionally and corrects it. No bump: a
 // single-turn cosmetic line, never a decision made on stale data.)
+// 720 (F718-1): stays 1. postWash never shipped (born after v1.17.1, at edec626), so no released state holds its meaning. It is an
+// additive field read by shape: returnMatches reads only postWash.removed, so a dev-era postWash with no `removed` reads as no
+// return and never asks. A bump would reset eleven fields for every upgrading user for nothing.
 export const STATE_SCHEMA = 1;
 // VERSION-SENSITIVE — reset when the stored schema is stale. Their meaning
 // changed across versions, so a value an older version wrote is not trustworthy
@@ -1062,7 +1137,7 @@ export const FULL_CLEAN_FILES_CAP = 12;
 // i.e. it asks rather than claims. Their ADDITION is not a STATE_SCHEMA bump:
 // no EXISTING field's meaning changed, per this file's own rule above and the
 // `lastObeseFat` precedent.
-export const SCHEMA_RESET_FIELDS = Object.freeze(['lastCrossing', 'quickTried', 'quickTriedAt', 'lastEscalationFat', 'lastObeseFat', 'lastVerdict', 'fullCleanAt', 'fullCleanSession', 'fullCleanFiles', 'externalizeSession', 'externalizeAt']);
+export const SCHEMA_RESET_FIELDS = Object.freeze(['lastCrossing', 'quickTried', 'quickTriedAt', 'lastEscalationFat', 'lastObeseFat', 'lastVerdict', 'fullCleanAt', 'fullCleanSession', 'fullCleanFiles', 'externalizeSession', 'externalizeAt', 'postWash', 'returnAsk', 'returnSaidSession', 'returnAskedSession']);
 // VERSION-STABLE — PRESERVED across a schema bump AND across the location move:
 // the project's real footprint BASELINE + history. Must survive a reinstall/
 // upgrade, or every version bump false-FULLs the store until the next clean. NOT
@@ -1092,6 +1167,7 @@ function migrateProjSchema(proj) {
 // genuinely pre-schema store — an rc.2-era crossing is PRESERVED across the pure
 // LOCATION move (a move is not a version change).
 function readOldRootEntry(projectRoot, home) {
+  if (STATE_NAMESPACE) return null; // the legacy file is Claude Code's: an AG namespace never adopts its entry (29g fire 412, D2b)
   const all = readStateFile(oldStatePath(home));
   if (!all || !all.projects || typeof all.projects !== 'object') return null;
   const entry = all.projects[projKey(projectRoot)];
@@ -1123,6 +1199,7 @@ function pruneDeadEntries(projects) {
 // stale entry. Touches ONLY CoalWash's OWN old-root file — never a wildcard
 // sweep (the recovery-paths lesson). Fail-silent (best-effort migration).
 function dropOldRootEntry(projectRoot, home) {
+  if (STATE_NAMESPACE) return; // the legacy file is Claude Code's: an AG namespace never drops, prunes or rewrites it (29g fire 412, D2b)
   try {
     const p = oldStatePath(home);
     const all = readStateFile(p);
@@ -1141,10 +1218,28 @@ function dropOldRootEntry(projectRoot, home) {
       // fsync is added here on purpose: this closes a security hole, it does not
       // change this path's durability posture.
       const tmp = `${p}.${crypto.randomBytes(12).toString('hex')}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(all), { encoding: 'utf8', flag: 'wx' });
-      fs.renameSync(tmp, p);
+      writeOwnTemp(tmp, JSON.stringify(all)); // fire 807 L806-5: a throwing write removes its temp
+      renameOwnTemp(tmp, p); // fire 813 L808-2: a refused rename removes its temp
     }
   } catch { /* fail-silent — migration is best-effort, never blocks a write */ }
+}
+
+// Two project paths can fold to one slug, so the slug path alone does not say whose record it is. A record is THIS project's when
+// the root it recorded (saveState stamps `projectRoot`) names the same folder; a record another project wrote is treated as absent.
+// A record with no recorded root is accepted: records written before the stamp existed never carried one, and dropping them
+// would strand a user's lean floor. Both sides go through the realpath helper, so a project reached through a link keeps its own
+// record; a side that cannot be resolved (a moved or deleted project) compares as path.resolve. Never keyed on the platform.
+function sameFolder(a, b) {
+  if (path.resolve(a) === path.resolve(b)) return true;
+  const pa = physicalOrNull(a);
+  const pb = physicalOrNull(b);
+  if (pa !== null && pb !== null) return pa === pb;
+  return path.resolve(a) === path.resolve(b);
+}
+function ownedRecord(rec, projectRoot) {
+  if (!rec) return null;
+  if (typeof rec.projectRoot !== 'string') return rec;
+  return sameFolder(rec.projectRoot, projectRoot) ? rec : null;
 }
 
 // Load THIS project's flat state (the SCHEMA-migrated view): the new per-project
@@ -1156,10 +1251,64 @@ export function loadState(projectRoot, home = os.homedir()) {
   // Read the ACTIVE path first, then the coal/ fallback: under the never-create
   // guard a project whose slug dir did not exist yet wrote to coal/, and the slug
   // dir can appear later (CC's first real session) — reading both keeps that
-  // state (the lean-floor baseline) from stranding on the location flip.
-  const fresh = readStateFile(statePath(projectRoot, home)) || readStateFile(stateFallbackPath(projectRoot, home));
-  const proj = fresh || readOldRootEntry(projectRoot, home) || {};
-  return migrateProjSchema(proj);
+  // state (the lean-floor baseline) from stranding on the location flip. A record
+  // another project wrote into either path is skipped, and the next source tried.
+  const r = loadStateFrom(projectRoot, home);
+  if (r.blocked) UNSAVABLE.add(r.proj);
+  return r.proj;
+}
+// T-RD-HOOKSTATE (29mm item R): a record loadState handed back from a load that could not read a state file it would write over.
+// The hook-side savers mutate that same object and pass it to saveState, which then writes nothing and answers false: fail-silent
+// (no throw, no output), the unread bytes stand, and the next hook whose read succeeds saves as before. Keyed on the object, so
+// a reader that only reads is unaffected; a record a save path builds anew (the CLI edits' saveChangedFields) carries its own guard.
+const UNSAVABLE = new WeakSet();
+// F2 (cw-lab-1199): which of the two state paths is newer is read from `saveRev`, a per-project revision counter each save raises
+// from the highest it read, never from a wall clock (a clock set ahead stamped a stale fallback newer than a main file written
+// later). A record with no counter (every record written before this version) or a counter that is not a safe non-negative integer
+// reads as null.
+function revOf(rec) {
+  const v = rec && rec.saveRev;
+  return Number.isSafeInteger(v) && v >= 0 ? v : null;
+}
+// The fallback-side record is newer than the main-side one only when BOTH carry a counter and its counter is higher. A tie, a missing
+// or unreadable counter prefers the MAIN file, as 1.19.8 always did: the main record is the base, so none of its fields is dropped.
+function fallbackNewer(f, m) {
+  const a = revOf(f);
+  const b = revOf(m);
+  return a !== null && b !== null && a > b;
+}
+// The highest counter among the records given (null: none carries one), so the next save raises from every record this call read.
+function maxRev(...recs) {
+  let hi = null;
+  for (const r of recs) { const v = revOf(r); if (v !== null && (hi === null || v > hi)) hi = v; }
+  return hi;
+}
+const withRev = (rec, rev) => (rev === null ? rec : { ...rec, saveRev: rev });
+// loadState, also naming the file the record came from (null: the old root entry, or nothing), so a save can re-read THAT file.
+// T-NEWERFB: both state paths are read; the fallback is taken over an owned main record only when its counter is HIGHER (fallbackNewer:
+// a record with no counter never wins over the main file, so a stale fallback copy stays unread, as lab F1 needs). The record handed
+// back carries the highest counter read at either path, so its save raises past both.
+// T-RD-HOOKSTATE: `blocked` is true when a whole-state save of this record would write over bytes the load never saw: the main file
+// (the one a save writes) exists and could not be read, or no owned record was readable and the fallback FILE (which the save reaps)
+// could not be read. A directory or special file at the fallback path holds no record and the reap cannot remove it, so it never
+// blocks (the lab's "not stranded" row: after a hook save the CLI edit applies). The same four answers the CLI save reads.
+function loadStateFrom(projectRoot, home) {
+  const pm = statePath(projectRoot, home);
+  const pf = stateFallbackPath(projectRoot, home);
+  const M = readStateAt(pm, projectRoot);
+  const F = path.resolve(pf) === path.resolve(pm) ? { kind: 'absent' } : readStateAt(pf, projectRoot);
+  const m = M.kind === 'owned' ? M.rec : null;
+  const f = F.kind === 'owned' ? F.rec : null;
+  const fbHeldFile = F.kind === 'unreadable' && F.why !== 'directory' && F.why !== 'not-regular';
+  const blocked = M.kind === 'unreadable' || (!m && !f && fbHeldFile);
+  const hi = maxRev(m, f);
+  const fbUnreadAtLoad = fbHeldFile; // F915-1: the CLI save never takes over a fallback this load could not read
+  // F915-1: a main record marked `fallbackUnread` was saved while a fallback stood beside it unread; that fallback is a leftover
+  // whose counter the save could not pass, so it never wins the load while the mark stands. Its counter still feeds `hi`, so the next
+  // save, which can read it, raises past it and reaps it.
+  if (f && (!m || (fallbackNewer(f, m) && m.fallbackUnread !== true))) return { proj: migrateProjSchema(withRev(f, hi)), from: pf, blocked, fbUnreadAtLoad };
+  if (m) return { proj: migrateProjSchema(withRev(m, hi)), from: pm, blocked, fbUnreadAtLoad };
+  return { proj: migrateProjSchema(readOldRootEntry(projectRoot, home) || {}), from: null, blocked, fbUnreadAtLoad };
 }
 
 // Persist THIS project's flat state to the new per-project path (atomic
@@ -1186,6 +1335,7 @@ export const __testHooks = {
   strayPruneCalls: 0,
   deadStateSweepCalls: 0, // CWK-157: the dead-root sweep below is bounded by a stamp; counting calls is the load-independent pin
   reset() { this.strayPruneCalls = 0; this.deadStateSweepCalls = 0; },
+  fallbackEntrySame: (fb, FB) => fallbackEntrySame(fb, FB), // E1 t401 #3: the reap's identity compare, reached directly by its test
 };
 
 // Self-clean CW's OWN pre-fix scatter (no-old-version-leftover, rc.3 precedent):
@@ -1218,24 +1368,29 @@ export const __testHooks = {
 // file, never a non-empty dir (the recovery-paths lesson). Fail-silent.
 function pruneStrayStateDirs(projectRoot, home) {
   __testHooks.strayPruneCalls++;
+  if (STATE_NAMESPACE) return; // the AG namespace never reads or removes Claude Code's slug folders (fire 417)
   try {
     const base = claudeBaseDir(home);
+    const basePhys = physicalOrNull(base); // 29pt fire 963, row 4: the trusted root, resolved once; every act below is held to <base>/projects/<name>/coalwash/
+    if (!basePhys) return;
     const projectsDir = path.join(base, 'projects');
     const mineRoot = physicalDir(projectRoot);
     const mine = ccProjectSlug(projectRoot);
+    if (!heldPath(basePhys, ['projects'], projectsDir)) return; // row 4 (round 5): <base>/projects held before it is listed
     for (const name of fs.readdirSync(projectsDir)) {
       if (name === mine) continue;
       const slugDir = path.join(projectsDir, name);
       const f = path.join(slugDir, 'coalwash', 'state.json');
-      const rec = readStateFile(f)?.projectRoot;
+      const held = ['projects', name, 'coalwash'];
+      const rec = parseStateOutcome(heldPath(basePhys, held, f, { maxBytes: MAX_CONFIG_BYTES }))?.projectRoot; // row 4: never read through a link at projects/<name> or coalwash
       if (typeof rec !== 'string' || !rec) continue;            // legacy/unknown → keep-on-doubt
       if (name !== ccProjectSlug(rec)) continue;                // the dir must BE that root's slug (anti-plant)
       if (physicalDir(findProjectRoot(rec, home)) !== mineRoot) continue; // not a stray cwd of THIS project → not ours to touch
       if (physicalDir(rec) === mineRoot) continue;              // that IS this project's root, not a stray
-      if (!containedNewPath(f, base)) continue;                 // realpath-and-contain before ANY rm (junction escape)
+      if (!heldPath(basePhys, held, f)) continue;               // row 4: held to its own coalwash/ folder before ANY rm
       fs.rmSync(f, { force: true });                            // ours, and spurious
-      rmdirIfEmpty(path.join(slugDir, 'coalwash'));
-      rmdirIfEmpty(slugDir);
+      if (heldPath(basePhys, held, path.join(slugDir, 'coalwash'))) rmdirIfEmpty(path.join(slugDir, 'coalwash'));
+      if (heldPath(basePhys, ['projects', name], slugDir)) rmdirIfEmpty(slugDir);
     }
   } catch { /* fail-silent — cleanup is best-effort, never blocks a write */ }
 }
@@ -1298,15 +1453,25 @@ export function rootIsGone(root, anchors, statSyncFn = fs.statSync) {
   const roots = (Array.isArray(anchors) ? anchors : []).map(physicalOrNull).filter(Boolean);
   return containedIn(ancPhys, roots);
 }
+// 29pt fire 963, row 5: the state folder as a trusted root (resolved once) and the literal names below it, the same folder agStateBase and
+// the coal/coalwash/ path name; each state file is opened and deleted only inside that hand-joined folder.
+function stateFolderHeld(home) {
+  return STATE_NAMESPACE
+    ? { rootPhys: physicalOrNull(home), names: ['.gemini', 'coal', 'coalwash', 'ag'] }
+    : { rootPhys: physicalOrNull(claudeBaseDir(home)), names: ['coal', 'coalwash'] };
+}
 export function deadProjectStateFiles(home = os.homedir()) {
-  const dir = path.join(claudeBaseDir(home), 'coal', 'coalwash');
+  const dir = STATE_NAMESPACE ? agStateBase(home) : path.join(claudeBaseDir(home), 'coal', 'coalwash'); // the namespace's own folder: a CC sweep never lists an AG file, nor the reverse
+  const { rootPhys, names: heldNames } = stateFolderHeld(home);
   const out = [];
   const anchors = [home, os.tmpdir()];
   let names;
+  if (!heldPath(rootPhys, heldNames, dir)) return out; // row 5 (round 5): the state folder held before it is listed
   try { names = fs.readdirSync(dir); } catch { return out; }
   for (const name of names) {
     if (!STATE_FILE_RE.test(name)) continue;
     const file = path.join(dir, name);
+    if (!heldPath(rootPhys, heldNames, file)) continue; // row 5: a state folder swapped for a link after its listing is not read through
     let fd;
     try {
       // R15 (CodeQL #46/#49 js/file-system-race): the state file is OPENED first, through the room's openPlainFile (a link, a special file, a
@@ -1338,26 +1503,128 @@ export function deadProjectStateFiles(home = os.homedir()) {
 }
 // BOUND (Phoenix #3): a sweep is a readdir plus one small read and one stat per candidate, so it runs at most once per
 // DEAD_SWEEP_EVERY_MS per project -- the stamp rides the state record saveState already holds (zero extra reads on the
-// ordinary write). Version-STABLE bookkeeping, no field's semantics change, so no STATE_SCHEMA bump.
+// ordinary write). Two projects alternating on one slug re-run it at each flip: the stamp lives in the record the other project
+// treats as absent (loadState). Version-STABLE bookkeeping, no field's semantics change, so no STATE_SCHEMA bump.
 const DEAD_SWEEP_EVERY_MS = 24 * 60 * 60 * 1000;
 function sweepDeadProjectStates(home, projectRoot) {
   __testHooks.deadStateSweepCalls++;
   try {
-    const base = claudeBaseDir(home);
+    const { rootPhys, names: heldNames } = stateFolderHeld(home);
     const mine = `state-${ccProjectSlug(projectRoot)}.json`;
     for (const c of deadProjectStateFiles(home)) {
       if (c.name === mine) continue;                       // never the project being written
-      if (!containedNewPath(c.file, base)) continue;       // realpath-and-contain before ANY rm (junction escape)
+      if (!heldPath(rootPhys, heldNames, c.file)) continue; // row 5: held to the state folder itself before ANY rm (junction escape)
       try { fs.rmSync(c.file, { force: true }); } catch { /* best-effort */ }
     }
   } catch { /* fail-silent -- cleanup is best-effort, never blocks a write */ }
 }
 
-function saveState(proj, projectRoot, home) {
+// T-29LD-2: a load-edit-save made from the CLI (restore, return-leave, dig-gauge) while a hook may save the same file. No lock is
+// shared with the hooks' writers, so the save re-loads the file and writes only what THIS call changed, each field only while it
+// still holds the value this call loaded: a field another writer saved meanwhile keeps that writer's value, and every field this
+// call did not touch is the fresh one. The window left is the re-load to the rename, inside saveState (a stated limit).
+// F880-1: the merge base is only a record this project OWNS, read again at save time from either state path (the same two reads
+// loadState makes). loadState answers {} for a failed read (an open error, a transient EBUSY) and for a record another project
+// wrote; merging onto that would keep this call's few fields and drop every other one. With no owned record read and both paths
+// absent or holding no owned record, save what this call loaded, whole (T-WHOLESAVE: never when a path could not be read).
+// Lab F1 (cw-lab-1198): the re-read is of the SAME file the load read (`from`), never the other path: a stale fallback copy beside a
+// main file that failed its re-read would read every field it lacks as another writer's change. Returns { saved, notApplied }: the
+// fields this call changed that another writer changed meanwhile (theirs stands, so this call's change is not applied).
+// T-HOMEMOVE: the OTHER state path is read too, and taken only when its revision counter is higher than every counter the load read
+// (a hook that moved the state's home to the main file mid-edit saved a raised counter there). A stale copy, or one with no counter,
+// at the other path never qualifies, so lab F1 stands. A path that could not be read (T-WHOLESAVE): nothing is saved, saved: false.
+// Row 13 is closed by the counter (F2): a save that follows another raises past its counter, so two ordered saves never tie; two
+// saves made from the same read carry the same counter, are concurrent, and the main file wins the tie.
+// T-RISESKIP: a load that found no owned record (from null: a failed read, a later-whole file) computed its edit on an empty base,
+// so its edit is replayed with `step` onto the record found at save time; `step` returns false when it cannot apply there.
+function saveChangedFields(projectRoot, home, from, before, after, step, fbUnreadAtLoad = false) {
+  // A load that found no owned record read the main file first and found nothing there, so the re-read is of the main file: a
+  // record that is whole again there (a lock released, a rename done) is merged onto, never overwritten with the empty load.
+  const pm = statePath(projectRoot, home);
+  const own = from || pm;
+  const out = {}; // M3a: saveState sets out.reconciled = false when its rename landed but the fallback changed after the compare
+  const done = (saved, notApplied) => ({ saved, notApplied, reconciled: out.reconciled !== false });
+  const same = (a, b) => path.resolve(a) === path.resolve(b);
+  const other = same(own, pm) ? stateFallbackPath(projectRoot, home) : pm;
+  const A = readStateAt(own, projectRoot);
+  const O = same(other, own) ? { kind: 'absent' } : readStateAt(other, projectRoot);
+  // T-WHOLESAVE (F899-1, t363 #4): the save writes the main file, so a main file this call could not read is never written over.
+  if ((same(own, pm) ? A : O).kind === 'unreadable') return { saved: false, notApplied: [] };
+  let owned = A.kind === 'owned' ? A.rec : null;
+  if (O.kind === 'owned') {
+    // t363 #14: a load that found no owned record takes any owned record now readable, whatever its counter (`own` is the main file
+    // here, so the fallback only on a higher counter: newer first, the main file on a tie or a missing counter).
+    // F915-1: the fallback is never taken over a main record marked `fallbackUnread`, nor when the load could not read it (its
+    // counter was never seen, so a higher one says nothing about being newer): the main file wins on that doubt.
+    const fbDoubt = !same(other, pm) && ((owned && owned.fallbackUnread === true) || fbUnreadAtLoad === true);
+    if (from === null) { if (!owned || (fallbackNewer(O.rec, owned) && !fbDoubt)) owned = O.rec; }
+    else {
+      // A load that found one takes the other path only when a save wrote it since the load: it carries a counter higher than
+      // every counter the load read (`before` holds the highest), so a stale copy never qualifies (lab F1); against the record
+      // re-read at `own`, the main side wins a tie or a missing counter (F2), the fallback side only on a higher counter.
+      const r = revOf(O.rec);
+      const sinceLoad = r !== null && (revOf(before) === null || r > revOf(before));
+      const ownBeats = owned !== null && (same(other, pm) ? fallbackNewer(owned, O.rec) : !fallbackNewer(O.rec, owned));
+      if (sinceLoad && !ownBeats && !fbDoubt) owned = O.rec;
+    }
+  }
+  if (!owned) {
+    // No owned record at either path: write the loaded state only where neither path failed to read (absent or foreign); a path
+    // that could not be read may hold the record this call never saw, so nothing is written and the edit says so.
+    if (A.kind === 'unreadable' || O.kind === 'unreadable') return { saved: false, notApplied: [] };
+    return done(saveState(after, projectRoot, home, out), []);
+  }
+  const fresh = migrateProjSchema(withRev(owned, maxRev(A.rec, O.rec, before))); // the save raises past every counter read
+  if (from === null && typeof step === 'function') {
+    const re = JSON.parse(JSON.stringify(fresh));
+    if (step(re) === false) return { saved: null, notApplied: [] }; // not applicable there, never a failed save (L887-1)
+    return done(saveState(re, projectRoot, home, out), []);
+  }
+  const notApplied = [];
+  for (const k of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    const was = JSON.stringify(before[k]);
+    if (JSON.stringify(after[k]) === was) continue; // not changed by this call: the fresh value stands
+    if (JSON.stringify(fresh[k]) !== was) { notApplied.push(k); continue; } // changed by another writer since this call's load: theirs stands
+    if (after[k] === undefined) delete fresh[k]; else fresh[k] = after[k];
+  }
+  return done(saveState(fresh, projectRoot, home, out), notApplied);
+}
+// The three CLI edits' answer: true only when the save landed AND every field the call changed was applied; `report.notApplied` names
+// the fields another writer kept (lab F1 (b)), so the CLI can say what was not applied instead of its success line.
+// L887-1: `report.saved` says whether the save landed (false: the state file could not be saved; absent: the edit never reached a
+// save, or its step could not apply), so the CLI says "(the rest was applied)" only when something was.
+function appliedResult(r, report) {
+  if (report && typeof report === 'object') {
+    report.notApplied = r.notApplied;
+    if (typeof r.saved === 'boolean') report.saved = r.saved;
+    if (r.reconciled === false) report.reconciled = false; // M3a: saved, but a state record beside it changed during the save
+  }
+  return r.saved === true && r.notApplied.length === 0;
+}
+
+// T76-2: does the fallback NAME still hold the entry saveState read? 'gone' (nothing there now), 'same' (the entry read, by dev+ino, or by
+// dev, size and mtime where the volume reports no inode id (E1 t401 #3: dev too, so a fallback on another volume is never reaped); or something that holds no record: a directory or special file), else 'changed':
+// written after the read (it was absent then), replaced, or an lstat that failed for any reason but ENOENT.
+function fallbackEntrySame(fb, FB) {
+  let st;
+  try { st = fs.lstatSync(fb, { bigint: true }); } catch (e) { return e && e.code === 'ENOENT' ? 'gone' : 'changed'; }
+  if (!st.isFile()) return 'same';
+  const id = FB && FB.ident;
+  if (!id) return 'changed';
+  if (id.ino !== '0' && st.ino !== 0n) return String(st.dev) === id.dev && String(st.ino) === id.ino ? 'same' : 'changed';
+  return String(st.dev) === id.dev && Number(st.size) === id.size && Number(st.mtimeMs) === Math.trunc(id.mtimeMs) ? 'same' : 'changed'; // a bigint stat's mtimeMs is whole milliseconds
+}
+// M3a / F928-1: `out`, when given, receives `reconciled: false` when the one rename onto main LANDED but the fallback changed after
+// the pre-rename compare (kept unread, main unmarked); the save then returns true, since the record is on disk. E1 t401 #2: what
+// follows is the next LOAD's choice: it keeps the record with the higher save counter (main on a tie, fallbackNewer) and drops the
+// other record's changes; no later save brings them back (merging two writers' records would re-open lab F1). With no `out` that
+// case still returns false (the hook callers, who read only the boolean, keep "the mark is missing, said").
+function saveState(proj, projectRoot, home, out = null) {
+  if (proj && typeof proj === 'object' && UNSAVABLE.has(proj)) return false; // T-RD-HOOKSTATE: never over a file the load could not read
   try {
     const p = statePath(projectRoot, home);
     fs.mkdirSync(path.dirname(p), { recursive: true }); // the coalwash/ subdir only — the slug dir must already exist (never-create guard)
-    // `projectRoot` is the stray-detector's key (above). Version-STABLE metadata,
+    // `projectRoot` is the stray-detector's key (above), and since loadState's identity check it is also the record's identity. Version-STABLE metadata,
     // no field's SEMANTICS change → no STATE_SCHEMA bump (this file's own rule).
     const base = (proj && typeof proj === 'object' && !Array.isArray(proj)) ? proj : {};
     // ONE-SHOT, not per-write (Phoenix #3). The stray sweep is a ONE-TIME migration
@@ -1370,14 +1637,34 @@ function saveState(proj, projectRoot, home) {
     // happened — an under-measurement, corrected here): the ONE-SHOT migration write
     // costs 9.4 ms @ N=21 · 14.5 ms @ N=100 · 107.6 ms @ N=1000. Steady state is flat
     // at ~3.2-3.5 ms regardless of N, which is the property that matters: only the
-    // single migration write pays, and only once per project. The flag is
+    // single migration write pays, and only once per project (two projects alternating on one slug pay it at each flip). The flag is
     // version-STABLE bookkeeping — no field's semantics
     // change, so no STATE_SCHEMA bump (this file's own rule).
     const alreadySwept = base.strayPruneDone === true;
     const nowMs = Date.now();
     const sinceSweep = nowMs - Number(base.deadStateSweepAt);
     const deadSweepDue = !(Number.isFinite(sinceSweep) && sinceSweep >= 0 && sinceSweep < DEAD_SWEEP_EVERY_MS); // CWK-157; a future stamp (clock skew) is "due"
-    const toWrite = { ...base, stateSchema: STATE_SCHEMA, projectRoot: path.resolve(projectRoot), strayPruneDone: true, ...(deadSweepDue ? { deadStateSweepAt: nowMs } : {}) };
+    // `saveRev` (F2): one above the highest counter the caller read (loadState and the CLI save hand it on the record), read to pick
+    // the newer of the two state paths. An additive field read by shape, no field's meaning changed: STATE_SCHEMA stays 1, and an
+    // older binary never reads it, only carries it through its own `...base` spread. `savedAt`, the clock stamp it replaces, was
+    // never released (born and dropped inside 1.19.9), so a dev-era copy is dropped here rather than carried.
+    // F915-1 (with T-REAPUNREAD, F906-1): the fallback is read before the write. One that exists and could not be read is never
+    // reaped (it may hold a record this save never saw) and the main record says so (`fallbackUnread: true`), so the load keeps the
+    // main file while it stands; one that could be read lends its counter, so this save outranks it even if the reap fails. A
+    // directory or special file there holds no record and is left to the reap's best effort, as before. Additive, read by shape:
+    // STATE_SCHEMA stays 1, and an older binary carries the field through its `...base` spread and never reads it.
+    const fb = stateFallbackPath(projectRoot, home);
+    const fbDistinct = path.resolve(p) !== path.resolve(fb);
+    const FB = fbDistinct ? readStateAt(fb, projectRoot) : { kind: 'absent' };
+    const fbUnread = FB.kind === 'unreadable' && FB.why !== 'directory' && FB.why !== 'not-regular';
+    const { savedAt: _clockStamp, fallbackUnread: _priorMark, ...kept } = base;
+    const r = maxRev(base, FB.kind === 'owned' ? FB.rec : null);
+    const saveRev = r === null ? 1 : Number.isSafeInteger(r + 1) ? r + 1 : r;
+    // F924-1: the `fallbackUnread` mark is decided BEFORE the one rename onto main, never by a second write after it (a second rename
+    // over main lost a record another writer saved there in between). The fallback is compared with what this save read just before the
+    // rename (fallbackEntrySame): one written or replaced since the read is kept and marked in this same record.
+    const fbChanged = fbDistinct && !fbUnread && fallbackEntrySame(fb, FB) === 'changed';
+    const toWrite = { ...kept, stateSchema: STATE_SCHEMA, projectRoot: path.resolve(projectRoot), strayPruneDone: true, saveRev, ...(fbUnread || fbChanged ? { fallbackUnread: true } : {}), ...(deadSweepDue ? { deadStateSweepAt: nowMs } : {}) };
     // U7: UNPREDICTABLE temp + O_EXCL, the same cure apply.mjs's writeDurable
     // carries (read its comment for the full reasoning; this module cannot import
     // it -- apply.mjs imports THIS one, so the dependency runs only one way). A
@@ -1387,8 +1674,8 @@ function saveState(proj, projectRoot, home) {
     // fsync is added here on purpose: this closes a security hole, it does not
     // change this path's durability posture.
     const tmp = `${p}.${crypto.randomBytes(12).toString('hex')}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(toWrite), { encoding: 'utf8', flag: 'wx' });
-    fs.renameSync(tmp, p);
+    writeOwnTemp(tmp, JSON.stringify(toWrite)); // fire 807 L806-5: a throwing write removes its temp
+    renameOwnTemp(tmp, p); // fire 813 L808-2: a refused rename removes its temp
     dropOldRootEntry(projectRoot, home); // no-old-version-leftover (the rc.2-era legacy file)
     // EXACTLY ONE LIVE HOME. loadState reads the slug-dir path then the coal/
     // fallback, so a fallback copy left behind after the home flips is not merely
@@ -1396,11 +1683,21 @@ function saveState(proj, projectRoot, home) {
     // cleanupPeriodDays) the read silently RESURRECTS it and the lean floor
     // reverts to a pre-flip value (blind wave R1 / TP-5). Reap our own old copy on
     // the write that moves home; same no-old-version-leftover mechanism as above.
-    const fb = stateFallbackPath(projectRoot, home);
-    if (path.resolve(p) !== path.resolve(fb)) { try { fs.rmSync(fb, { force: true }); } catch { /* best-effort */ } }
+    // T76-2: the reap acts on the NAME only while the name still holds what this save read (fallbackEntrySame). A fallback written
+    // after the read, or one the check cannot inspect, is kept. F924-1: main is renamed over ONCE. A fallback that changed before the
+    // rename is already marked in the record just written (fbChanged); one that changes after the pre-rename compare is kept without the
+    // mark (main is never written a second time) and the save returns false: the mark is missing, said, never silent. The load then
+    // picks between the two records by their counters.
+    let markMissing = false;
+    if (fbDistinct && !fbUnread && !fbChanged) {
+      const same = fallbackEntrySame(fb, FB);
+      if (same === 'same') { try { fs.rmSync(fb, { force: true }); } catch { /* best-effort: its counter is already outranked */ } }
+      else if (same === 'changed') markMissing = true;
+    }
     if (!alreadySwept) pruneStrayStateDirs(projectRoot, home);
     if (deadSweepDue) sweepDeadProjectStates(home, projectRoot); // CWK-157: after our own write, so a failed sweep never costs the write
-    return true;
+    if (markMissing && out && typeof out === 'object') { out.reconciled = false; return true; }
+    return !markMissing;
   } catch {
     return false;
   }
@@ -1648,6 +1945,198 @@ export function recordVerdict(home, projectRoot, verdict, now = Date.now(), { sc
   return saveState(proj, projectRoot, home);
 }
 
+// 29fd (fire 694): a committed wash records its POST-WASH reading. Without it the
+// next Stop compares the disk against the pre-wash bytes, so a copy of the
+// pre-wash file brought back from outside (sync client, backup) shows delta 0,
+// and the OBESE watermark still holds the pre-wash fat, so nothing re-arms.
+// Called only from applyPlan's commit (apply.mjs): the Stop continuation a wash
+// runs in returns at stop_hook_active (conductor), so nothing else reads the
+// store after the cut. A rolled-back or torn run never reaches that commit and
+// records nothing. Any failure is a silent no-op (Phoenix #4).
+// 717 (BB-474): a RETURN is judged by the TEXT the last wash removed, counted per line, never by a whole-file hash. A line is
+// normalised before it is counted: trailing spaces, tabs and CR are dropped, and a line empty after that is ignored (blank
+// lines carry no removed text). The key is the first 16 hex of sha1 of the normalised line.
+export const REMOVED_LINE_CAP = 1000; // BOUND: distinct removed-line keys kept per washed file; the rest (in key order) are not tracked
+function lineKey(line) { return crypto.createHash("sha1").update(line).digest("hex").slice(0, 16); }
+export function lineCounts(text) {
+  const s = Buffer.isBuffer(text) ? text.toString("utf8") : String(text);
+  const counts = new Map();
+  for (const raw of s.split("\n")) {
+    const line = raw.replace(/[ \t\r]+$/, "");
+    if (!line) continue;
+    const k = lineKey(line);
+    counts.set(k, (counts.get(k) || 0) + 1);
+  }
+  return counts;
+}
+// 717: the removed text of one washed file: each key whose count the wash LOWERED, mapped to its post-wash count. A return is
+// a count above that value: the removed occurrence itself is back.
+// 720 (F718-2): returns the kept keys and how many removed keys went untracked past the cap. The untracked count is recorded
+// beside the keys (postWash.untracked), never inside the key space.
+function removedKeys(preCounts, postCounts) {
+  const out = {};
+  const all = [...preCounts.keys()].filter((k) => preCounts.get(k) > (postCounts.get(k) || 0)).sort();
+  for (const k of all.slice(0, REMOVED_LINE_CAP)) out[k] = postCounts.get(k) || 0;
+  return { keys: out, untracked: Math.max(0, all.length - REMOVED_LINE_CAP) };
+}
+// 711/717: THE ONE RETURN CHECK, read-only. The conductor's Stop runs it once, before any delivery that could run a pass. The
+// arms only arm a crossing; deciding whether a return happened is this check's, and no arm drops the episode. Growth that
+// brings none of the removed text back is not a return.
+export function returnMatches(proj) {
+  const removed = (proj && proj.postWash && proj.postWash.removed && typeof proj.postWash.removed === "object") ? proj.postWash.removed : {};
+  for (const file of Object.keys(removed)) {
+    let cur;
+    try { cur = lineCounts(fs.readFileSync(file)); } catch { continue; }
+    const want = removed[file];
+    for (const k of Object.keys(want)) if ((cur.get(k) || 0) > Number(want[k])) return true;
+  }
+  return false;
+}
+// 711: a return that finds no crossing pending is armed here, so the Stop delivery is the same path as any crossing. Only an
+// OBESE or FULL band can deliver a pass or an ask; a LEAN store arms nothing and stays silent.
+export function armReturn(home, projectRoot, now = Date.now(), session) {
+  try {
+    const proj = loadState(projectRoot, home);
+    const band = proj.lastVerdict && proj.lastVerdict.band;
+    if (band !== 'OBESE' && band !== 'FULL') return false;
+    proj.lastCrossing = session !== undefined ? { band, at: now, consumed: false, session } : { band, at: now, consumed: false };
+    return saveState(proj, projectRoot, home);
+  } catch { return false; }
+}
+// 711: the delivery asked (or said) once; the mark stays until growth or a new wash clears it.
+// 719 row 9: the mark is the episode's record of an ask; the session stamp paces the re-ask. An unanswered ask is asked again at the next session's look.
+export function returnAskedThisSession(projectRoot, home, session) {
+  try {
+    const proj = loadState(projectRoot, home);
+    return proj.returnAsk === true && proj.returnAskedSession === (session ?? null);
+  } catch { return false; }
+}
+export function markReturnAsked(home, projectRoot, session) {
+  try {
+    const proj = loadState(projectRoot, home);
+    proj.returnAsk = true;
+    proj.returnAskedSession = session ?? null;
+    return saveState(proj, projectRoot, home);
+  } catch { return false; }
+}
+// 709 (ruling 2): an unattended return's line is said once per session. The stamp is one field in project state; no schema bump.
+export function returnSaidThisSession(home, projectRoot, session) {
+  try { return loadState(projectRoot, home).returnSaidSession === (session ?? null); } catch { return false; }
+}
+export function markReturnSaid(home, projectRoot, session) {
+  try {
+    const proj = loadState(projectRoot, home);
+    proj.returnSaidSession = session ?? null;
+    return saveState(proj, projectRoot, home);
+  } catch { return false; }
+}
+export function recordPostWash(home, projectRoot, preCounts = {}) {
+  try {
+    const proj = loadState(projectRoot, home);
+    const lv = (proj.lastVerdict && typeof proj.lastVerdict === 'object') ? proj.lastVerdict : null;
+    const paths = lv && Array.isArray(lv.alwaysLoadedPaths) ? lv.alwaysLoadedPaths : null;
+    const preBytes = lv ? Number(lv.alwaysLoadedBytes) : NaN;
+    if (!paths || !paths.length || !Number.isFinite(preBytes)) return false;
+    const postBytes = statOnlyFootprintBytes(paths);
+    lv.alwaysLoadedBytes = Math.round(postBytes);
+    // The watermark only ever LOWERS here (a wash removes text); a rise is never recorded.
+    const hasWatermark = proj.lastObeseFat != null && Number.isFinite(Number(proj.lastObeseFat));
+    if (hasWatermark) {
+      const removedBytes = Math.max(0, preBytes - postBytes);
+      const cutTokens = tokensEstFromBytes(removedBytes);
+      proj.lastObeseFat = Math.max(0, Math.round(Number(proj.lastObeseFat) - cutTokens));
+    }
+    // 717: the episode this commit made. The removed text of each washed file is what a later look must find back for a RETURN.
+    const removed = {};
+    const untracked = {};
+    for (const p of Object.keys(preCounts)) {
+      let post;
+      try { post = lineCounts(fs.readFileSync(p)); } catch { post = new Map(); } // a file the wash deleted left no text behind
+      const { keys, untracked: n } = removedKeys(preCounts[p], post);
+      if (Object.keys(keys).length) removed[path.resolve(p)] = keys;
+      if (n > 0) untracked[path.resolve(p)] = n;
+    }
+    // 720 (F718-2): the untracked count per file, beside the keys; present only where the cap was hit.
+    proj.postWash = Object.keys(untracked).length ? { at: Date.now(), removed, untracked } : { at: Date.now(), removed };
+    delete proj.returnAsk; // a new wash replaces any pending return
+    return saveState(proj, projectRoot, home);
+  } catch { return false; }
+}
+
+// 29fd fire 696 (F695-1): RE-TIER rolls back AFTER applyPlan commits, and that
+// rollback puts back the FILES only. RE-TIER reads these two fields before the
+// commit and restores them on its own rollback branches; a robbed run that
+// committed keeps its reading, because its store did change. Fail-silent.
+export function postWashSnapshot(home, projectRoot) {
+  try {
+    const proj = loadState(projectRoot, home);
+    return { lastObeseFat: proj.lastObeseFat ?? null, alwaysLoadedBytes: proj.lastVerdict ? (proj.lastVerdict.alwaysLoadedBytes ?? null) : null, postWash: proj.postWash ?? null, returnAsk: proj.returnAsk ?? null };
+  } catch { return null; }
+}
+export function restorePostWashSnapshot(home, projectRoot, snap) {
+  try {
+    if (!snap) return false;
+    const proj = loadState(projectRoot, home);
+    if (snap.lastObeseFat == null) delete proj.lastObeseFat; else proj.lastObeseFat = snap.lastObeseFat;
+    if (snap.postWash == null) delete proj.postWash; else proj.postWash = snap.postWash;
+    if (snap.returnAsk == null) delete proj.returnAsk; else proj.returnAsk = snap.returnAsk;
+    if (snap.alwaysLoadedBytes != null && proj.lastVerdict && typeof proj.lastVerdict === "object") proj.lastVerdict.alwaysLoadedBytes = snap.alwaysLoadedBytes;
+    return saveState(proj, projectRoot, home);
+  } catch { return false; }
+}
+// 699 (BB-469): "leave it" answered for a pending return. The current fat becomes the plateau, the crossing is consumed, and the return and wash marks clear: the next look is silent, and growth past +500 re-arms as today.
+export function answerReturnLeave(home, projectRoot, report) {
+  try {
+    const { proj, from, fbUnreadAtLoad } = loadStateFrom(projectRoot, home);
+    const before = JSON.parse(JSON.stringify(proj));
+    const step = (p) => {
+      const fat = p.lastVerdict ? Number(p.lastVerdict.fatTokens) : NaN;
+      if (!Number.isFinite(fat)) return false; // 702 (F700-3): change nothing without a finite fat
+      p.lastObeseFat = Math.round(fat);
+      if (p.lastCrossing && typeof p.lastCrossing === "object") p.lastCrossing = { ...p.lastCrossing, consumed: true };
+      delete p.returnAsk;
+      delete p.postWash;
+      return true;
+    };
+    if (!step(proj)) return false;
+    return appliedResult(saveChangedFields(projectRoot, home, from, before, proj, step, fbUnreadAtLoad), report); // T-29LD-2, lab F1, T-RISESKIP
+  } catch { return false; }
+}
+// 29fd (fire 694): the bin door (cli.mjs restore) hands an item's bytes back for
+// the user to write. Those bytes are text the wash removed coming home, so the
+// OBESE watermark rises by the same amount: the restore returns to an
+// acknowledged plateau and does not re-arm the nudge. Fail-silent like recordPostWash.
+export function acknowledgeRestore(home, projectRoot, bytes, original = null, report) {
+  try {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n <= 0) return false;
+    const { proj, from, fbUnreadAtLoad } = loadStateFrom(projectRoot, home);
+    const before = JSON.parse(JSON.stringify(proj));
+    const step = (p) => {
+      // 711 (F703-1): the bin door hands back the wash's own text, so the restored file leaves the episode. An episode with no
+      // washed file left is closed, so later growth is never read as a return.
+      if (p.postWash && p.postWash.removed && original) {
+        const want = path.resolve(String(original));
+        const rem = {};
+        for (const k of Object.keys(p.postWash.removed)) if (path.resolve(k) !== want) rem[k] = p.postWash.removed[k];
+        const unt = {};
+        for (const k of Object.keys(p.postWash.untracked || {})) if (path.resolve(k) !== want) unt[k] = p.postWash.untracked[k];
+        if (Object.keys(rem).length) {
+          const next = { ...p.postWash, removed: rem };
+          if (Object.keys(unt).length) next.untracked = unt; else delete next.untracked;
+          p.postWash = next;
+        } else { delete p.postWash; delete p.returnAsk; }
+      }
+      if (p.lastObeseFat != null && Number.isFinite(Number(p.lastObeseFat))) {
+        p.lastObeseFat = Math.round(Number(p.lastObeseFat) + tokensEstFromBytes(n));
+      }
+      return true;
+    };
+    step(proj);
+    return appliedResult(saveChangedFields(projectRoot, home, from, before, proj, step, fbUnreadAtLoad), report); // T-29LD-2, lab F1, T-RISESKIP
+  } catch { return false; }
+}
+
 // 0d/0f (MEMORY.md "AUTHORITATIVE 3-FLOW" — supersedes 0e "THE OBESE LOOP"):
 // mark that a mechanical Quick pass was auto-triggered this episode — from
 // EITHER the OBESE auto-Quick directive (queue 0d) or a FULL force-run
@@ -1680,12 +2169,14 @@ export function markQuickTried(home, projectRoot, now = Date.now()) {
 // CLEAR dig writes nothing at all.
 export function armDigGauge(home, projectRoot, session, now = Date.now()) {
   if (session == null) return { surface: true };
-  const proj = loadState(projectRoot, home);
+  const { proj, from, fbUnreadAtLoad } = loadStateFrom(projectRoot, home);
   if (proj.digGaugeSession === session) return { surface: false }; // already surfaced this session
-  proj.digGaugeSession = session;
-  proj.digGaugeAt = now;
-  saveState(proj, projectRoot, home);
-  return { surface: true };
+  const before = JSON.parse(JSON.stringify(proj));
+  const step = (p) => { p.digGaugeSession = session; p.digGaugeAt = now; return true; };
+  step(proj);
+  // lab F1 (b): `applied` false when the once-per-session mark was not saved, so the CLI can say the offer may show again.
+  const r = saveChangedFields(projectRoot, home, from, before, proj, step, fbUnreadAtLoad); // T-29LD-2, T-RISESKIP
+  return { surface: true, applied: r.saved === true && r.notApplied.length === 0, notApplied: r.notApplied, reconciled: r.reconciled !== false };
 }
 
 // CWK-081 (1) — THE EPISODE'S FULL-TIER PASS, recorded. The externalize advisory
@@ -1804,7 +2295,7 @@ export const BAND_RANK = { LEAN: 0, OBESE: 1, FULL: 2 };
 // After that force is CONSUMED and the store is STILL over, two branches take
 // over, sequenced ENTIRELY by the consumed crossing's shape (no extra state):
 //   • ASK — the consumed crossing is PLAIN (`!escalation`): a force just ran →
-//     arm the wizard escalation (`escalation:true`), the ONE ask site (0f).
+//     arm the wizard escalation (`escalation:true`), one of two ask sites (0f; the return ask is the other).
 //   • FORCE-on-growth — the consumed crossing is an ESCALATION (an ask already
 //     fired) and fat GREW past `lastEscalationFat`: arm a fresh PLAIN crossing
 //     so the FREE Quick force re-runs on the new lump FIRST; the ask follows
@@ -1812,7 +2303,7 @@ export const BAND_RANK = { LEAN: 0, OBESE: 1, FULL: 2 };
 //     mechanical fat the free code sweeps at ~0 token — never ask the agent to
 //     judge fat the sweep could have cut. Growth-gated (never a plateau
 //     re-nag; "ask frequency tracks fat-growth rate, never a clock"). OBESE is
-//     UNTOUCHED (0f/0d: auto-Quick-silent, never asks, at any fat).
+//     UNTOUCHED (0f/0d: auto-Quick-silent, never asks at any fat; a return is the one exception, asked by the return branch).
 export function recordCrossing(home, projectRoot, newBand, prevBand, now = Date.now(), opts = {}) {
   // `session` (rc.2): the CURRENT session id (opts.session; the conductor
   // passes input.session_id). Recorded ON the crossing so a re-arm can tell a
@@ -1844,6 +2335,7 @@ export function recordCrossing(home, projectRoot, newBand, prevBand, now = Date.
     delete proj.externalizeSession;
     delete proj.externalizeAt;
   } else if ((BAND_RANK[newBand] ?? 0) > (BAND_RANK[prevBand] ?? 0)) {
+    delete proj.returnAsk; // 711: a new arm clears a standing mark; the one return check runs at the Stop delivery
     proj.lastCrossing = withSession({ band: newBand, at: now, consumed: false });
     // OBESE RE-LOOP watermark (see the branch at the end): stamp the fat level
     // this sweep was armed at, so the re-arm below needs GENUINE new inflow and
@@ -1851,7 +2343,7 @@ export function recordCrossing(home, projectRoot, newBand, prevBand, now = Date.
     // never on the crossing OBJECT — the crossing shape is pinned by tests.
     if (newBand === 'OBESE') proj.lastObeseFat = fatTokens;
   } else if (
-    // ASK (the wizard escalation, 0f's SOLE ask site): a PLAIN force was JUST
+    // ASK (the wizard escalation, one of 0f's two ask sites): a PLAIN force was JUST
     // consumed (case-b Quick ran this episode → quickTried set) and the store is
     // STILL over → ask the wizard. Keyed on the consumed crossing being PLAIN
     // (`!escalation`): this fires EXACTLY ONCE after a force, because the
@@ -1868,6 +2360,7 @@ export function recordCrossing(home, projectRoot, newBand, prevBand, now = Date.
     proj.lastCrossing && proj.lastCrossing.consumed === true && !proj.lastCrossing.escalation &&
     fatTokens > (proj.lastEscalationFat ?? -1)
   ) {
+    delete proj.returnAsk; // 711: a new arm clears a standing mark; the one return check runs at the Stop delivery
     proj.lastCrossing = withSession({ band: newBand, at: now, consumed: false, escalation: true });
     proj.lastEscalationFat = fatTokens;
   } else if (
@@ -1905,6 +2398,7 @@ export function recordCrossing(home, projectRoot, newBand, prevBand, now = Date.
     fatTokens > (proj.lastEscalationFat ?? -1) &&
     (quickTried || proj.lastCrossing.session !== session)
   ) {
+    delete proj.returnAsk; // 711: a new arm clears a standing mark; the one return check runs at the Stop delivery
     proj.lastCrossing = withSession({ band: newBand, at: now, consumed: false });
   } else if (
     // OBESE RE-LOOP on new fat inflow (USER 2026-07-25). BEFORE: OBESE armed
@@ -1940,6 +2434,7 @@ export function recordCrossing(home, projectRoot, newBand, prevBand, now = Date.
   ) {
     proj.lastCrossing = withSession({ band: newBand, at: now, consumed: false });
     proj.lastObeseFat = fatTokens;
+    delete proj.returnAsk; // 711: a new arm clears a standing mark; the one return check runs at the Stop delivery
   }
   return saveState(proj, projectRoot, home);
 }

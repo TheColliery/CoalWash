@@ -7,6 +7,7 @@ on:
       # CodeQL analyzes js/ts AND the workflow files (the actions language) — markdown still needs no security scan, so skip ALL docs (a doc-only commit doesn't run CodeQL). Shipped SKILL.md/commands consistency is ci.yml's job (verify dist-sync), not CodeQL's.
       - '**.md'
       - 'LICENSE'
+      - 'NOTICE'
   # NO paths-ignore here (CWK-120 finding #1): the ruleset `dependabot-auto-merge-gate` requires BOTH `all-green`
   # (ci.yml) AND `analyze (javascript)` (this job) on every PR into main, so a filter on this trigger leaves the
   # same Pending-forever check on this half of the gate. `push` keeps its filter: no PR merge is gated on a
@@ -42,8 +43,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: github/codeql-action/init@2892aa5e19bbd11bc0cff5427e3b750a04d9e3c2 # v4
+      - uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4
         with:
           languages: javascript-typescript, actions
           queries: security-and-quality
-      - uses: github/codeql-action/analyze@2892aa5e19bbd11bc0cff5427e3b750a04d9e3c2 # v4
+      - uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066 # v4

@@ -81,7 +81,9 @@ import { fileURLToPath } from 'node:url';
 import { CONFIG_SCHEMA, RETIRED_KEYS, validateValue, validateConfig } from './lib/config-schema.mjs';
 import { parseJsonc } from './lib/jsonc.mjs';
 import { projectConfigPath, projectConfigCandidates, globalConfigPath, loadMergedConfig, findProjectRoot, repoReadOutcome, MAX_CONFIG_BYTES, GLOBAL_ONLY_KEYS, PROJECT_BOUNDED_KEYS } from './lib/config-load.mjs';
-import { writeRepoFile, RepoWriteRefused } from './lib/repo-fs.mjs';
+import { plainShellArg } from './lib/ask.mjs';
+import { writeRepoFile, RepoWriteRefused, readOnlyRefusal } from './lib/repo-fs.mjs';
+import { escapeRawControls } from './lib/receipt.mjs';
 
 // Prototype-pollution guard. `parseJsonc` already drops these at PARSE (so a
 // poisoned file on disk cannot reach us), and the flag map is built from the
@@ -337,7 +339,8 @@ function main() {
   // when one exists, else the first-write home above. `projectConfigPath`
   // already returns candidate[0] on a miss, so "exists" is the discriminator.
   const cfgPath = found;
-  const writePath = isGlobal ? found : (fs.existsSync(found) ? found : firstWriteTarget(process.cwd()));
+  // T-29LD-4: the write target is decided below, from the read's own outcome, never from an existence check made before it.
+  let writePath = found;
 
   let cfg = {};
   let hadComments = false;
@@ -362,6 +365,10 @@ function main() {
   } else {
     readErr = { code: got.why === 'absent' ? 'ENOENT' : (got.code || got.why) };
   }
+  // T-29LD-4: a read that found a file writes back to that file; a read that found none writes the first-write home, and the
+  // write re-checks below that no config appeared meanwhile at either name.
+  const readFoundNone = !isGlobal && got.why === 'absent';
+  if (readFoundNone) writePath = firstWriteTarget(process.cwd());
   // F-R32-2: AN EMPTY CATCH HERE MADE AN UNREADABLE FILE INDISTINGUISHABLE FROM
   // AN ABSENT ONE, and the difference is the user's whole config. On an
   // EPERM/EACCES read of a file that IS there, `raw` stayed null, `cfg` stayed
@@ -386,7 +393,7 @@ function main() {
   // state where those two can disagree is REMOVED — a failed read never reaches
   // the write at all.
   if (readErr && readErr.code !== 'ENOENT' && readErr.code !== 'ENOTDIR') {
-    console.error(`Error: ${cfgPath} exists but could not be read (${readErr.code || 'UNKNOWN'}). Nothing was written — an unreadable config is not an absent one, and rebuilding it from defaults would destroy every key it holds.`);
+    console.error(`Error: ${escapeRawControls(String(cfgPath))} exists but could not be read (${readErr.code || 'UNKNOWN'}). Nothing was written — an unreadable config is not an absent one, and rebuilding it from defaults would destroy every key it holds.`);
     process.exitCode = 1;
     return;
   }
@@ -404,13 +411,13 @@ function main() {
       // write there, and this tool's whole contract below is "invalid input
       // changes nothing on disk". So: report, leave the file byte-identical,
       // exit non-zero.
-      console.error(`Error: ${cfgPath} is not valid JSON/JSONC (${e.message}). Nothing was written — fix or remove the file and re-run.`);
+      console.error(`Error: ${escapeRawControls(String(cfgPath))} is not valid JSON/JSONC (${escapeRawControls(String(e.message))}). Nothing was written — fix or remove the file and re-run.`);
       process.exitCode = 1;
       return;
     }
   }
   if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
-    console.error(`Error: ${cfgPath} does not hold a JSON object. Nothing was written.`);
+    console.error(`Error: ${escapeRawControls(String(cfgPath))} does not hold a JSON object. Nothing was written.`);
     process.exitCode = 1;
     return;
   }
@@ -462,7 +469,7 @@ function main() {
   if (!errors.length) errors.push(...validateConfig(next));
 
   if (errors.length) {
-    for (const e of errors) console.error(`Error: ${e}`);
+    for (const e of errors) console.error(`Error: ${escapeRawControls(String(e))}`);
     console.error('Nothing was written.');
     process.exitCode = 1;
     return;
@@ -520,9 +527,23 @@ function main() {
   // the wrong-WHY class in this one dispatch (F-R32-1, this, and the return's
   // own wording), and the sharpest: the earlier one mis-described a mechanism
   // that fires, this one named one that cannot.
+  // T-29LD-4: when the read found no config, nothing may have appeared at the read's name or at the write's name since; a config
+  // that did would be read first (or be replaced). A name that cannot be looked at counts as present (fail closed).
+  const present = (p) => { try { fs.lstatSync(p); return true; } catch (e) { return !(e && e.code === 'ENOENT'); } };
+  if (readFoundNone) {
+    const appeared = [...new Set([cfgPath, writePath])].find(present);
+    if (appeared) {
+      console.error(`Error: a config appeared at ${escapeRawControls(String(appeared))} while configure ran. Nothing was written; re-run.`);
+      process.exitCode = 1;
+      return;
+    }
+  }
   try {
     if (isGlobal) {
-      // The user's own file, written as before (a dotfile manager's link is honoured).
+      // The user's own file, written as before (a dotfile manager's link is honoured). Z (T-RD-0444): a read-only file, or one that
+      // cannot be inspected, is refused by name before anything is written, never chmodded and never replaced.
+      const ro = readOnlyRefusal(writePath);
+      if (ro) throw ro;
       fs.mkdirSync(path.dirname(writePath), { recursive: true });
       fs.writeFileSync(writePath, JSON.stringify(next, null, 2) + '\n', 'utf8');
     } else {
@@ -530,11 +551,34 @@ function main() {
       writeRepoFile(writePath, JSON.stringify(next, null, 2) + '\n', projectRoot);
     }
   } catch (e) {
-    if (e instanceof RepoWriteRefused) {
-      console.error(`[refused] ${writePath}: ${e.message} -- nothing was written. Replace it with a regular file inside the project (or remove it) and re-run.`);
+    if (e instanceof RepoWriteRefused && e.folder) {
+      // A folder on the way was refused, not the config file: name the folder, with advice true for its kind (INSPECT 83
+      // L83-1, RE-INSPECT 86 R86-1). The kind comes from the refusal itself, never from the message text.
+      const f = e.folder;
+      const advice = {
+        io: `Check that ${f} can be made and read (the permissions on it and on the folder above it, or another program holding it) and re-run.`,
+        vanished: `${f} was gone right after it was made; re-run, and if it happens again, check what else is writing in that folder.`,
+        outside: `${f} leads outside the project: make it a real folder inside the project (or remove it) and re-run.`,
+        escape: `${f} is outside the project; run configure.mjs from inside the project whose config it should change.`,
+      }[e.kind] || `Replace the link or file at ${f} with a real folder (or remove it) and re-run.`;
+      console.error(`[refused] ${escapeRawControls(String(writePath))}: ${escapeRawControls(String(e.message))} -- nothing was written. ${escapeRawControls(String(advice))}`);
+    } else if (e instanceof RepoWriteRefused) {
+      // Z (T-RD-0444): the target FILE's own refusal carries file advice true for its kind (the 29mm form's F1)
+      const advice = {
+        'read-only': 'Make the file writable if you mean to change it, then re-run.',
+        inspect: 'Check that the file can be inspected (its permissions, or another program holding it) and re-run.',
+      }[e.kind] || 'Replace it with a regular file inside the project (or remove it) and re-run.';
+      console.error(`[refused] ${escapeRawControls(String(writePath))}: ${escapeRawControls(String(e.message))} -- nothing was written. ${advice}`);
     } else {
-      console.error(`Error: Failed to write to config file: ${e.message}`);
+      console.error(`Error: Failed to write to config file: ${escapeRawControls(String(e.message))}`);
     }
+    process.exitCode = 1;
+    return;
+  }
+  // T-29LD-4: the window the check above cannot close: a config that appeared at the read's name during the write is read first,
+  // so the setting just written is not the one any reader sees. Say so; never report success over it.
+  if (readFoundNone && cfgPath !== writePath && present(cfgPath)) {
+    console.error(`Error: a config appeared at ${escapeRawControls(String(cfgPath))} while configure wrote ${escapeRawControls(String(writePath))}. The loader reads ${escapeRawControls(String(cfgPath))} first, so the setting was not applied; re-run.`);
     process.exitCode = 1;
     return;
   }
@@ -571,13 +615,13 @@ function main() {
       // Degrade to a NAMED unknown, never to silence and never to a false
       // success: the write happened, and we simply cannot say which values a
       // reader will honour.
-      console.warn(`Note: the file was written, but the merged config could not be re-read to check which values will actually be honoured (${e.message}).`);
+      console.warn(`Note: the file was written, but the merged config could not be re-read to check which values will actually be honoured (${escapeRawControls(String(e.message))}).`);
     }
 
     if (clamped.length) {
-      console.log(`Wrote ${writePath} — but see the warning below.`);
+      console.log(`Wrote ${escapeRawControls(String(writePath))} — but see the warning below.`);
     } else {
-      console.log(`Successfully updated configuration in: ${writePath}`);
+      console.log(`Successfully updated configuration in: ${escapeRawControls(String(writePath))}`);
     }
     console.log(JSON.stringify(next, null, 2));
     for (const c of clamped) {
@@ -594,7 +638,9 @@ function main() {
           ? '  A project config may only bring the cold boundary earlier (at or below your own purgeAfterDays; 0, "never cold", counts as the highest), whether or not estate.deleteCold is true in your own config,'
           : c.key === 'estate.compressAfterDays'
             ? '  A project config may only keep sessions active longer (at or above your own compressAfterDays), whether or not estate.deleteCold is true in your own config,'
-            : '  A project config may only LOWER a work limit, with a number the schema accepts,');
+            : c.key === 'estate.maxGenerations'
+              ? '  A project config may only LOWER how many earlier copies a session keeps (at or below your own estate.maxGenerations),'
+              : '  A project config may only LOWER a work limit, with a number the schema accepts,');
         console.warn('  because a cloned repo ships a project config and it must not be able to widen what an estate run archives and removes.');
       } else {
         console.warn('  A consent-bearing key merges SAFER-VALUE-WINS (hooks-safety.md §9): a project');
@@ -602,7 +648,10 @@ function main() {
         console.warn('  config and its bytes are indistinguishable from yours.');
       }
       console.warn(`  To make this take effect, set it on the GLOBAL layer instead:`);
-      console.warn(`      node scripts/configure.mjs --global --${c.key} ${typeof c.wrote === 'string' ? c.wrote : JSON.stringify(c.wrote)}`);
+      // The hint is meant to be copied into a shell, so the value prints only when a shell reads it as one plain word (ask.mjs plainShellArg).
+      const rawValue = typeof c.wrote === 'string' ? c.wrote : JSON.stringify(c.wrote);
+      const hintValue = plainShellArg(String(rawValue)) ? `"${rawValue}"` : '<the value above>';
+      console.warn(`      node scripts/configure.mjs --global --${escapeRawControls(String(c.key))} ${hintValue}`);
     }
   }
 }

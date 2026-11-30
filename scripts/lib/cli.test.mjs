@@ -10,10 +10,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gauge, gaugeLine, measureOnly } from './cli.mjs';
-import { FAT_BIN_NAME, STORE_OLD_NAME, recordBinItem } from './tailings.mjs';
+import { FAT_BIN_NAME, STORE_OLD_NAME, recordBinItem, listBin } from './tailings.mjs';
 import { snapshotOnFirstWrite } from './writeguard.mjs';
+import { stateFallbackPath, loadState } from './caliper.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.join(here, 'cli.mjs');
@@ -97,6 +98,274 @@ test('0p writeguard-restore via CLI: a snapshot that IS listed but fails integri
     assert.strictEqual(r.stdout, '', 'no content -- unverified bytes are never served');
     assert.ok(r.stderr.includes('FAILED integrity verification'), r.stderr);
     assert.ok(!r.stderr.includes('not found'), `must NOT say "not found" for a snapshot that IS listed: ${r.stderr}`);
+  } finally { clean(home, proj); }
+});
+
+// The restore CLI writes the file itself, with wx (create only, follows no link), and only after the bytes verified.
+test('writeguard-restore --out: writes the verified original to the named new file, byte-exact', () => {
+  const { home, proj } = sandbox();
+  try {
+    const gov = path.join(proj, 'MEMORY.md');
+    const orig = '# Memory\n\n[link](https://x.com) v1.0.0 — the original bytes.\n';
+    fs.writeFileSync(gov, orig, 'utf8');
+    const snap = snapshotOnFirstWrite(proj, 'sess', gov, { home });
+    const out = path.join(proj, 'MEMORY.md.restored');
+    const r = run(proj, home, ['writeguard-restore', path.basename(snap), '--out', out]);
+    assert.strictEqual(r.status, 0, r.stderr);
+    assert.strictEqual(r.stdout, '', 'nothing on stdout when --out names the file');
+    assert.ok(fs.existsSync(out), 'the destination appears: ' + r.stderr);
+    assert.strictEqual(fs.readFileSync(out, 'utf8'), orig, 'the file holds the byte-exact original');
+    assert.ok(r.stderr.includes(out), 'the success line names the written file: ' + r.stderr);
+  } finally { clean(home, proj); }
+});
+
+test('writeguard-restore --out: the restored file is owner-only where the volume keeps modes', (t) => {
+  const { home, proj } = sandbox();
+  try {
+    const gov = path.join(proj, 'MEMORY.md');
+    fs.writeFileSync(gov, '# Memory\n\n[link](https://x.com) v1.0.0 — the original bytes.\n', 'utf8');
+    const snap = snapshotOnFirstWrite(proj, 'sess', gov, { home });
+    const out = path.join(proj, 'MEMORY.md.restored');
+    const probe = path.join(proj, 'mode-probe');
+    fs.writeFileSync(probe, 'p');
+    fs.chmodSync(probe, 0o600);
+    const modesKept = (fs.statSync(probe).mode & 0o777) === 0o600;
+    fs.rmSync(probe);
+    if (!modesKept) { t.skip('POSIX modes are not kept on this volume, so the 0600 mode cannot be read here'); return; }
+    const r = run(proj, home, ['writeguard-restore', path.basename(snap), '--out', out]);
+    assert.strictEqual(r.status, 0, r.stderr);
+    assert.strictEqual(fs.statSync(out).mode & 0o777, 0o600, 'the restored file is owner-only');
+  } finally { clean(home, proj); }
+});
+
+// T-29LD-3: the name is looked at, then created. A dangling link planted between the two must not receive the snapshot's bytes:
+// a preload plants it right after the CLI's lstat of the --out name answers ENOENT (the seam), so the create meets the link.
+test('T-29LD-3: writeguard-restore --out refuses, and writes no snapshot bytes, when a link is planted between the name check and the create', (t) => {
+  const { home, proj } = sandbox();
+  try {
+    const probeLink = path.join(proj, 'link-probe');
+    try { fs.symlinkSync(path.join(proj, 'nowhere'), probeLink, 'file'); fs.unlinkSync(probeLink); } catch { t.skip('this volume or account cannot make a file symlink'); return; }
+    const gov = path.join(proj, 'MEMORY.md');
+    const orig = '# Memory\n\n[link](https://x.com) v1.0.0 — the original bytes.\n';
+    fs.writeFileSync(gov, orig, 'utf8');
+    const snap = snapshotOnFirstWrite(proj, 'sess', gov, { home });
+    const out = path.join(proj, 'MEMORY.md.restored');
+    const target = path.join(proj, 'planted-target');
+    const preload = path.join(proj, 'plant-link.mjs');
+    fs.writeFileSync(preload, [
+      "import fs from 'node:fs';",
+      'const out = process.env.CW877_OUT; const target = process.env.CW877_TARGET; const orig = fs.lstatSync; let planted = false;',
+      'fs.lstatSync = function (p, ...rest) {',
+      '  try { return orig.call(fs, p, ...rest); } catch (e) {',
+      "    if (!planted && String(p) === out && e && e.code === 'ENOENT') { planted = true; fs.symlinkSync(target, out, 'file'); }",
+      '    throw e;',
+      '  }',
+      '};',
+      '',
+    ].join('\n'), 'utf8');
+    const r = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, CLI, 'writeguard-restore', path.basename(snap), '--out', out], {
+      cwd: proj,
+      env: { ...process.env, HOME: home, USERPROFILE: home, TEMP: home, TMP: home, CLAUDE_CONFIG_DIR: '', CW877_OUT: out, CW877_TARGET: target },
+      encoding: 'utf8',
+      timeout: 20000,
+    });
+    assert.ok(fs.lstatSync(out).isSymbolicLink(), 'the seam planted the link: ' + r.stderr);
+    const landed = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : '';
+    assert.strictEqual(landed, '', 'no snapshot byte reached the link target');
+    assert.strictEqual(r.status, 1, 'the run refuses: ' + r.stderr);
+  } finally { clean(home, proj); }
+});
+
+// L880-2: a volume that reports file id 0 cannot prove the name is the file just created. The refusal must say so (never "a link or
+// another file took the name"), write nothing, and say an empty file may remain. A preload makes fstat of the created handle report ino 0.
+test('L880-2: writeguard-restore --out on a volume with no file ids says the volume cannot prove the file, and that an empty file may remain', () => {
+  const { home, proj } = sandbox();
+  try {
+    const gov = path.join(proj, 'MEMORY.md');
+    fs.writeFileSync(gov, '# Memory\n\n[link](https://x.com) v1.0.0 — the original bytes.\n', 'utf8');
+    const snap = snapshotOnFirstWrite(proj, 'sess', gov, { home });
+    const out = path.join(proj, 'MEMORY.md.restored');
+    const preload = path.join(proj, 'no-ino.mjs');
+    fs.writeFileSync(preload, [
+      "import fs from 'node:fs';",
+      'const out = process.env.CW881_OUT; const openOrig = fs.openSync; const fstatOrig = fs.fstatSync; const ours = new Set();',
+      'fs.openSync = function (p, ...rest) { const fd = openOrig.call(fs, p, ...rest); if (String(p) === out) ours.add(fd); return fd; };',
+      'fs.fstatSync = function (fd, ...rest) {',
+      '  const st = fstatOrig.call(fs, fd, ...rest);',
+      '  if (!ours.has(fd)) return st;',
+      '  const z = Object.create(Object.getPrototypeOf(st)); Object.assign(z, st); z.ino = typeof st.ino === "bigint" ? 0n : 0; return z;',
+      '};',
+      '',
+    ].join('\n'), 'utf8');
+    const r = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, CLI, 'writeguard-restore', path.basename(snap), '--out', out], {
+      cwd: proj,
+      env: { ...process.env, HOME: home, USERPROFILE: home, TEMP: home, TMP: home, CLAUDE_CONFIG_DIR: '', CW881_OUT: out },
+      encoding: 'utf8',
+      timeout: 20000,
+    });
+    assert.strictEqual(r.status, 1, 'the run refuses: ' + r.stderr);
+    assert.match(r.stderr, /cannot prove/, 'the refusal names the volume, not a swapped name: ' + r.stderr);
+    assert.match(r.stderr, /empty file may remain/, 'and says an empty file may remain at the name: ' + r.stderr);
+    assert.strictEqual(fs.readFileSync(out, 'utf8'), '', 'nothing was written into it');
+  } finally { clean(home, proj); }
+});
+
+// T-29LD-3, the swapped entry: the create opens ONE handle and proves the name still names it before a byte is written. A preload
+// swaps the name right after that open (the created file renamed away, another file put in its place); the run must refuse,
+// leave the other file untouched, and write no snapshot byte into the file it created. This leg runs on every volume.
+test('T-29LD-3: writeguard-restore --out refuses, writes nothing and leaves the stranger alone, when the name is swapped right after the create', () => {
+  const { home, proj } = sandbox();
+  try {
+    const gov = path.join(proj, 'MEMORY.md');
+    const orig = '# Memory\n\n[link](https://x.com) v1.0.0 — the original bytes.\n';
+    fs.writeFileSync(gov, orig, 'utf8');
+    const snap = snapshotOnFirstWrite(proj, 'sess', gov, { home });
+    const out = path.join(proj, 'MEMORY.md.restored');
+    const preload = path.join(proj, 'swap-entry.mjs');
+    fs.writeFileSync(preload, [
+      "import fs from 'node:fs';",
+      'const out = process.env.CW877_OUT; const orig = fs.openSync; let swapped = false;',
+      'fs.openSync = function (p, ...rest) {',
+      '  const fd = orig.call(fs, p, ...rest);',
+      "  if (!swapped && String(p) === out) { swapped = true; fs.renameSync(out, out + '.moved'); fs.writeFileSync(out, 'STRANGER'); }",
+      '  return fd;',
+      '};',
+      '',
+    ].join('\n'), 'utf8');
+    const r = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, CLI, 'writeguard-restore', path.basename(snap), '--out', out], {
+      cwd: proj,
+      env: { ...process.env, HOME: home, USERPROFILE: home, TEMP: home, TMP: home, CLAUDE_CONFIG_DIR: '', CW877_OUT: out },
+      encoding: 'utf8',
+      timeout: 20000,
+    });
+    assert.ok(fs.existsSync(out + '.moved'), 'the create went through one handle the seam could swap: ' + r.stderr);
+    assert.strictEqual(fs.readFileSync(out, 'utf8'), 'STRANGER', 'the file now at the name is left as it was');
+    assert.strictEqual(fs.readFileSync(out + '.moved', 'utf8'), '', 'no snapshot byte was written into the created file');
+    assert.strictEqual(r.status, 1, 'the run refuses: ' + r.stderr);
+    // L884-1: the created file is gone from the name, and a stranger's file sits there, so no "empty file may remain" there
+    assert.doesNotMatch(r.stderr, /empty file may remain/, 'the refusal does not claim an empty file at the name: ' + r.stderr);
+    assert.match(r.stderr, /not CoalWash's to touch and was left as it was/, 'it says what is at the name was left alone: ' + r.stderr);
+    assert.match(r.stderr, /nothing was written/, 'and that nothing was written: ' + r.stderr);
+  } finally { clean(home, proj); }
+});
+
+test('writeguard-restore --out: a snapshot whose name begins with -- restores through --out', () => {
+  const { home, proj } = sandbox();
+  try {
+    const gov = path.join(proj, '--notes.md');
+    const orig = '# Notes\n\n[link](https://x.com) dashed name.\n';
+    fs.writeFileSync(gov, orig, 'utf8');
+    const snap = snapshotOnFirstWrite(proj, 'sess', gov, { home, extraBasenames: ['--notes.md'] });
+    const name = path.basename(snap);
+    assert.ok(name.startsWith('--'), 'the premise: the snapshot name begins with -- : ' + name);
+    const out = path.join(proj, 'notes.restored');
+    const r = run(proj, home, ['writeguard-restore', '--out', out, name]);
+    assert.strictEqual(r.status, 0, r.stderr);
+    assert.strictEqual(fs.readFileSync(out, 'utf8'), orig, 'the named snapshot restored byte-exact');
+  } finally { clean(home, proj); }
+});
+
+test('writeguard-restore --out: a name already taken is refused, and that file keeps its bytes', () => {
+  const { home, proj } = sandbox();
+  try {
+    const gov = path.join(proj, 'MEMORY.md');
+    fs.writeFileSync(gov, '# Memory\n\n[link](https://x.com) v1.0.0 — the original bytes.\n', 'utf8');
+    const snap = snapshotOnFirstWrite(proj, 'sess', gov, { home });
+    const out = path.join(proj, 'MEMORY.md.restored');
+    fs.writeFileSync(out, 'MINE, not the snapshot');
+    const r = run(proj, home, ['writeguard-restore', path.basename(snap), '--out', out]);
+    assert.strictEqual(r.status, 1, r.stderr);
+    assert.strictEqual(fs.readFileSync(out, 'utf8'), 'MINE, not the snapshot', 'the taken file keeps its bytes');
+    assert.match(r.stderr, /already exists/, r.stderr);
+  } finally { clean(home, proj); }
+});
+
+test('writeguard-restore --out: a dangling link at the name is refused and nothing is created behind it', (t) => {
+  const { home, proj } = sandbox();
+  try {
+    const gov = path.join(proj, 'MEMORY.md');
+    fs.writeFileSync(gov, '# Memory\n\n[link](https://x.com) v1.0.0 — the original bytes.\n', 'utf8');
+    const snap = snapshotOnFirstWrite(proj, 'sess', gov, { home });
+    const target = path.join(proj, 'nowhere');
+    const out = path.join(proj, 'MEMORY.md.restored');
+    try { fs.symlinkSync(target, out); } catch (e) {
+      if (e && ['EPERM', 'EACCES', 'ENOSYS'].includes(e.code)) { t.skip('no file symlinks on this host'); return; }
+      throw e;
+    }
+    const r = run(proj, home, ['writeguard-restore', path.basename(snap), '--out', out]);
+    assert.strictEqual(r.status, 1, r.stderr);
+    assert.ok(!fs.existsSync(target), 'nothing is created behind the link');
+    assert.ok(fs.lstatSync(out).isSymbolicLink(), 'the link itself is untouched');
+  } finally { clean(home, proj); }
+});
+
+test('writeguard-restore --out: a dangling junction at the name is refused and nothing appears at its target', (t) => {
+  const { home, proj } = sandbox();
+  try {
+    const gov = path.join(proj, 'MEMORY.md');
+    fs.writeFileSync(gov, '# Memory\n\n[link](https://x.com) v1.0.0 — the original bytes.\n', 'utf8');
+    const snap = snapshotOnFirstWrite(proj, 'sess', gov, { home });
+    const target = path.join(proj, 'nowhere');
+    const out = path.join(proj, 'MEMORY.md.restored');
+    try { fs.symlinkSync(target, out, 'junction'); } catch (e) {
+      if (e && ['EPERM', 'EACCES', 'ENOSYS'].includes(e.code)) { t.skip('no link can be made on this host'); return; }
+      throw e;
+    }
+    const r = run(proj, home, ['writeguard-restore', path.basename(snap), '--out', out]);
+    assert.strictEqual(r.status, 1, r.stderr);
+    assert.match(r.stderr, /already exists/, r.stderr);
+    assert.ok(!fs.existsSync(target), 'nothing appears at the link target');
+  } finally { clean(home, proj); }
+});
+
+test('writeguard-restore --out: a snapshot failing integrity verification creates no file', () => {
+  const { home, proj } = sandbox();
+  try {
+    const gov = path.join(proj, 'MEMORY.md');
+    fs.writeFileSync(gov, '# Memory\n\n[link](https://x.com) v1.0.0 — the original bytes.\n', 'utf8');
+    const snap = snapshotOnFirstWrite(proj, 'sess', gov, { home });
+    fs.writeFileSync(snap, 'TAMPERED — no longer what the sidecar attests', 'utf8');
+    const out = path.join(proj, 'MEMORY.md.restored');
+    const r = run(proj, home, ['writeguard-restore', path.basename(snap), '--out', out]);
+    assert.strictEqual(r.status, 1, r.stderr);
+    assert.ok(!fs.existsSync(out), 'no file is created for unverified bytes');
+  } finally { clean(home, proj); }
+});
+
+test('writeguard-restore --out with no value is a usage error that names the flag', () => {
+  const { home, proj } = sandbox();
+  try {
+    const r = run(proj, home, ['writeguard-restore', 'no-such-snap', '--out']);
+    assert.strictEqual(r.status, 1, r.stderr);
+    assert.match(r.stderr, /usage: .*writeguard-restore .*--out/, r.stderr);
+  } finally { clean(home, proj); }
+});
+
+test('writeguard-restore: the snapshot name is found when --out comes before it', () => {
+  const { home, proj } = sandbox();
+  try {
+    const gov = path.join(proj, 'MEMORY.md');
+    const orig = '# Memory\n\n[link](https://x.com) v1.0.0 — the original bytes.\n';
+    fs.writeFileSync(gov, orig, 'utf8');
+    const snap = snapshotOnFirstWrite(proj, 'sess', gov, { home });
+    const out = path.join(proj, 'MEMORY.md.restored');
+    const r = run(proj, home, ['writeguard-restore', '--out', out, path.basename(snap)]);
+    assert.strictEqual(r.status, 0, r.stderr);
+    assert.strictEqual(fs.readFileSync(out, 'utf8'), orig, 'the named snapshot was restored');
+  } finally { clean(home, proj); }
+});
+
+test('writeguard-restore without --out: stdout is still the original, and the hint names the --out form', () => {
+  const { home, proj } = sandbox();
+  try {
+    const gov = path.join(proj, 'MEMORY.md');
+    const orig = '# Memory\n\n[link](https://x.com) v1.0.0 — the original bytes.\n';
+    fs.writeFileSync(gov, orig, 'utf8');
+    const snap = snapshotOnFirstWrite(proj, 'sess', gov, { home });
+    const r = run(proj, home, ['writeguard-restore', path.basename(snap)]);
+    assert.strictEqual(r.status, 0, r.stderr);
+    assert.strictEqual(r.stdout, orig);
+    assert.ok(r.stderr.includes('--out <file>.restored, then replace the file with it; never re-type it'), r.stderr);
   } finally { clean(home, proj); }
 });
 
@@ -437,7 +706,7 @@ function seedRoomFatAndCapIndex(home, room) {
   const slug = fs.realpathSync.native(room).replace(/[^A-Za-z0-9]/g, '-');
   const mem = path.join(home, '.claude', 'projects', slug, 'memory');
   fs.mkdirSync(mem, { recursive: true });
-  fs.writeFileSync(path.join(mem, 'MEMORY.md'), 'i'.repeat(26 * 1024), 'utf8'); // over CC_INDEX_CAP_BYTES
+  fs.writeFileSync(path.join(mem, 'MEMORY.md'), 'i'.repeat(26 * 1024), 'utf8'); // over CC_INDEX_CAP_CHARS (25,000 characters)
 }
 
 test('NESTED-HABITAT CONTROL: a room over its OWN cap still reads FULL — the wall did not stop firing', () => {
@@ -793,3 +1062,289 @@ test('E1: the value comes from a cloned repo, so the line is ONE line and bounde
     assert.ok(lines[0].length < 1500, `bounded, not ${lines[0].length} characters`);
   } finally { clean(home, proj); }
 });
+
+// 29g fire 412 step 7 (unit D): an AG project's root marker is GEMINI.md, which the root walk does not know. From a subfolder, the
+// writeguard commands find the project root only with --platform antigravity (the directive's restore command acts on AG's files).
+test('D7 writeguard-list and writeguard-restore take --platform antigravity, and find the AG root from a subfolder', () => {
+  const { home } = sandbox();
+  const proj = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-agproj-'))); // bare: the sandbox() project has CLAUDE.md and .coalwash.json
+  fs.mkdirSync(path.join(proj, '.git')); // an AG project is a repository: the root is the repository root (29g fire 417)
+  try {
+    const sub = path.join(proj, 'sub');
+    fs.mkdirSync(sub, { recursive: true });
+    // A subfolder CLAUDE.md is a Claude Code root marker: the Claude Code walk stops at sub, the AG walk goes to the repository root (29g fire 417).
+    fs.writeFileSync(path.join(sub, 'CLAUDE.md'), '# sub\n', 'utf8');
+    const gemini = path.join(proj, 'GEMINI.md');
+    fs.writeFileSync(gemini, '# AG rules\n', 'utf8');
+    const snap = snapshotOnFirstWrite(proj, 'ag-conv', gemini, { home, extraBasenames: ['GEMINI.md'] });
+    assert.ok(snap, 'the AG project file is snapshotted under the project root');
+    const without = run(sub, home, ['writeguard-list']);
+    assert.ok(!without.stdout.includes(path.basename(snap)), 'without the flag the walk stops at the subfolder: the snapshot is not listed');
+    const withFlag = run(sub, home, ['writeguard-list', '--platform', 'antigravity']);
+    assert.strictEqual(withFlag.status, 0, withFlag.stderr);
+    assert.ok(withFlag.stdout.includes(path.basename(snap)), 'with --platform antigravity the walk reaches the project root and lists the snapshot');
+    const restore = run(sub, home, ['writeguard-restore', path.basename(snap), '--platform', 'antigravity']);
+    assert.strictEqual(restore.status, 0, restore.stderr);
+    assert.strictEqual(restore.stdout, '# AG rules\n', 'the restore prints the original bytes');
+    const bad = run(sub, home, ['writeguard-list', '--platform', 'goose']);
+    assert.strictEqual(bad.status, 1, 'an unknown platform is refused loud, not ignored');
+  } finally { clean(home, proj); }
+});
+
+// 29h fire 430, F422-2 (CodeRabbit): --platform with no value, or with a value it does not take, is a named usage error. It is never
+// the Claude Code walk, and it exits non-zero.
+test('F422-2 --platform with no value, or with an unknown value, is a named usage error', () => {
+  const { home, proj } = sandbox();
+  try {
+    for (const args of [['writeguard-list', '--platform'], ['writeguard-list', '--platform', 'foo']]) {
+      const r = run(proj, home, args);
+      assert.notStrictEqual(r.status, 0, `${args.join(' ')} exits non-zero`);
+      assert.ok(/--platform takes antigravity or claude-code/.test(r.stderr), `${args.join(' ')} names the values it takes: ${r.stderr.slice(0, 160)}`);
+    }
+  } finally { clean(home, proj); }
+});
+
+// 29h fire 430, F415-1 (code half): gauge measures the platform it is told. On a box that also has Claude Code, an explicit
+// --platform antigravity must measure the AG parcel, not Claude Code's store.
+test('F415-1 gauge --platform antigravity measures the AG parcel, even on a box that also has Claude Code', () => {
+  const { home, proj } = sandbox(); // sandbox() makes ~/.claude: a two-agent box
+  try {
+    fs.writeFileSync(path.join(proj, 'GEMINI.md'), '# project rules\n', 'utf8'); // the AG parcel; sandbox()'s CLAUDE.md is the CC file beside it
+    const r = run(proj, home, ['gauge', '--json', '--platform', 'antigravity']);
+    assert.strictEqual(r.status, 0, r.stderr);
+    assert.strictEqual(JSON.parse(r.stdout).platform, 'antigravity');
+    assert.strictEqual(JSON.parse(r.stdout).measure.files, 1, 'the measured AG files: the project GEMINI.md, and not the CC CLAUDE.md beside it');
+  } finally { clean(home, proj); }
+});
+
+// 29i fire 440, F432-2 (INSPECT 432, ruling 3): the --platform= form is parsed as the same value as --platform <value>. An unknown value in
+// that form is refused, never read as the Claude Code walk.
+test('F432-2 --platform=antigravity behaves like --platform antigravity; --platform=foo is refused', () => {
+  const { home, proj } = sandbox();
+  try {
+    const ok = run(proj, home, ['gauge', '--json', '--platform=antigravity']);
+    assert.strictEqual(ok.status, 0, ok.stderr);
+    assert.strictEqual(JSON.parse(ok.stdout).platform, 'antigravity', 'the = form selects the AG route');
+    const bad = run(proj, home, ['gauge', '--json', '--platform=foo']);
+    assert.notStrictEqual(bad.status, 0, '--platform=foo exits non-zero');
+    assert.ok(/--platform takes antigravity or claude-code/.test(bad.stderr), `named refusal: ${bad.stderr.slice(0, 120)}`);
+  } finally { clean(home, proj); }
+});
+
+// 29i fire 440, item (h) (INSPECT 432 F432-1, ruling 2): RE-TIER and ULTRA act on Claude Code's store. Given --platform antigravity they are
+// refused by name, never silently run or silently ignoring the flag.
+test('(h) RE-TIER and ULTRA commands refuse --platform antigravity by name', () => {
+  const { home, proj } = sandbox();
+  try {
+    for (const cmd of ['retier-scan', 'retier-run', 'estate', 'estate-scan', 'estate-run', 'estate-search', 'estate-restore']) {
+      const r = run(proj, home, [cmd, '--platform', 'antigravity', 'x']);
+      assert.notStrictEqual(r.status, 0, `${cmd} --platform antigravity exits non-zero`);
+      assert.ok(/does not run on Antigravity/.test(r.stderr), `${cmd} refuses by name: ${r.stderr.slice(0, 140)}`);
+    }
+  } finally { clean(home, proj); }
+});
+
+// 29j fire 450, (e) config-status (INSPECT 442): --platform antigravity reports the project config from the AG repository root, not from a
+// subfolder walk that stops at a Claude Code marker. Without the flag the CC walk is unchanged.
+test('(e) config-status --platform antigravity reports the repository-root config from a subfolder with a CC marker', () => {
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-e-home-')));
+  const repo = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-e-repo-')));
+  try {
+    fs.mkdirSync(path.join(repo, '.git'));
+    fs.mkdirSync(path.join(repo, '.claude', 'coal'), { recursive: true });
+    const rootCfg = path.join(repo, '.claude', 'coal', 'coalwash.json');
+    fs.writeFileSync(rootCfg, '{"coalwashMode":"off"}', 'utf8');
+    const sub = path.join(repo, 'sub');
+    fs.mkdirSync(sub);
+    fs.writeFileSync(path.join(sub, 'CLAUDE.md'), '# sub\n', 'utf8');
+    const ag = run(sub, home, ['config-status', '--json', '--platform', 'antigravity']);
+    assert.strictEqual(ag.status, 0, ag.stderr);
+    assert.strictEqual(JSON.parse(ag.stdout).resolution.path, rootCfg, 'the AG route reads the repository-root config');
+    const cc = run(sub, home, ['config-status', '--json']);
+    assert.strictEqual(cc.status, 0, cc.stderr);
+    assert.strictEqual(JSON.parse(cc.stdout).resolution, null, 'control: without the flag the CC walk stops in sub, which holds no config');
+  } finally { clean(home, repo); }
+});
+
+// L887-1: the restore and return-leave lines when the state SAVE fails. A preload refuses the rename onto state.json (the save's
+// last step), and, when CW891_PATCH is set, plays another writer that changes a field right after the call's first read.
+function saveFailsPreload(proj) {
+  const preload = path.join(proj, 'save-fails.mjs');
+  fs.writeFileSync(preload, [
+    "import fs from 'node:fs';",
+    "import path from 'node:path';",
+    'const sp = path.resolve(process.env.CW891_STATE); const patch = process.env.CW891_PATCH ? JSON.parse(process.env.CW891_PATCH) : null;',
+    'const at = Number(process.env.CW891_AT || 1); let closes = 0;',
+    'const oOpen = fs.openSync; const oClose = fs.closeSync; const oRename = fs.renameSync; const fds = new Set(); let fired = false;',
+    'fs.openSync = function (p, ...rest) { const fd = oOpen.call(fs, p, ...rest); if (!fired && path.resolve(String(p)) === sp) fds.add(fd); return fd; };',
+    'fs.closeSync = function (fd) { const r = oClose.call(fs, fd); if (patch && !fired && fds.has(fd) && ++closes === at) { fired = true; const j = JSON.parse(fs.readFileSync(sp, "utf8")); fs.writeFileSync(sp, JSON.stringify({ ...j, ...patch })); } return r; };',
+    "fs.renameSync = function (from, to, ...rest) { if (path.resolve(String(to)) === sp) throw Object.assign(new Error('EPERM: planted'), { code: 'EPERM' }); return oRename.call(fs, from, to, ...rest); };",
+    '',
+  ].join('\n'), 'utf8');
+  return preload;
+}
+function runPreloaded(proj, home, preload, args, extraEnv) {
+  return spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, CLI, ...args], {
+    cwd: proj,
+    env: { ...process.env, HOME: home, USERPROFILE: home, TEMP: home, TMP: home, CLAUDE_CONFIG_DIR: '', NODE_OPTIONS: '--max-old-space-size=2048', ...extraEnv },
+    encoding: 'utf8',
+    timeout: 20000,
+    killSignal: 'SIGKILL',
+  });
+}
+function seedState(home, proj, st) {
+  const sp = projStatePath(home, proj);
+  fs.mkdirSync(path.dirname(sp), { recursive: true });
+  fs.writeFileSync(sp, JSON.stringify({ projectRoot: fs.realpathSync.native(proj), stateSchema: 1, ...st }), 'utf8');
+  return sp;
+}
+for (const [label, patch] of [['the save fails', null], ['another writer changed the field and the save fails', { lastObeseFat: 999 }]]) {
+  test(`L887-1: restore says its state record was NOT updated when ${label}, never "(the rest was applied)", and still hands back the bytes`, () => {
+    const { home, proj } = sandbox();
+    try {
+      const sp = seedState(home, proj, { lastObeseFat: 1000 });
+      const content = 'restored lines\n';
+      const rec = recordBinItem(proj, FAT_BIN_NAME, { content: Buffer.from(content), original: path.join(proj, 'MEMORY.md'), origin: 'program-cut', now: Date.now() });
+      const id = (rec && rec.id) || (listBin(proj, FAT_BIN_NAME)[0] || {}).id;
+      assert.ok(id, 'a bin item to restore');
+      const r = runPreloaded(proj, home, saveFailsPreload(proj), ['restore', id], { CW891_STATE: sp, CW891_PATCH: patch ? JSON.stringify(patch) : '', CW891_AT: '1' });
+      assert.strictEqual(r.stdout, content, 'the restored bytes are on stdout: ' + r.stderr);
+      assert.match(r.stderr, /NOT updated \(the state file could not be saved\)/, 'the failed save is named: ' + r.stderr);
+      assert.doesNotMatch(r.stderr, /the rest was applied/, 'nothing was saved, so nothing else was applied: ' + r.stderr);
+      assert.strictEqual(r.status, 0, 'exit 0: the bytes are restored, and a re-run would raise the watermark twice: ' + r.stderr);
+    } finally { clean(home, proj); }
+  });
+}
+test('L887-1: return-leave whose save fails after another writer changed its field says NOT applied, never "(the rest was applied)"', () => {
+  const { home, proj } = sandbox();
+  try {
+    const sp = seedState(home, proj, { returnAsk: true, lastVerdict: { fatTokens: 1000 }, lastObeseFat: 777 });
+    // the CLI's own returnAsk check is the first read; the edit's load is the second
+    const r = runPreloaded(proj, home, saveFailsPreload(proj), ['return-leave'], { CW891_STATE: sp, CW891_PATCH: JSON.stringify({ lastObeseFat: 888 }), CW891_AT: '2' });
+    assert.match(r.stderr, /NOT applied: the state file could not be saved/, 'the failed save is named: ' + r.stderr);
+    assert.doesNotMatch(r.stderr, /the rest was applied/, 'nothing was saved: ' + r.stderr);
+    assert.strictEqual(r.status, 1, 'and it exits 1: ' + r.stderr);
+  } finally { clean(home, proj); }
+});
+
+// N880-5: a write into the created --out file fails, and right after the code looks at the name, another file takes it. The cleanup
+// must never remove the file now at the name; it empties the created file through its own handle and leaves it in place.
+test('N880-5: writeguard-restore --out whose write fails never removes a file that took the name, and empties its own file through the handle', () => {
+  const { home, proj } = sandbox();
+  try {
+    const gov = path.join(proj, 'MEMORY.md');
+    fs.writeFileSync(gov, '# Memory\n\n[link](https://x.com) v1.0.0 — the original bytes.\n', 'utf8');
+    const snap = snapshotOnFirstWrite(proj, 'sess', gov, { home });
+    const out = path.join(proj, 'MEMORY.md.restored');
+    const preload = path.join(proj, 'write-fails.mjs');
+    fs.writeFileSync(preload, [
+      "import fs from 'node:fs';",
+      'const out = process.env.CW891_OUT; const oOpen = fs.openSync; const oWrite = fs.writeFileSync; const oLstat = fs.lstatSync; const ours = new Set(); let failed = false; let swapped = false;',
+      'fs.openSync = function (p, ...rest) { const fd = oOpen.call(fs, p, ...rest); if (String(p) === out) ours.add(fd); return fd; };',
+      // E1 #11: the rename and the STRANGER write sit inside the write fault, after PARTIAL and before the throw, so the swap always
+      // happens before the cleanup looks at the name (the lstat seam it replaced never fired on this path)
+      "fs.writeFileSync = function (f, data, ...rest) { if (typeof f === 'number' && ours.has(f) && !failed) { failed = true; oWrite.call(fs, f, 'PARTIAL'); fs.renameSync(out, out + '.moved'); oWrite.call(fs, out, 'STRANGER'); swapped = true; throw Object.assign(new Error('ENOSPC: planted'), { code: 'ENOSPC' }); } return oWrite.call(fs, f, data, ...rest); };",
+      '',
+    ].join('\n'), 'utf8');
+    const r = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, CLI, 'writeguard-restore', path.basename(snap), '--out', out], {
+      cwd: proj,
+      env: { ...process.env, HOME: home, USERPROFILE: home, TEMP: home, TMP: home, CLAUDE_CONFIG_DIR: '', CW891_OUT: out, NODE_OPTIONS: '--max-old-space-size=2048' },
+      encoding: 'utf8',
+      timeout: 20000,
+      killSignal: 'SIGKILL',
+    });
+    assert.strictEqual(r.status, 1, 'the run refuses: ' + r.stderr);
+    assert.ok(fs.existsSync(out + '.moved'), 'the swap happened (E1 #11): ' + r.stderr);
+    assert.strictEqual(fs.readFileSync(out, 'utf8'), 'STRANGER', 'the file that took the name is left as it was: ' + r.stderr);
+    assert.strictEqual(fs.readFileSync(out + '.moved', 'utf8'), '', 'the created file, moved aside, was emptied through its handle: no partial bytes remain');
+    assert.match(r.stderr, /emptied and left in place/, 'the refusal says so: ' + r.stderr);
+  } finally { clean(home, proj); }
+});
+
+// M3a / F928-1 (INSPECT 928): when a state record is written beside state.json DURING the save's one rename onto it, the save still
+// lands (the edit is on disk) but the fallback is kept unread and the main record unmarked. return-leave answered "NOT applied: the
+// state file could not be saved; re-run it" and exited 1, and restore said its state record was NOT updated, though the edit was in
+// state.json. Each command now says the save landed and adds one note. A preload writes the fallback record while the rename onto
+// state.json runs (a test-side seam: the w-928 shape through each command).
+function fallbackDuringRenamePreload(proj) {
+  const preload = path.join(proj, 'fb-during-rename.mjs');
+  fs.writeFileSync(preload, [
+    "import fs from 'node:fs';",
+    "import path from 'node:path';",
+    'const sp = path.resolve(process.env.CW938_STATE); const fb = path.resolve(process.env.CW938_FB); const oRename = fs.renameSync; let fired = false;',
+    "fs.renameSync = function (from, to, ...rest) { if (!fired && path.resolve(String(to)) === sp) { fired = true; fs.mkdirSync(path.dirname(fb), { recursive: true }); fs.writeFileSync(fb, process.env.CW938_REC); } return oRename.call(fs, from, to, ...rest); };",
+    '',
+  ].join('\n'), 'utf8');
+  return preload;
+}
+function fbEnv(home, proj, sp) {
+  // the child runs with CLAUDE_CONFIG_DIR empty, so the fallback path is computed the same way here
+  const had = Object.prototype.hasOwnProperty.call(process.env, 'CLAUDE_CONFIG_DIR'); const was = process.env.CLAUDE_CONFIG_DIR;
+  let fb;
+  try { delete process.env.CLAUDE_CONFIG_DIR; fb = stateFallbackPath(fs.realpathSync.native(proj), home); } finally { if (had) process.env.CLAUDE_CONFIG_DIR = was; }
+  return { CW938_STATE: sp, CW938_FB: fb, CW938_REC: JSON.stringify({ projectRoot: fs.realpathSync.native(proj), stateSchema: 1, lastObeseFat: 4242, saveRev: 3 }) };
+}
+test('M3a: return-leave whose state record changes beside state.json during the save says it was left as it is, plus a note, and exits 0', () => {
+  const { home, proj } = sandbox();
+  try {
+    const sp = seedState(home, proj, { returnAsk: true, lastVerdict: { fatTokens: 1000 }, lastObeseFat: 777 });
+    const env = fbEnv(home, proj, sp);
+    const r = runPreloaded(proj, home, fallbackDuringRenamePreload(proj), ['return-leave'], env);
+    const st = JSON.parse(fs.readFileSync(sp, 'utf8'));
+    assert.strictEqual(st.returnAsk, undefined, 'the edit is on disk: ' + JSON.stringify(st));
+    assert.doesNotMatch(r.stderr, /could not be saved|re-run it/, 'a save that landed is never called failed: ' + r.stderr);
+    assert.match(r.stderr, /return left as it is/, r.stderr);
+    assert.match(r.stderr, /a state record beside it changed during the save and was kept unread; the next load keeps the record with the higher save counter \(this save's on a tie\) and drops the other record's changes/, 'the note: ' + r.stderr);
+    assert.ok(fs.existsSync(env.CW938_FB), 'the changed record is kept');
+    assert.strictEqual(r.status, 0, 'exit 0: ' + r.stderr);
+  } finally { clean(home, proj); }
+});
+test('M3a: restore whose state record changes beside state.json during the save says the record was saved, plus a note, never NOT updated', () => {
+  const { home, proj } = sandbox();
+  try {
+    const sp = seedState(home, proj, { lastObeseFat: 1000 });
+    const content = 'restored lines\n';
+    const rec = recordBinItem(proj, FAT_BIN_NAME, { content: Buffer.from(content), original: path.join(proj, 'MEMORY.md'), origin: 'program-cut', now: Date.now() });
+    const id = (rec && rec.id) || (listBin(proj, FAT_BIN_NAME)[0] || {}).id;
+    assert.ok(id, 'a bin item to restore');
+    const r = runPreloaded(proj, home, fallbackDuringRenamePreload(proj), ['restore', id], fbEnv(home, proj, sp));
+    assert.strictEqual(r.stdout, content, r.stderr);
+    assert.ok(JSON.parse(fs.readFileSync(sp, 'utf8')).lastObeseFat > 1000, 'the watermark rose on disk');
+    assert.doesNotMatch(r.stderr, /NOT updated/, 'a save that landed is never called failed: ' + r.stderr);
+    assert.match(r.stderr, /state record was saved; a state record beside it changed during the save and was kept unread; the next load keeps the record with the higher save counter \(this save's on a tie\) and drops the other record's changes/, r.stderr);
+    assert.strictEqual(r.status, 0, r.stderr);
+  } finally { clean(home, proj); }
+});
+
+// E1 t401 #2 (29oy fire 947): the M3a note said "the next save reconciles it". What follows is decided by the next LOAD: it keeps the
+// record with the higher save counter (main on a tie, fallbackNewer) and drops the other record's changes; no later save brings them
+// back (merging two writers' records would re-open lab F1). Both arms through dig-gauge: this save writes counter 6 while a record
+// with counter 6 (tie) or 7 (higher) and no mark lands beside state.json, then the state is reloaded and the dig is run again.
+const DIG_OFFER = 'Offer the user ULTRA once';
+function loadStateNoConfigDir(proj, home) {
+  const had = Object.prototype.hasOwnProperty.call(process.env, 'CLAUDE_CONFIG_DIR'); const was = process.env.CLAUDE_CONFIG_DIR;
+  try { delete process.env.CLAUDE_CONFIG_DIR; return loadState(fs.realpathSync.native(proj), home); } finally { if (had) process.env.CLAUDE_CONFIG_DIR = was; }
+}
+for (const [arm, fbRev, kept] of [['tie', 6, true], ['higher', 7, false]]) {
+  test(`E1 t401 #2 (${arm}): a dig-gauge mark saved while a record with save counter ${fbRev} lands beside it: the note says what the next load keeps, and the reload ${kept ? 'keeps' : 'drops'} the mark`, () => {
+    const { home, proj } = sandbox();
+    try {
+      const sp = seedState(home, proj, { saveRev: 5 });
+      const big = path.join(proj, 'big.jsonl');
+      fs.writeFileSync(big, Buffer.alloc(500000)); // 125000 tok, CRUSHING
+      const env = fbEnv(home, proj, sp);
+      env.CW938_REC = JSON.stringify({ projectRoot: fs.realpathSync.native(proj), stateSchema: 1, saveRev: fbRev });
+      const r = runPreloaded(proj, home, fallbackDuringRenamePreload(proj), ['dig-gauge', big, '--session', 's947'], env);
+      assert.strictEqual(r.status, 0, r.stderr);
+      assert.ok(r.stdout.includes(DIG_OFFER), 'the first CRUSHING surfaces the offer: ' + r.stdout);
+      assert.strictEqual(JSON.parse(fs.readFileSync(sp, 'utf8')).saveRev, 6, 'this save wrote counter 6');
+      assert.ok(fs.existsSync(env.CW938_FB), 'the record that landed beside it is kept unread');
+      assert.match(r.stderr, /the once-per-session mark for this offer was saved; a state record beside it changed during the save and was kept unread; the next load keeps the record with the higher save counter \(this save's on a tie\) and drops the other record's changes/, 'the printed note: ' + r.stderr);
+      const loaded = loadStateNoConfigDir(proj, home);
+      assert.strictEqual(loaded.digGaugeSession, kept ? 's947' : undefined, `the reload ${kept ? 'keeps this save (main wins the tie)' : 'takes the record with the higher counter, which has no mark'}: ` + JSON.stringify(loaded));
+      const again = run(proj, home, ['dig-gauge', big, '--session', 's947']);
+      assert.strictEqual(again.status, 0, again.stderr);
+      assert.strictEqual(again.stdout.includes(DIG_OFFER), !kept, `the offer ${kept ? 'is not shown again' : 'shows again this session'}: ` + again.stdout);
+    } finally { clean(home, proj); }
+  });
+}

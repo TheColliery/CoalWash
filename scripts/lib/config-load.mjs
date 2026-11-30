@@ -133,16 +133,11 @@ export function isCanonicalShape(p) {
 // callers on the SAME root (the common case — `touchesClaudeBase` re-checking one
 // claudeBaseDir many times) still hit the cache.
 //
-// SUSPECTED, NOT CONFIRMED, RECORDED WITH ITS POLARITY (station-3 findings-back,
-// F4 — the mirror of explode.mjs's own identical note on its copy of this cache):
-// a MEASURED answer is never re-probed, so a directory whose case-sensitivity is
-// toggled MID-PROCESS keeps its first reading. This file's callers are ALL
-// REFUSE-polarity (`touchesClaudeBase`, `isBase`, and apply.mjs's KEEPS-GATE), so
-// the direction is the mirror of explode.mjs's PERMIT-polarity note: a stale
-// cached `folds:true` only ever OVER-refuses (safe); a stale cached `folds:false`
-// UNDER-folds, which is the fail-OPEN direction at a REFUSE gate. Every engine in
-// this repo is a short-lived CLI process and this is unreached in practice —
-// recorded as a bound, not fixed, matching the sibling file's own treatment.
+// ROUND 7 (F3): each entry carries the dev+ino of the folder it measured. The
+// lookup re-stats the folder on every call (the outer stat above) and reuses the
+// entry only while that identity is unchanged, so a link planted or a folder
+// swapped after a measurement re-probes instead of replaying the old answer. A
+// miss is never stored (see the miss branches of volumeCaseFolds).
 const CASE_FOLD_CACHE = new Map();
 // THE CLAIM THIS FUNCTION MAKES IS BOUNDED, NOT UNIVERSAL — read this before
 // changing the round-trip check below. JS's Unicode case mapping and a volume's
@@ -263,47 +258,49 @@ function flipCase(s) {
 // adapted to this file's return type: class-A's `containment` returns a
 // three-value STRING ('inside'/'outside'/'unknown') because it has genuine
 // live callers of BOTH polarities that must each interpret an unknown answer
-// correctly; this file has never had — and does not now gain — a live
-// PERMIT-polarity caller (this function's only 3 call sites, all REFUSE, are
-// listed below), so there is no safe boolean to fall back to on a bad argument.
+// correctly. This file has a PERMIT caller too (`pathWithin`'s, listed below with its
+// side), but the polarity is the caller's argument, and a missing or non-boolean one
+// THROWS (checked in volumeCaseFolds), so there is no "unknown" to fall back to.
 // A boolean silently coerced through truthy/falsy `? :` cannot represent
 // "unknown" the way a compared string can, so this file THROWS instead of
 // inventing a three-state contract nothing here needs — least mechanism for
-// the polarity this file actually has, not a copy of class-A's for its own sake.
+// the polarities this file has, not a copy of class-A's three-state contract for its own sake.
 //
-// THE THREE CALL SITES, their polarity, and why each is REFUSE:
-//   `pathWithin`'s `norm`, below — its only 2 callers, `touchesClaudeBase` (a
-//     real trust boundary) and `findProjectRoot`'s `isBase` (declared
-//     non-security), are REFUSE. NOT because folding more narrows `isBase`'s
-//     own root selection — it does not: `isBase(dir)=true` skips `dir`'s own
-//     marker check and keeps climbing (`findProjectRoot`'s while-loop), which
-//     can select a WIDER root than `dir` when a marker exists further up, so
-//     folding more can widen the picked anchor at THIS function alone. The
-//     safety is `applyPlan`'s `touchesClaudeBase` refusing any anchor that
-//     touches config territory, in either direction, at the actual trust
-//     boundary — a check `isBase` does not perform and does not need to.
-//   `apply.mjs`'s `samePathForKeep` (2 call sites) — a MATCH makes a pinned
-//     keep BIND and EXCLUDE the action, so folding more only ever refuses more.
-// `pathWithin` itself is NOT threaded a `foldOnMiss` parameter (unlike class-A's
-// `isUnder`, which threads `containment`'s): it has no live caller that needs
-// anything but REFUSE, so adding API surface for a polarity nobody uses would be
-// exactly the over-hardening skill-authoring.md §2 forbids. If a PERMIT-polarity
-// consumer of path containment is ever needed here, it earns its own function
-// when it exists, matching this file's own YAGNI precedent everywhere else.
+// THE CALL SITES of volumeCaseFolds, re-derived by grep (`grep -n "volumeCaseFolds(" scripts/lib/*.mjs`,
+// the shipped files; round 7, the NIT on `## 997`). Six sit outside this file, each with its argument:
+//   class-b.mjs:252     containedIn's root probe        `false`  PERMIT
+//   class-b.mjs:567     the seen-set compare            `true`   REFUSE
+//   anchor-diff.mjs:65  the same-file check for a restore candidate  `false`  PERMIT
+//   parcel.mjs:169      the adapter-spelling twin lookup             `false`  PERMIT
+//   apply.mjs:1184      the shared-target compare       `true`   REFUSE
+//   apply.mjs:1352      samePathForKeep (a MATCH binds and excludes, so folding more only refuses more)  `true`  REFUSE
+// The seventh is `pathWithin`'s `norm`, below: its polarity is the caller's `foldOnMiss`.
+// `isBase`'s REFUSE is not because folding more narrows its own root selection: `isBase(dir)=true` skips
+// `dir`'s marker check and keeps climbing, which can select a WIDER root. The safety is `applyPlan`'s
+// `touchesClaudeBase` refusing any anchor that touches config territory, at the actual trust boundary.
+// `pathWithin` IS threaded the same polarity (round 7, F3): its `foldOnMiss`
+// argument defaults to false (PERMIT), and each caller states its side. A REFUSE
+// caller (`touchesClaudeBase`, `isBase`) passes true; a PERMIT caller
+// (`repoEntryVerdict`, `repoReadOutcome`, `repoDirRefusal`) passes false, so a
+// probe miss never folds a child into a base it does not literally match.
 export function volumeCaseFolds(dirPhys, foldOnMiss) {
   if (typeof foldOnMiss !== 'boolean') {
     throw new TypeError(`volumeCaseFolds: foldOnMiss is REQUIRED, no default — every caller must declare its polarity explicitly (REFUSE callers pass true; a future PERMIT caller must pass false and read the forgeability note above first). Got ${JSON.stringify(foldOnMiss)}.`);
   }
-  if (CASE_FOLD_CACHE.has(dirPhys)) return CASE_FOLD_CACHE.get(dirPhys);
   let st;
   try { st = fs.statSync(dirPhys, { bigint: true }); } catch { return foldOnMiss; } // OUTER stat: a real probe MISS -> the caller's own declared direction. NEVER cached (see below) — a transient stat failure must not freeze a wrong answer for the process lifetime.
+  // IDENTITY-KEYED CACHE (round 7, F3): an entry is reused only while the folder
+  // the OUTER stat just measured is still the SAME file (dev+ino). A folder swapped
+  // for another, or a poisoned answer from before a link was removed, re-probes.
+  const cached = CASE_FOLD_CACHE.get(dirPhys);
+  if (cached && cached.dev === st.dev && cached.ino === st.ino) return cached.folds;
   const parent = path.dirname(dirPhys);
   const flipped = parent === dirPhys ? null : flipCase(path.basename(dirPhys));
   // MISS (root, or no case-bearing char) -> the caller's declared direction,
   // returned DIRECTLY, bypassing the cache below on purpose. This branch's
   // answer now IS `foldOnMiss` itself — a value that can differ PER CALLER for
   // the identical `dirPhys` (the whole point of making it a required argument).
-  // The cache is keyed on `dirPhys` alone; caching a miss answer would let
+  // The cache is keyed on `dirPhys` and reused only while its dev+ino still match; caching a miss answer would let
   // whichever caller happened to probe this path FIRST silently overwrite every
   // later caller's own declared polarity for the same path — a cross-caller
   // leak through the cache that would defeat the required parameter as
@@ -315,20 +312,25 @@ export function volumeCaseFolds(dirPhys, foldOnMiss) {
   if (flipped === null) return foldOnMiss;
   let folds;
   try {
-    const flippedSt = fs.statSync(path.join(parent, flipped), { bigint: true });
-    folds = flippedSt.dev === st.dev && flippedSt.ino === st.ino;
+    // lstat, never stat (round 7, F3): a stat follows a link, so a link planted at
+    // the flipped name would answer as the held folder and a case-sensitive folder
+    // would read as folding. A link at the flipped name is a DIFFERENT entry from the
+    // folder, so it measures case-SENSITIVE; the dev+ino compare then says so on its own.
+    const flippedLst = fs.lstatSync(path.join(parent, flipped), { bigint: true });
+    folds = !flippedLst.isSymbolicLink() && flippedLst.dev === st.dev && flippedLst.ino === st.ino;
   } catch {
     folds = false; // INNER stat: NOT a miss — the probe SUCCEEDED. The flipped spelling does not resolve, so the directory is genuinely case-SENSITIVE. Opposite direction to the outer catch above, deliberately.
   }
-  CASE_FOLD_CACHE.set(dirPhys, folds);
+  CASE_FOLD_CACHE.set(dirPhys, { folds, dev: st.dev, ino: st.ino });
   return folds;
 }
-export function pathWithin(childPhys, basePhys) {
+// `foldOnMiss` is REQUIRED-by-convention with a PERMIT default (false): an
+// omitted argument permits, and REFUSE callers pass true explicitly. See
+// volumeCaseFolds's header for the polarity each caller takes.
+export function pathWithin(childPhys, basePhys, foldOnMiss = false) {
   if (!childPhys || !basePhys) return false; // fail-closed
   if (!isCanonicalShape(childPhys) || !isCanonicalShape(basePhys)) return false; // fail-closed: caller must canonicalize
-  // REFUSE-polarity, explicit — see volumeCaseFolds's own header for why this is
-  // hardcoded here rather than threaded as a parameter of pathWithin itself.
-  const norm = (s) => (volumeCaseFolds(basePhys, true) ? s.toLowerCase() : s);
+  const norm = (s) => (volumeCaseFolds(basePhys, foldOnMiss) ? s.toLowerCase() : s);
   const c = norm(childPhys);
   const b = norm(basePhys);
   return c === b || c.startsWith(b.endsWith(path.sep) ? b : b + path.sep);
@@ -343,7 +345,7 @@ export function touchesClaudeBase(p, home = os.homedir()) {
   if (!target) return true; // unresolvable ANCHOR: refuse
   return claudeBaseDirs(home).some((b) => {
     const base = canonicalOrNull(b);
-    if (base) return pathWithin(target, base) || pathWithin(base, target);
+    if (base) return pathWithin(target, base, true) || pathWithin(base, target, true); // REFUSE side, both directions
     // A TWO-SIDED CONTAINMENT COMPARE HAS TWO ATTACK INPUTS. Hardening the subject
     // while letting "the reference didn't resolve" be a free pass is the same
     // false-completeness shape one axis over — and it was exploitable: a
@@ -459,7 +461,7 @@ export const MAX_DOC_BYTES = 4 * 1024 * 1024;
 // O_NONBLOCK makes open() return at once on a FIFO swapped in after the lstat (the
 // path-vs-fd gap); fstat then rejects it. Windows has no O_NONBLOCK (and a repo cannot
 // plant a FIFO there), so it degrades to a plain read-only open.
-const REPO_READ_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0);
+export const REPO_READ_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0);
 
 // { kind: 'file' | 'dir' } or { why, code? }, decided WITHOUT opening the path.
 // `why` names the refusal so a caller that REPORTS it can say which one it was:
@@ -477,7 +479,7 @@ function repoEntryVerdict(p, root) {
     const pPhys = canonicalOrNull(p);
     if (!pPhys) return { why: lst.isSymbolicLink() ? 'dangling' : 'unreadable' };
     if (!rootPhys) return { why: 'root-unresolvable' }; // the ROOT could not be canonicalized (UNC, a device path, a mapped drive): not the path's fault
-    if (!pathWithin(pPhys, rootPhys)) return { why: 'outside-root' };
+    if (!pathWithin(pPhys, rootPhys, false)) return { why: 'outside-root' }; // PERMIT side
   }
   let st = lst;
   if (lst.isSymbolicLink()) {
@@ -502,8 +504,30 @@ export function repoReadOutcome(file, root, maxBytes, prefixOnly = false) {
   if (!v.kind) return v;
   if (v.kind === 'dir') return { why: 'directory' };
   let fd;
+  let hs = null; // the handle's bigint stat, when taken: its dev+ino name the entry this read came from
   try {
     fd = fs.openSync(file, REPO_READ_FLAGS);
+    if (root != null) {
+      // The path was judged before the open, and the open can be overtaken: prove the handle is the entry the path names NOW,
+      // inside the root and the same inode.
+      // T-29nj-1-CW: the identity is the lstat of the ONE realpath the containment check just resolved (pPhys), never a second
+      // resolution of the name: a name moved outside for the open, back for that realpath and outside again for a second stat of
+      // the name passed both checks. Unless pPhys is a plain regular file the read is refused (a link there means the name moved
+      // after the realpath). On a volume that reports no inode id (ino 0 on either side) dev, size and mtime stand in for it
+      // (E1 t401 #3: dev too, so a file on another volume never passes): two different files on the same volume with the same size
+      // and mtime then pass, the named limit of that fallback. Any throw refuses (`changed`).
+      const rootPhys = canonicalOrNull(root);
+      const pPhys = canonicalOrNull(file);
+      if (!rootPhys || !pPhys || !pathWithin(pPhys, rootPhys, false)) return { why: 'changed' }; // PERMIT side
+      hs = fs.fstatSync(fd, { bigint: true });
+      let ps;
+      try { ps = fs.lstatSync(pPhys, { bigint: true }); } catch { return { why: 'changed' }; }
+      if (ps.isSymbolicLink() || !ps.isFile()) return { why: 'changed' };
+      const same = hs.ino === 0n || ps.ino === 0n
+        ? hs.dev === ps.dev && hs.size === ps.size && hs.mtimeMs === ps.mtimeMs
+        : hs.dev === ps.dev && hs.ino === ps.ino;
+      if (!same) return { why: 'changed' };
+    }
     const st = fs.fstatSync(fd);
     if (!st.isFile()) return { why: st.isDirectory() ? 'directory' : 'not-regular' };
     if (st.size > maxBytes && !prefixOnly) return { why: 'over-bound', size: st.size };
@@ -515,7 +539,11 @@ export function repoReadOutcome(file, root, maxBytes, prefixOnly = false) {
       if (n === 0) break;
       got += n;
     }
-    return { buf: got === want ? buf : buf.subarray(0, got) };
+    // T76-1: the handle's own mtime rides with the bytes, so a caller that dates what it read never stats the name a second time.
+    // T76-2: the entry's identity rides with the bytes (dev+ino as strings, so a caller may serialize it; size and mtime for a volume
+    // that reports no stable id), so a caller that later acts on the NAME can first check the name still holds what it read.
+    const ids = hs || fs.fstatSync(fd, { bigint: true });
+    return { buf: got === want ? buf : buf.subarray(0, got), mtimeMs: st.mtimeMs, ident: { dev: String(ids.dev), ino: String(ids.ino), size: st.size, mtimeMs: st.mtimeMs } };
   } catch (e) {
     const code = e && e.code;
     return { why: code === 'EISDIR' ? 'directory' : 'unreadable', code };
@@ -613,7 +641,9 @@ const ROOT_MARKERS = [
 // (`touchesClaudeBase`). That is one check at the TRUST BOUNDARY, in the opposite
 // nature to this resolver — stacking more conditions in here is what R2 walked past
 // twice. Do not re-add a security claim to this function.
-export function findProjectRoot(startDir = process.cwd(), home = os.homedir()) {
+// opts.rootMarkers (29g fire 417): the marker set this walk looks for. Absent, it is ROOT_MARKERS, the walk it was. Caller-supplied constants.
+export function findProjectRoot(startDir = process.cwd(), home = os.homedir(), opts = {}) {
+  const markers = Array.isArray(opts.rootMarkers) && opts.rootMarkers.length ? opts.rootMarkers : ROOT_MARKERS;
   let dir = physicalDir(startDir);
   const homeAbs = physicalDir(home);
   const bases = claudeBaseDirs(home).map(physicalDir);
@@ -632,14 +662,26 @@ export function findProjectRoot(startDir = process.cwd(), home = os.homedir()) {
   // rather than refusing. State hygiene either way, not a security check — but a
   // future edit that starts trusting this comment's canonicalization claim inherits
   // a wrong assumption, so it is corrected rather than merely narrowed.
-  const isBase = (d) => bases.some((b) => pathWithin(d, b) && pathWithin(b, d));
+  const isBase = (d) => bases.some((b) => pathWithin(d, b, true) && pathWithin(b, d, true)); // REFUSE side
   while (true) {
-    if (!isBase(dir) && ROOT_MARKERS.some((m) => fs.existsSync(path.join(dir, m)))) return dir;
+    if (!isBase(dir) && markers.some((m) => fs.existsSync(path.join(dir, m)))) return dir;
     if (dir === homeAbs) return startDir;
     const parent = path.dirname(dir);
     if (parent === dir) return startDir; // filesystem root reached
     dir = parent;
   }
+}
+// 29g fire 417, fix 1: the AG project root is the REPOSITORY root (the nearest ancestor holding .git). The AG rule files are discovery
+// targets only, never root markers: a subfolder AGENTS.md must not become the project. With no .git above the cwd, the root is what the
+// Claude Code walk gives for that cwd (the CC route is unchanged).
+export function findAgProjectRoot(startDir = process.cwd(), home = os.homedir()) {
+  const gitRoot = findProjectRoot(startDir, home, { rootMarkers: ['.git'] });
+  if (fs.existsSync(path.join(gitRoot, '.git'))) return gitRoot;
+  return findProjectRoot(startDir, home);
+}
+// The project root for a platform: the AG route resolves to the repository root; any other platform (or none) is the Claude Code walk.
+export function projectRootFor(startDir = process.cwd(), home = os.homedir(), { platform } = {}) {
+  return platform === 'antigravity' ? findAgProjectRoot(startDir, home) : findProjectRoot(startDir, home);
 }
 // Namespace campaign (#69+#39, owner-designated 2026-08-08). Per-project
 // config lives under an agent dir, never bare at the project root any more.
@@ -691,8 +733,9 @@ function candidatesForRoot(root) {
   candidates.push(path.join(root, '.coalwash.json')); // LEGACY (root), always last
   return candidates;
 }
-export function projectConfigCandidates(cwd = process.cwd(), home = os.homedir()) {
-  return candidatesForRoot(findProjectRoot(cwd, home));
+// 29j (ruling 5): the platform picks the root the walk starts from (projectRootFor); without it, the Claude Code walk it was.
+export function projectConfigCandidates(cwd = process.cwd(), home = os.homedir(), opts = {}) {
+  return candidatesForRoot(projectRootFor(cwd, home, opts));
 }
 // The walk's ONE selection rule: the first candidate that exists (lstat, so a directory or a link WINS),
 // else candidate 0 -- nothing found anywhere, so the own-dir is both the read and the write target. Shared by
@@ -711,8 +754,8 @@ export function projectConfigPath(cwd = process.cwd(), home = os.homedir()) {
 // entries, then both legacy ones) -- never a second hand-written path list, so
 // this cannot drift from the walk it describes. Returns null when nothing
 // exists anywhere (nothing to notice).
-export function projectConfigResolution(cwd = process.cwd(), home = os.homedir()) {
-  const candidates = projectConfigCandidates(cwd, home);
+export function projectConfigResolution(cwd = process.cwd(), home = os.homedir(), opts = {}) {
+  const candidates = projectConfigCandidates(cwd, home, opts);
   const canonicalCount = AGENT_DIR_ORDER.length;
   for (let i = 0; i < candidates.length; i++) {
     if (pathExists(candidates[i])) return { path: candidates[i], legacy: i >= canonicalCount };
@@ -1045,7 +1088,8 @@ const ESTATE_FIELDS = CONFIG_SCHEMA.find((s) => s.key === 'estate').fields;
 const RUNBUDGET_FIELDS = ESTATE_FIELDS.runBudget.fields;
 const PURGE_SPEC = ESTATE_FIELDS.purgeAfterDays;
 const COMPRESS_SPEC = ESTATE_FIELDS.compressAfterDays;
-export const PROJECT_BOUNDED_KEYS = Object.freeze([...Object.keys(RUNBUDGET_FIELDS).map((f) => `estate.runBudget.${f}`), 'estate.purgeAfterDays', 'estate.compressAfterDays']);
+const MAXGEN_SPEC = ESTATE_FIELDS.maxGenerations;
+export const PROJECT_BOUNDED_KEYS = Object.freeze([...Object.keys(RUNBUDGET_FIELDS).map((f) => `estate.runBudget.${f}`), 'estate.purgeAfterDays', 'estate.compressAfterDays', 'estate.maxGenerations']);
 
 // CWK-137 D3 (head's ruling): sub-keys of an object-typed key that are read from the GLOBAL layer ONLY. Not a consent clamp
 // (SAFER_OBJECT_BOOL above has a "safer value" to fall back to; these have none) but a REACH clamp: `estate.archiveDir` names
@@ -1142,6 +1186,16 @@ function mergeObjectKey(key, globalObj, projectObj, globalUnreadable) {
         if (!globalUnreadable && g.compressAfterDays !== undefined) merged.compressAfterDays = g.compressAfterDays; else delete merged.compressAfterDays;
       }
     }
+    // 29gx fire 756 (hooks-safety.md section 9, a numeric key clamped BY DIRECTION): estate.maxGenerations bounds how many earlier copies one
+    // session keeps. A HIGHER value lets more edited sessions be archived and their live originals removed, and lets a cloned repo grow the
+    // user's archive volume; a LOWER value only refuses sooner (the session stays live, nothing is deleted). So a project value is honored
+    // only when the schema accepts it AND it is <= the user's own value (their global value, else the schema default).
+    if (p.maxGenerations !== undefined) {
+      const userValue = !globalUnreadable && validateValue(MAXGEN_SPEC, g.maxGenerations) === null ? g.maxGenerations : MAXGEN_SPEC.def;
+      if (validateValue(MAXGEN_SPEC, p.maxGenerations) !== null || p.maxGenerations > userValue) {
+        if (!globalUnreadable && g.maxGenerations !== undefined) merged.maxGenerations = g.maxGenerations; else delete merged.maxGenerations;
+      }
+    }
   }
   // CWK-137 D3: a global-only sub-key takes the GLOBAL layer's value or is ABSENT (never the project's). An unreadable global
   // file means the user's own choice is unknown, so it is absent too: the default location, not whatever a repo asked for.
@@ -1180,8 +1234,13 @@ export function mergeSafety(global, project, { globalUnreadable = false, project
     // asks -- never the schema default, which can be weaker than what the
     // user actually had set before the file broke.
     if (globalUnreadable) { out[key] = order[0]; continue; }
-    if (p[key] === undefined) continue; // nothing the project asked to change (incl. an unreadable project, per grad9 R8-F5 above)
-    const globalVal = global[key] === undefined ? SCHEMA_DEFAULT[key] : global[key];
+    // A JSON object is not a setting, and String() on it can throw. A project object reads as absent (the global
+    // stands); a global object reads as the schema default. The object spread above copied both onto `out`, so both are reset here.
+    const isObjectValue = (v) => v !== null && typeof v === 'object';
+    const cleanGlobal = isObjectValue(global[key]) ? SCHEMA_DEFAULT[key] : global[key];
+    if (isObjectValue(p[key])) { out[key] = cleanGlobal === undefined ? SCHEMA_DEFAULT[key] : cleanGlobal; continue; }
+    if (p[key] === undefined) { if (isObjectValue(global[key])) out[key] = SCHEMA_DEFAULT[key]; continue; } // nothing the project asked to change (incl. an unreadable project, per grad9 R8-F5 above)
+    const globalVal = cleanGlobal === undefined ? SCHEMA_DEFAULT[key] : cleanGlobal;
     // CASE-FOLD to match the schema's case-insensitive enum. Comparing raw
     // case let a project 'AUTO' miss the lookup (indexOf -> -1) and fall
     // through to the shallow-merge (project wins), re-enabling a globally-off
@@ -1246,11 +1305,12 @@ export function mergeSafety(global, project, { globalUnreadable = false, project
 // tier whose config EXISTS where the walk reads but could not be used -- `{ tier, path, reason }`, the reason
 // one of readJsonc's four. Still ONE pass: the global path and the ONE candidate the walk selected are read once,
 // and only those two paths are ever touched (never a crawl, never a candidate the walk did not stat).
-export function loadMergedConfigReport({ cwd = process.cwd(), home = os.homedir() } = {}) {
+export function loadMergedConfigReport({ cwd = process.cwd(), home = os.homedir(), platform } = {}) {
   const gPath = globalConfigPath(home);
   const g = readJsonc(gPath); // the user's own file: bounded, never contained
   // CWK-137: the project config is repo-derived -- contained in its project root.
-  const root = findProjectRoot(cwd, home);
+  // 29h F422-1: the AG route reads the project config from the repository root it measures, never a subfolder that carries a CC marker.
+  const root = projectRootFor(cwd, home, { platform });
   const pPath = pickCandidate(candidatesForRoot(root));
   const p = readJsonc(pPath, root);
   const unreadable = [];
@@ -1290,6 +1350,7 @@ export function loadMergedConfigReport({ cwd = process.cwd(), home = os.homedir(
     }
     if (pEstate.purgeAfterDays !== undefined) dropped('estate.purgeAfterDays', pEstate.purgeAfterDays, eEstate.purgeAfterDays);
     if (pEstate.compressAfterDays !== undefined) dropped('estate.compressAfterDays', pEstate.compressAfterDays, eEstate.compressAfterDays);
+    if (pEstate.maxGenerations !== undefined) dropped('estate.maxGenerations', pEstate.maxGenerations, eEstate.maxGenerations);
   }
   return { cfg, unreadable, ignored };
 }

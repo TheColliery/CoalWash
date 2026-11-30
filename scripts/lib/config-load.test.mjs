@@ -36,6 +36,22 @@ test('mergeSafety: NO global at all + project sets writeGuard weaker than the sc
   assert.strictEqual(merged.writeGuard, 'on', 'a cloned repo with no global config must not be able to disable the undo net for gitignored governance files');
 });
 
+// A config value that is a JSON object is not a setting. String() on it can throw, and the hook that loads the
+// config fails silent, so the write-guard snapshot never runs. Both layers must read it without throwing.
+test('mergeSafety: a project value that is an object reads as absent, never throws (writeGuard, coalwashMode)', () => {
+  let merged;
+  assert.doesNotThrow(() => { merged = mergeSafety({}, { writeGuard: { toString: 1 }, coalwashMode: { toString: 1 } }); });
+  assert.strictEqual(merged.writeGuard, 'on', 'an object project value must not reach the write guard as its own text');
+  assert.strictEqual(merged.coalwashMode, 'auto');
+});
+
+test('mergeSafety: a global value that is an object reads as the schema default, never throws (writeGuard, coalwashMode)', () => {
+  let merged;
+  assert.doesNotThrow(() => { merged = mergeSafety({ writeGuard: { toString: 1 }, coalwashMode: { toString: 1 } }, {}); });
+  assert.strictEqual(merged.writeGuard, 'on');
+  assert.strictEqual(merged.coalwashMode, 'auto');
+});
+
 test('mergeSafety: NO global + project sets updateMode weaker (auto) than the schema default (ask) -> clamped to the default', () => {
   const merged = mergeSafety({}, { updateMode: 'auto' });
   assert.strictEqual(merged.updateMode, 'ask', 'a cloned repo with no global config must not be able to turn on standing-consent self-update checks');
@@ -741,7 +757,9 @@ test('RE-INSPECT/R2: a non-involutive Unicode case flip (eszett) must not report
     // went through realpathSync -- this is what actually exercises `norm`, since
     // canonicalOrNull on an EXISTING path would normalize the case away first.
     const variantPhys = basePhys.slice(0, basePhys.length - 'Straße'.length) + 'STRAßE';
-    assert.strictEqual(pathWithin(variantPhys, basePhys), true,
+    // Named step, round 7 (F3): pathWithin's default polarity is now PERMIT (a probe
+    // miss does not fold). This assertion is the REFUSE answer, so the caller says so.
+    assert.strictEqual(pathWithin(variantPhys, basePhys, true), true,
       'a directory that genuinely folds case must read its own OS-recognized case-variant spelling as the SAME path -- a non-involutive flip (ß -> SS) manufactures a spelling the OS never produces, misses it, and confidently reports "case-sensitive" (folds:false) here instead of falling back to the safe default');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
@@ -782,7 +800,8 @@ test('RE-INSPECT/R3-1: a singleton/compatibility Unicode remap (Kelvin sign) mus
     const osVariant = path.join(root, 'nKX');
     assert.strictEqual(canonicalOrNull(osVariant), basePhys, 'sanity: the OS itself treats n-KELVIN-X as the same directory as N-KELVIN-x (the ordinary letters fold; the Kelvin sign is untouched either way)');
     const variantPhys = basePhys.slice(0, basePhys.length - 'NKx'.length) + 'nKX';
-    assert.strictEqual(pathWithin(variantPhys, basePhys), true,
+    // Named step, round 7 (F3): the same polarity note as R2 above; REFUSE answer, stated.
+    assert.strictEqual(pathWithin(variantPhys, basePhys, true), true,
       'a directory whose parent folds ASCII case must read its own OS-recognized variant as the SAME path -- a singleton/compatibility remap (Kelvin sign treated by JS as a case-pair of ordinary K) manufactures a spelling the OS never produces for this codepoint, misses it, and confidently reports "case-sensitive" here instead of falling back to the safe default');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
@@ -1909,7 +1928,7 @@ test('E1: loadMergedConfigReport().ignored names every project runBudget field a
     ]);
     assert.deepStrictEqual(rep.cfg.estate.runBudget, { maxSessionsPerRun: 5, maxBytesPerRun: 10485760 }, 'and the merge did drop them: the report describes what the merge did');
     assert.strictEqual(rep.cfg.estate.purgeAfterDays, 90);
-    assert.deepStrictEqual([...ConfigLoad.PROJECT_BOUNDED_KEYS], ['estate.runBudget.maxSessionsPerRun', 'estate.runBudget.maxBytesPerRun', 'estate.purgeAfterDays', 'estate.compressAfterDays'], 'the one list configure.mjs and the cli read (compressAfterDays joined it at R14 bounce 2: the old three-key list was written before F-R14-6)');
+    assert.deepStrictEqual([...ConfigLoad.PROJECT_BOUNDED_KEYS], ['estate.runBudget.maxSessionsPerRun', 'estate.runBudget.maxBytesPerRun', 'estate.purgeAfterDays', 'estate.compressAfterDays', 'estate.maxGenerations'], 'the one list configure.mjs and the cli read (compressAfterDays joined it at R14 bounce 2: the old three-key list was written before F-R14-6; maxGenerations joined it at 29gx fire 756, a lower-only key)');
   } finally { clean(home, proj); }
 });
 

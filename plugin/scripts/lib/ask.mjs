@@ -21,6 +21,9 @@
 // context-injection line. This module only moves STRING-BUILDING out of the
 // hook into tested, reusable, agent-composition-free code.
 
+import { fileURLToPath } from 'node:url';
+import { escapeRawControls } from './receipt.mjs';
+
 export const ANSWER_FIRST_REMINDER =
   "Answer the user's ORIGINAL message for this turn FIRST if you have not already — this ask/directive rides at the END of your response, never before it. Once it resolves, return to (or continue) answering that original message; never treat this as the whole turn.";
 
@@ -62,7 +65,7 @@ function spawnBillLine(spawns) {
 
 // (0m note: the old `ceilingAsk` ทำ/later template died with the forceMode
 // knob — force at FULL is unconditional now, so no "suppressed/disarmed
-// FULL" state exists to ask about, and OBESE never asks by ruling. The
+// FULL" state exists to ask about, and a plain OBESE crossing never asks by ruling (a return is asked; see returnAsk). The
 // wizard-escalation template below is the ONE surviving ask.)
 
 // The FULL force directive — UNCONDITIONAL (0m "FORCE = THE FREE TIER, NO
@@ -101,7 +104,7 @@ export function forceAuto(opts) {
 // ask is REMOVED, main-adjudicated per the thrice-reconfirmed 0f ruling
 // "OBESE never asks, no matter what"): standing config IS the consent (the
 // same "config is a valid consent form" shape as rot-canary's
-// autoFixMode), so no ask fires on this band, ever. Unlike FULL's force,
+// autoFixMode), so no ask fires on this band for a plain crossing (a store back at its pre-wash content is asked; see returnAsk). Unlike FULL's force,
 // this needs no break-even proof: Quick is free/mechanical, so there is no
 // "is it worth paying for" question to prove. Safety claim (honest form,
 // never "cuts nothing wrong"): reversible-by-construction (snapshot +
@@ -116,14 +119,30 @@ export function obeseAutoQuick(opts) {
   return `[CoalWash] memory crossed the OBESE ceiling (fat ~${fat} tok) — the configured exercise is quick.${payback} standing config authorizes the free mechanical Quick pass NOW, no ask — run it (stage-only; every cut is snapshot-backed and revertible), then push ONLY the one-line result (receipt.mjs's oneLineResult — no full receipt block, no narration). ALWAYS push that line, even when the pass cut nothing: a silent run is indistinguishable from no run at all. Render its prose in the user's language; keep the numbers and the unit \`tok\` verbatim. This fires once per crossing, not per session — and a NEW crossing arms on each new lump of fat, never on a timer and never on an unchanged plateau. ${ANSWER_FIRST_REMINDER}`;
 }
 
+// 701 (BB-469): a store found back at the content it had before the last wash.
+// An ATTENDED session is asked once, and nothing is washed before the answer
+// (auto included). The answers are "wash again" or "leave it" (the return-leave verb).
+export function returnAsk(opts) {
+  const { fatTokens, breakEven } = opts || {};
+  const fat = Number.isFinite(fatTokens) ? Math.round(fatTokens) : 0;
+  const payback = paybackLine(breakEven, 'quick');
+  const CLI = fileURLToPath(new URL('./cli.mjs', import.meta.url));
+  return `[CoalWash] the store came back to the content it had before the last wash (fat ~${fat} tok).${payback} Nothing was washed, and nothing will be washed until the user answers. Ask the user ONE question through your question tool, in the user's language: the store is back at its pre-wash content, so wash it again now? Offer exactly two options: "wash again" (run an ordinary wash per the coalwash skill, with its snapshot and gates) / "leave it" (run node ${CLI} return-leave from the project folder, then say nothing more). Keep the numbers and the unit \`tok\` verbatim. ${ANSWER_FIRST_REMINDER}`;
+}
+// 701: the same return, when no user can answer. It states what happened and is said once per session (the crossing stays armed).
+export function returnUnattended(opts) {
+  const fat = Number.isFinite(opts && opts.fatTokens) ? Math.round(opts.fatTokens) : 0;
+  return `[CoalWash] the store came back to the content it had before the last wash (fat ~${fat} tok). Nothing was washed. It will be asked about when a user is present, and this line is not repeated this session.`;
+}
+
 // The wizard-escalation ask (queue 0f, "AUTHORITATIVE 3-FLOW" — SUPERSEDES
 // 0e "THE OBESE LOOP": same mechanism, trigger band relocated OBESE->FULL):
 // fires when a FULL force-run has already tried Quick this episode
 // (quickTried) and the store is STILL over the FULL capacity ceiling.
 // Mechanical cutting is exhausted; only the wizard's semantic tier (the
 // zero-context outsider) can judge what remains, so this IS a real
-// two-button ask — the ONE site the ask survives for (0d: OBESE is
-// auto-Quick-silent, it never asks). Frequency is gated by fat GROWTH, never
+// two-button ask — one of two sites the ask survives for (the other is returnAsk; 0d: a plain OBESE crossing is
+// auto-Quick-silent and never asks). Frequency is gated by fat GROWTH, never
 // a clock (caliper.recordCrossing's own lastEscalationFat check) — every
 // firing rides a genuinely NEW fat lump, never a re-nag of the same
 // unchanged plateau.
@@ -143,7 +162,13 @@ export function obeseAutoQuick(opts) {
 // statement is that the muscle is UNMEASURED, not that it is muscle.
 // `cause: 'capacity-unmeasured'` selects it; absent/anything else keeps the
 // pre-CWK-081 text byte-for-byte, so every existing caller and pin is unmoved.
+// T-DREAM-1 (NF1): the ambient ask carries one plain sentence about the estate read, on both return branches. No measured number and
+// no read here: the hook stays estate-free, and the wizard's Full bill carries the measured line.
+const ESTATE_SENTENCE = "The Full run will also read this project's archived transcript sessions; their path and size are shown before it starts.";
 export function wizardEscalation(opts) {
+  return `${wizardEscalationText(opts)} ${ESTATE_SENTENCE}`;
+}
+function wizardEscalationText(opts) {
   const { fatTokens, breakEven, reorg, spawns, cause, hardCeilingTokens, capacitySource } = opts || {};
   const fat = Number.isFinite(fatTokens) ? Math.round(fatTokens) : 0;
   const payback = paybackLine(breakEven, 'wizard');
@@ -173,28 +198,43 @@ export function wizardEscalation(opts) {
 // code copies the bytes, never the agent). `classes` = the fidelity-gate drop
 // types present; `oversize` = the file exceeded the diff cap (snapshot stands,
 // diff skipped).
+// The one plain-argument rule for a double-quoted shell word: letters of any script, digits, marks, space and . _ , @ + = : ~ / \ -.
+// % is not plain (cmd.exe expands it inside double quotes), and a trailing backslash would escape the closing quote. configure.mjs
+// uses the same rule for the value it prints in a copy-paste hint.
+const PLAIN_SHELL_ARG = /^[\p{L}\p{M}\p{N} _.,@+=:~\/\\-]+$/u;
+export function plainShellArg(s) {
+  return PLAIN_SHELL_ARG.test(s) && !s.endsWith('\\');
+}
+
 export function seatbeltAdvisory(opts) {
   const { file, classes, snapshotPath, oversize } = opts || {};
-  const PLAIN_SHELL_ARG = /^[\p{L}\p{M}\p{N} _.,@%+=:~\/\\-]+$/u; // CWK-162 A6: see the note below the snapshot name
+  const plainArg = plainShellArg;
+  // A name that begins with - would be read as a flag, so it is never a plain name.
+  const plainName = (s) => plainArg(s) && !s.startsWith('-');
   const f = typeof file === 'string' && file ? file : '(unknown file)';
   const snap = typeof snapshotPath === 'string' && snapshotPath ? snapshotPath : '';
-  // CWK-162 (AI Deep Scan A6): the file name is repo-controlled, and the restore line is text an agent is told to ACT on. A name
-  // such as $(touch PWNED).md inside the double quotes of "${f}" is command substitution. The ready-made redirect line is
-  // therefore emitted only when BOTH the target and the snapshot name are plain (letters of any script, digits, marks, space and
-  // . _ , @ % + = : ~ / \ -) and the path does not end in a backslash (which would escape the closing quote); anything else
-  // gets the verb and a placeholder with NO path interpolated into any command. Unicode letters stay plain on purpose: a Thai or
-  // Japanese file name is inert inside double quotes and is a normal name in this house.
   const snapName = snap ? snap.split(/[\\/]/).pop() : '';
-  const plainArg = (s) => PLAIN_SHELL_ARG.test(s) && !s.endsWith('\\');
-  const restoreCmd = plainArg(f) && plainArg(snapName)
-    ? ` (or \`node scripts/lib/cli.mjs writeguard-restore ${snapName} > "${f}"\`)`
-    : ' (this file\'s path holds characters a shell would interpret, so no ready-made redirect line is given: `node scripts/lib/cli.mjs writeguard-restore <the snapshot file name above>` prints the original to stdout)';
-  const recover = snap ? ` A byte-exact pre-edit snapshot is at ${snap} — copy it back${restoreCmd} if the drop was a slip; never re-type the lost content, restore the real bytes.` : '';
+  // The installed cli.mjs, by absolute path, so the printed command never runs a copy beside the repository being read. The
+  // the CLI writes the --out file itself, after the bytes verify, so no shell redirect is printed and a failed restore cannot empty
+  // a file it names.
+  const CLI = fileURLToPath(new URL('./cli.mjs', import.meta.url));
+  // Printed values are escaped where they are printed. A ready-made command only ever holds plain values, so it needs no escape.
+  const shownFile = escapeRawControls(f);
+  const shownSnap = escapeRawControls(snap);
+  const readyMade = plainArg(CLI) && plainName(snapName) && plainArg(f);
+  // The CLI creates the --out file only after it has verified the bytes, and refuses a name already taken, so the printed line
+  // never takes a shell redirect. A failed restore writes nothing, which is why the next step waits on success.
+  const restoreCmd = readyMade
+    ? ` (or \`node "${CLI}" writeguard-restore "${snapName}" --out "${shownFile}.restored"\`, then, only if it succeeded, replace the file with it)`
+    : (plainArg(CLI)
+      ? ` (no ready-made command, because a shell would read part of this file's path or the snapshot name: write the snapshot file name above to a one-line file with your own file tool, then \`node "${CLI}" writeguard-restore --from <that file> --out <a new file>\` writes the original to that new file, verified first)`
+      : ' (no ready-made command, because a shell would read part of this file\'s path or the snapshot name: the write-guard CLI is cli.mjs beside the plugin\'s scripts/lib, write the snapshot file name above to a one-line file with your own file tool, then run writeguard-restore --from <that file> --out <a new file> from the cli.mjs beside the plugin scripts/lib folder; it writes the original to that new file, verified first)');
+  const recover = snap ? ` A byte-exact pre-edit snapshot is at ${shownSnap} — restore it${restoreCmd} if the drop was a slip; never re-type the lost content, restore the real bytes.` : '';
   if (oversize) {
-    return `[CoalWash] write-guard (FYI, not an error, not a block): ${f} is a class-B governance/memory file over the diff-size cap — a pre-edit snapshot was taken but the fidelity diff was skipped (file oversize).${recover}`;
+    return `[CoalWash] write-guard (FYI, not an error, not a block): ${shownFile} is a class-B governance/memory file over the diff-size cap — a pre-edit snapshot was taken but the fidelity diff was skipped (file oversize).${recover}`;
   }
   const list = Array.isArray(classes) && classes.length ? classes.join(', ') : 'structured tokens';
-  return `[CoalWash] write-guard (FYI, not an error, not a block): after this edit, ${f} no longer contains some ${list} it had at the start of the session — a deliberate cut is fine, this only flags it in case it was a slip.${recover}`;
+  return `[CoalWash] write-guard (FYI, not an error, not a block): after this edit, ${shownFile} no longer contains some ${list} it had at the start of the session — a deliberate cut is fine, this only flags it in case it was a slip.${recover}`;
 }
 
 // The FULL(externalize) advisory — pure information, never an ask (a wash

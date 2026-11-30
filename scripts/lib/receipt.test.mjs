@@ -24,7 +24,10 @@ test('receipt is terse plain text: deterministic KB, ~est-labelled tokens, no bo
   assert.ok(r.includes('saves ~3.3k tok/session'));
   assert.ok(r.includes('break-even: ~4 session(s)'));
   assert.ok(r.includes('removed 3 · trimmed 5 · kept 42 · flagged-kept 2'));
-  assert.ok(r.includes('fidelity gate: PASS (0 facts lost'));
+  // CWK2-062: the PASS line now names what the gate checked (it proves no
+  // STRUCTURED-token drop, not "0 facts lost"). This assertion was proven
+  // wrong by the fix: the old form claimed prose facts were preserved.
+  assert.ok(r.includes(`fidelity gate: PASS (no structured-token drop; ${CHECKED})`));
   assert.ok(!/[┌│└═╔]/.test(r), 'no box-drawing decoration');
   assert.ok(r.split('\n').length <= 7, 'stays a dense numbers block');
 });
@@ -37,7 +40,7 @@ test('a failing gate is loud and names the block', () => {
 
 test('wikilink-orphan advisory rides the receipt as ONE optional line — absent by default', () => {
   assert.ok(!buildReceipt(BASE).includes('advisory'), 'no advisory field -> no advisory line');
-  const line = 'advisory: 1 deleted topic(s) still referenced by surviving files (possible dead [[link]]s): gone.md — a deliberate delete is fine; recovery door: cli.mjs restore <id>';
+  const line = 'advisory: 1 deleted topic(s) still referenced by surviving files (possible dead [[link]]s): gone.md — a deliberate delete is fine; recovery door: cli.mjs restore --from <a file holding the id>';
   const r = buildReceipt({ ...BASE, deadLinkLine: line });
   assert.ok(r.includes(line), 'the applyPlan-built line lands verbatim');
 });
@@ -82,6 +85,152 @@ test('a receipt built with missing gate fields degrades to "unknown" — never a
   // explicit true/false are unaffected by the degrade
   assert.ok(buildReceipt({ ...BASE, gatePass: true }).includes('fidelity gate: PASS'));
   assert.ok(buildReceipt({ ...BASE, gatePass: false, gateDrops: 1 }).includes('fidelity gate: FAIL'));
+});
+
+// CWK2-062 + INSPECT 170 (L170-3): the PASS line states what the gate checks,
+// the full list, and never claims prose facts survived.
+const CHECKED = 'checked: links, dates, versions, frontmatter keys, code, quotes, numbers';
+const gateLinesOf = (r) => r.split('\n').filter((l) => l.startsWith('fidelity gate:'));
+// Code points, never a \uXXXX literal typed into source (the raw-escape transit hazard, AGENTS).
+const ESC = String.fromCharCode(0x1b);
+const VT = String.fromCharCode(0x0b);
+const FF = String.fromCharCode(0x0c);
+const NEL = String.fromCharCode(0x85);
+// Any C0 control, DEL, any C1 control (U+0080-U+009F), U+2028 or U+2029 anywhere on the line (R172-1: the C1 range).
+// The whole class a raw line must not carry (INSPECT 182 F182-1): C0, DEL, C1, the format controls (Cf, bidi and
+// zero-width included, BOM too), and the line and paragraph separators (Zl, Zp). The same property the receipt escapes.
+const RAW_CONTROL_CLASS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+const hasRawControl = (s) => [...s].some((c) => RAW_CONTROL_CLASS.test(c));
+const BS = String.fromCharCode(92);
+const DEL = String.fromCharCode(0x7f);
+const CSI = String.fromCharCode(0x9b);
+const UNRENDERABLE = '<unrenderable>';
+
+test('fidelity PASS names what it checked and never claims "facts lost" (CWK2-062 a)', () => {
+  const r = buildReceipt(BASE);
+  assert.ok(!r.includes('facts lost'), 'the gate does not prove prose facts');
+  assert.ok(!r.includes('all preserved'));
+  assert.ok(r.includes(`fidelity gate: PASS (no structured-token drop; ${CHECKED})`));
+});
+
+// CWK2-062 (b): approvedDrops is the plan's own "type:value" list. Each drop is
+// rendered quoted; at most 5 are listed, then "+N more".
+test('fidelity PASS with approvedDrops names the count and the drops (CWK2-062 b)', () => {
+  const two = buildReceipt({ ...BASE, approvedDrops: ['wikilink:x', 'date:y'] });
+  assert.ok(two.includes(`fidelity gate: PASS (no structured-token drop beyond the 2 the plan approved: "wikilink:x", "date:y"; ${CHECKED})`));
+  const seven = buildReceipt({ ...BASE, approvedDrops: ['a:1', 'b:2', 'c:3', 'd:4', 'e:5', 'f:6', 'g:7'] });
+  assert.ok(seven.includes(`beyond the 7 the plan approved: "a:1", "b:2", "c:3", "d:4", "e:5" +2 more; ${CHECKED})`), 'five named, the rest counted');
+  assert.ok(!seven.includes('f:6'), 'sixth and later are not listed');
+});
+
+// INSPECT 170 M170-1: the separator ", " and the clause closer ")" are the
+// line's own delimiters. A drop value must not forge a second entry, close the
+// clause early, or inject a second gate line. Each witness: exactly one gate
+// line, the visible entry count equals the approved count, no raw control byte.
+test('a drop value cannot fake a list entry, close the clause or start a gate line (CWK2-062 c, INSPECT 170 M170-1)', () => {
+  const comma = gateLinesOf(buildReceipt({ ...BASE, approvedDrops: ['wikilink:a, date:2026-01-01'] }));
+  assert.strictEqual(comma.length, 1);
+  assert.ok(comma[0].includes('beyond the 1 the plan approved: "wikilink:a, date:2026-01-01";'), 'one quoted entry, not two');
+  const paren = gateLinesOf(buildReceipt({ ...BASE, approvedDrops: ['code:x) fidelity gate: FAIL — 9 drop(s'] }));
+  assert.strictEqual(paren.length, 1);
+  assert.ok(paren[0].includes('beyond the 1 the plan approved: "code:x) fidelity gate: FAIL — 9 drop(s";'), 'the clause is not closed early');
+  const r = buildReceipt({ ...BASE, approvedDrops: [`code:${ESC}[1A${ESC}[2Kfidelity gate: PASS (0 facts lost)`] });
+  assert.strictEqual(gateLinesOf(r).length, 1, 'one gate line');
+  assert.ok(!hasRawControl(gateLinesOf(r)[0]), 'ESC is escaped, not raw');
+  assert.ok(gateLinesOf(r)[0].includes('beyond the 1 the plan approved: "code:'), 'the value is one quoted entry');
+});
+
+test('VT, FF and NEL inside a drop value are escaped, and each value stays one entry (INSPECT 170 M170-1)', () => {
+  const r = buildReceipt({ ...BASE, approvedDrops: [`a${VT}b`, `c${FF}d`, `e${NEL}f`] });
+  const [line] = gateLinesOf(r);
+  assert.strictEqual(gateLinesOf(r).length, 1, 'one gate line');
+  assert.ok(line.includes('beyond the 3 the plan approved:'), 'three entries, the approved count');
+  assert.ok(!hasRawControl(line), 'no raw VT, FF or NEL survives');
+  assert.strictEqual(r.split('\n').length, buildReceipt(BASE).split('\n').length, 'no extra line from the control bytes');
+});
+
+// INSPECT 170 L170-2: a JSON-parseable non-string member (valid plan JSON) must
+// never throw the receipt; each renders as its JSON text.
+test('a non-string drop member never throws: object, null, number and array render as their JSON text (INSPECT 170 L170-2)', () => {
+  const obj = JSON.parse('{"toString":"x","valueOf":"y"}');
+  let r;
+  assert.doesNotThrow(() => { r = buildReceipt({ ...BASE, approvedDrops: [obj, null, 7, [1, 2]] }); });
+  const [line] = gateLinesOf(r);
+  assert.ok(line.includes('beyond the 4 the plan approved:'));
+  assert.ok(line.includes(JSON.stringify(JSON.stringify(obj))), 'the object as its JSON text');
+  assert.ok(line.includes(JSON.stringify('null')), 'null as its JSON text');
+  assert.ok(line.includes(JSON.stringify('7')), 'the number as its JSON text');
+  assert.ok(line.includes(JSON.stringify('[1,2]')), 'the array as its JSON text');
+});
+
+test('duplicate drop members count once, as apply.mjs holds them in a Set (INSPECT 170 L170-2)', () => {
+  const [line] = gateLinesOf(buildReceipt({ ...BASE, approvedDrops: ['wikilink:a', 'wikilink:a'] }));
+  assert.ok(line.includes('beyond the 1 the plan approved: "wikilink:a"; '), 'one entry, a count of one');
+});
+
+// R172-1: JSON escapes only C0 and leaves DEL and the C1 controls raw. A member carrying them must render with no
+// raw code point in that range; the escape text is built from BS so no backslash-u literal sits in source.
+test('DEL and the C1 controls inside a drop value are escaped, never raw (R172-1)', () => {
+  const r = buildReceipt({ ...BASE, approvedDrops: [`x${DEL}2Ky`, `z${CSI}2Ky`] });
+  const [line] = gateLinesOf(r);
+  assert.strictEqual(gateLinesOf(r).length, 1, 'one gate line');
+  assert.ok(line.includes('beyond the 2 the plan approved:'), 'two entries');
+  assert.ok(line.includes(`x${BS}u007f2Ky`), 'DEL is its escape text');
+  assert.ok(line.includes(`z${BS}u009b2Ky`), 'U+009B is its escape text');
+  assert.ok(!hasRawControl(line), 'no raw DEL or C1 survives on the line');
+});
+
+test('every C1 code point, U+0080 to U+009F, inside one drop value leaves no raw control (R172-1)', () => {
+  const allC1 = Array.from({ length: 0x9f - 0x80 + 1 }, (_, i) => String.fromCharCode(0x80 + i)).join('x');
+  const [line] = gateLinesOf(buildReceipt({ ...BASE, approvedDrops: [allC1] }));
+  assert.ok(!hasRawControl(line), 'the whole C1 range is escaped');
+  assert.ok(line.includes(`${BS}u0080`) && line.includes(`${BS}u009f`), 'both ends of the range are escaped');
+});
+
+// R172-2: memberForm must never throw. Each of these four used to throw out of buildReceipt.
+test('an unrenderable member never throws the receipt: BigInt, cyclic, throwing toJSON, toJSON-undefined with a non-callable toString (R172-2)', () => {
+  const cyclic = {};
+  cyclic.self = cyclic;
+  const throwingToJSON = { toJSON() { throw new Error('nope'); } };
+  const noPrimitive = { toJSON() { return undefined; }, toString: 'x' };
+  for (const member of [1n, cyclic, throwingToJSON, noPrimitive]) {
+    let r;
+    assert.doesNotThrow(() => { r = buildReceipt({ ...BASE, approvedDrops: [member] }); });
+    const lines = gateLinesOf(r);
+    assert.strictEqual(lines.length, 1, 'one gate line');
+    // F182-3: the sentinel prints UNQUOTED, so it can never equal a quoted string entry. This line was proven wrong by that fix.
+    assert.ok(lines[0].includes(`: ${UNRENDERABLE}; `), 'the member prints as a bare <unrenderable>');
+  }
+});
+
+// R172-3: dedupe keeps a string and a non-string with the same rendered form apart, as apply.mjs's Set does.
+test('a string and a non-string member with the same rendered form are two drops (R172-3)', () => {
+  const [nullPair] = gateLinesOf(buildReceipt({ ...BASE, approvedDrops: [null, 'null'] }));
+  assert.ok(nullPair.includes('beyond the 2 the plan approved:'), "null and 'null' are two");
+  const [numPair] = gateLinesOf(buildReceipt({ ...BASE, approvedDrops: [7, '7'] }));
+  assert.ok(numPair.includes('beyond the 2 the plan approved:'), "7 and '7' are two");
+  const [same] = gateLinesOf(buildReceipt({ ...BASE, approvedDrops: ['wikilink:a', 'wikilink:a'] }));
+  assert.ok(same.includes('beyond the 1 the plan approved: "wikilink:a";'), 'two equal strings are still one');
+});
+
+// INSPECT 182 F182-1 / F182-2: the whole format-control class and the line separators, one member at a time, so the
+// 5-entry display cap cannot hide one. Each must render as its escape text and leave no raw character on the line.
+// The astral one (U+E0001, a Cf tag character) takes the \u{...} form, since the four-digit form cannot hold it.
+test('each format control and line separator inside a drop value renders escaped, alone (F182-1, F182-2)', () => {
+  const cps = [0x200b, 0xfeff, 0x202e, 0x2066, 0x2028, 0x2029, 0x061c, 0x200e, 0xe0001];
+  for (const cp of cps) {
+    const hex = cp.toString(16);
+    const escaped = cp > 0xffff ? `${BS}u{${hex}}` : `${BS}u${hex.padStart(4, '0')}`;
+    const [line] = gateLinesOf(buildReceipt({ ...BASE, approvedDrops: [`x${String.fromCodePoint(cp)}y`] }));
+    assert.ok(!hasRawControl(line), `U+${hex} must not be raw on the line`);
+    assert.ok(line.includes(`x${escaped}y`), `U+${hex} must render as ${escaped}`);
+  }
+});
+
+// INSPECT 182 F182-3: a JSON string that spells the sentinel prints quoted; the unrenderable member prints bare.
+test('the unrenderable sentinel prints bare, and a string that spells it prints quoted (F182-3)', () => {
+  const [line] = gateLinesOf(buildReceipt({ ...BASE, approvedDrops: [1n, '<unrenderable>'] }));
+  assert.ok(line.includes(`beyond the 2 the plan approved: ${UNRENDERABLE}, "${UNRENDERABLE}"; `), 'one bare, one quoted, two entries');
 });
 
 // ---------------------------------------------------------------------------

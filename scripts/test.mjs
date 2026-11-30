@@ -20,10 +20,13 @@ const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const TESTS = [
   'scripts/lib/jsonc.test.mjs',
+  'scripts/lib/jsonc-linear.test.mjs',
   'scripts/lib/config-schema.test.mjs',
   'scripts/lib/config-load.test.mjs',
   'scripts/lib/class-b.test.mjs',
   'scripts/lib/caliper.test.mjs',
+  'scripts/lib/postwash-look.test.mjs',
+  'scripts/lib/printed-fields.test.mjs',
   'scripts/lib/fidelity-gate.test.mjs',
   'scripts/lib/apply.test.mjs',
   'scripts/lib/input-contract.test.mjs',
@@ -45,18 +48,40 @@ const TESTS = [
   'scripts/lib/anchor-diff.test.mjs',
   'scripts/lib/estate.test.mjs',
   'scripts/lib/estate-archive.test.mjs',
+  'scripts/lib/estate-generations.test.mjs',
+  'scripts/lib/estate-walks.test.mjs',
+  'scripts/lib/listing-class.test.mjs',
+  'scripts/lib/root-table.test.mjs',
+  'scripts/lib/top-held.test.mjs',
+  'scripts/lib/held-unreadable.test.mjs', // 974 (F2, round 6): an entry whose real path cannot be taken is named, never dropped
+  'scripts/lib/case-held.test.mjs', // 976 (F1, round 6): containedIn compares by the probed case of the folder, never the platform
+  'scripts/lib/case-probe.test.mjs', // 989 (F3, round 7): the case probe reads a link at the flipped name as case-sensitive; pathWithin takes the refusing side per caller
+  'scripts/lib/estate-kill.test.mjs',
   'scripts/lib/retier.test.mjs',
+  'scripts/lib/writeguard-slot.test.mjs', // 655: a snapshot in a -N slot is listed and restored
+  'scripts/lib/from-file-bom.test.mjs', // 656 F656-4: the --from and --to-file readers strip a leading byte order mark
+  'scripts/lib/estate-evidence.test.mjs', // 670 (T-DREAM-1): the estate evidence lookup, read-only, project-scoped, capped
+  'scripts/lib/estate-evidence-674.test.mjs', // 674 (INSPECT 673): the bill with no flags, the line counts, scope, the caps while streaming, RE-TIER rows, the mutant kills
+  'scripts/lib/estate-evidence-680.test.mjs', // 680 (T-DREAM-1b, CodeRabbit t326 and RE-INSPECT 677): long tokens, the run-cap charge, the bounded stored hits
+  'scripts/lib/restore-argv-shell.test.mjs', // 653: the restore door never runs a planted name as a shell substitution
+  'scripts/lib/shipped-command-slots.test.mjs', // 653: no shipped command span carries an id or name placeholder
+  'scripts/lib/text-index.test.mjs', // 619: the shared prefix index behind exact substring counting (retier, estate-archive, fidelity-gate)
   'scripts/lib/gate-liveness.test.mjs',
   'scripts/lib/twin-pin.test.mjs',
   'scripts/lib/fixture-canonical.test.mjs',
   'scripts/lib/root-provenance.test.mjs',
   'scripts/lib/repo-fs.test.mjs',
+  'scripts/lib/read-containment.test.mjs',
+  'scripts/lib/self-ignore.test.mjs',
+  'scripts/lib/link-fence.test.mjs',
   'scripts/build-plugin.test.mjs',
   'scripts/verify.test.mjs',
+  'scripts/hooks-exec-form.test.mjs',
   'scripts/config-keys.test.mjs',
   'scripts/configure.test.mjs',
   'scripts/pointer-check.test.mjs',
   'scripts/link-check.test.mjs',
+  'scripts/front-door-links.test.mjs', // 16f: the canon front-door link check, adopted by blob
   'scripts/git-env.test.mjs',
   'scripts/lib/git-env-census.test.mjs',
   'scripts/lib/git-env-pins.test.mjs',
@@ -68,6 +93,9 @@ const TESTS = [
   'scripts/release-notes.test.mjs',
   'scripts/verify-release-shape.test.mjs',
   'scripts/lib/release-shape.test.mjs',
+  'scripts/lib/ag-conductor.test.mjs', // 29e: the AG transport's hermetic tests (airbag, sweep, gated Stop and SessionStart)
+  'scripts/lib/session-files.test.mjs', // 29ig fire 813 (CW-055): both routes' per-session files are swept by the next session
+  'scripts/agy-validate.test.mjs', // 29e: the agy validator on this dist; skips visibly where agy is absent
 ];
 
 // CWK-071 (node/runtime.md §7): process.exitCode + a natural exit at all three
@@ -135,6 +163,12 @@ async function main() {
     console.log(`${r.status} ${r.name || r.file}: ${r.reason}`);
     if (r.stdout || r.stderr) console.error(`--- ${r.name || r.file} (${r.status}) ---\n${r.stdout ?? ''}${r.stderr ?? ''}`);
   }
+  // 661: every skipped test gets its own SKIPPED line before the summary, as the canon's main() prints them (a skip is never silent).
+  // 876: then one TIME line per file that ran, as the canon's main() prints them, so CI's log sizes the per-file clock.
+  const { skippedLines } = wave;
+  const { timeLines } = wave;
+  for (const line of skippedLines(run.results)) console.log(line);
+  for (const line of timeLines(run.results)) console.log(line);
   const summary = wave.summarize(results, TESTS.length);
   console.log(summary.line);
   process.exitCode = summary.red ? 1 : 0;

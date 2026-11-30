@@ -29,7 +29,7 @@
 // ULTRA-COLD's gated path + the wash's adjudicated plan).
 //
 // ENVELOPE PROVENANCE (the numbers): targetTokens 4,125 = the cross-AI Tier-1
-// (hot memory-index) cap MEDIAN — CC 6,250 hard (the 25 KB index cap / 4) ·
+// (hot memory-index) cap MEDIAN — CC 6,250 hard (the 25,000-character index cap / 4) ·
 // Letta 10,000 hard · Zep 625 default · LangChain-legacy 2,000 default
 // (WHATSNEW-LEDGER row 27, 2026-07-16) — AND independently ~2% of the 200k
 // binding envelope (the user's minimax derivation: the min-of-max context the
@@ -47,16 +47,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import zlib from 'node:zlib';
-import { ccProjectSlug, ccMemoryDir, physicalOrNull, containedIn, physicalForCreate, detectPlatform, UNKNOWN_PLATFORM_FLAG } from './class-b.mjs';
-import { tokensEst } from './caliper.mjs';
-import { readRepoFileBounded, MAX_DOC_BYTES } from './config-load.mjs';
+import { ccProjectSlug, ccMemoryDir, physicalOrNull, containedIn, physicalForCreate, detectPlatform, UNKNOWN_PLATFORM_FLAG, heldPath } from './class-b.mjs';
+import { tokensEst, postWashSnapshot, restorePostWashSnapshot } from './caliper.mjs';
+import { claudeBaseDir, readRepoFileBounded, repoReadOutcome, MAX_DOC_BYTES, pathExists, repoEntryKind } from './config-load.mjs';
 import { gateFiles, checkFidelity, inventoryDropKeys } from './fidelity-gate.mjs';
-import { applyPlan, acquireLock, globalLockPath, isPinned } from './apply.mjs';
+import { applyPlan, acquireLock, globalLockPath, isPinned, lockLostHead, lockLeftNote, withLockLeft, LOCK_STALE_MS, restoreFile, writeDurable } from './apply.mjs';
 import { resolveArchiveDir, appendIndexRow } from './estate-archive.mjs';
+import { buildPrefixIndex, countNonOverlapping, PREFIX_K, INDEX_MIN_NEEDLES } from './text-index.mjs';
 import { anchorDiff, anchorDiffLine } from './anchor-diff.mjs';
+import { escapeRawControls } from './receipt.mjs'; // the printed store label goes through the room's one escaper
 
 export const OVERFLOW_BASENAME = 'retier-overflow.md';
-const OVERFLOW_POINTER = `- [RE-TIER overflow](${OVERFLOW_BASENAME}) — index lines demoted by the envelope (lossless; move a line back to re-promote it)`;
+export const OVERFLOW_POINTER = `- [RE-TIER overflow](${OVERFLOW_BASENAME}) — index lines demoted by the envelope (lossless; move a line back to re-promote it)`;
 const OVERFLOW_HEADER = `# RE-TIER overflow — index lines demoted by the envelope\n\n> Byte-identical lines moved down from MEMORY.md by RE-TIER. Move a line back to re-promote it; nothing here was summarized or deleted.\n\n`;
 const TOP_ANCHOR_N = 20; // the closing-check sample size (the locked spec's N)
 const CLAIM_FLAG_CAP = 20; // report readability cap on #55 flags, never a data cap
@@ -160,10 +162,11 @@ export function assertTreatmentAllowed(type, treatment) {
 // store collection (main memory store + agent-memory stores)
 // ---------------------------------------------------------------------------
 
-function readOrNull(p) {
+function readOrNull(p, storeDir) {
   // CWK-137: bounded and kind-gated -- a store under <project>/.claude/agent-memory is
-  // repo-derived. The path is contained by the caller; a refusal reads as unreadable.
-  return readRepoFileBounded(p, null, MAX_DOC_BYTES);
+  // repo-derived. E2-4: contained to the store's own physical directory ITSELF, so an index
+  // or topic planted as a link that resolves anywhere else reads as unreadable.
+  return readRepoFileBounded(p, storeDir, MAX_DOC_BYTES);
 }
 
 // A STORE = a directory holding a MEMORY.md index: the CC main memory dir
@@ -175,12 +178,25 @@ export function collectStores({ projectRoot = process.cwd(), home = os.homedir()
   const projPhys = physicalOrNull(projectRoot);
   const roots = [homePhys, projPhys].filter(Boolean);
   const stores = [];
+  const skipped = []; // a store refused by a named rule, reported on the returned array's `skipped` property
 
-  const addStore = (label, dir) => {
-    const phys = physicalOrNull(dir);
+  // 29pt fire 963, rows 24 and 25 (main's c209): a store is HELD to its own folder, hand-joined from a trusted root resolved once
+  // (`held` = { root, names }): the main store to <base>/projects/<slug>/memory, a role store to <project>/.claude/agent-memory/<role>.
+  // A store folder that is a link (or is swapped for one after its listing) is no store: RE-TIER rewrites, creates and deletes inside the
+  // store folder, so it must be that folder itself.
+  const addStore = (label, dir, held) => {
+    const phys = held ? heldPath(held.root, held.names, dir) : null;
     if (!phys || !containedIn(phys, roots)) return; // fail-closed
     const indexPath = path.join(phys, 'MEMORY.md');
-    const indexText = readOrNull(indexPath);
+    // The index name is both read and rewritten, so a link at that name must resolve to an index of THIS store, or the store is
+    // skipped with the reason. A name that does not resolve at all is no index, and the read below says so.
+    let slot = null;
+    try { slot = fs.realpathSync.native(indexPath); } catch { /* absent or dangling: no index, handled below */ }
+    if (slot !== null && (path.dirname(slot) !== phys || path.basename(slot).toLowerCase() !== 'memory.md')) {
+      skipped.push({ label, reason: `the MEMORY.md name resolves to ${path.basename(slot)}, not this store's index: nothing in the store is rewritten` });
+      return;
+    }
+    const indexText = readOrNull(indexPath, phys);
     if (indexText === null) return; // no index = not a store
     const topics = [];
     const others = [];
@@ -209,7 +225,7 @@ export function collectStores({ projectRoot = process.cwd(), home = os.homedir()
       // than only in the census-fix rationale above.
       if (d.name.toLowerCase() === 'memory.md') continue;
       if (path.extname(d.name).toLowerCase() === '.md') {
-        const text = readOrNull(p);
+        const text = readOrNull(p, phys);
         if (text === null) continue;
         let st = null;
         try { st = fs.statSync(p); } catch { continue; }
@@ -222,11 +238,22 @@ export function collectStores({ projectRoot = process.cwd(), home = os.homedir()
     stores.push({ label, dir: phys, indexPath, indexText, topics, others });
   };
 
-  addStore('main', ccMemoryDir(projectRoot, home));
+  addStore('main', ccMemoryDir(projectRoot, home), { root: physicalOrNull(claudeBaseDir(home)), names: ['projects', ccProjectSlug(projectRoot), 'memory'] });
   const agentBase = path.join(projectRoot, '.claude', 'agent-memory');
   let roles = [];
-  try { roles = fs.readdirSync(agentBase, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort(); } catch { /* none */ }
-  for (const role of roles) addStore(`agent:${role}`, path.join(agentBase, role));
+  // F957-2 (29ps fire 958), the CWK-137 rule discoverRoleMemories already keeps (class-b.mjs): `.claude/agent-memory` must be a plain
+  // directory inside the project before it is listed, or a cloned repository's link at that name would make every folder in its target a
+  // role; and each role store is held to the PROJECT root, never to home.
+  if (!projPhys) { /* no resolvable project: no role store */ }
+  // Row 25 (round 5): .claude/agent-memory held to itself before it is listed (a link to another folder of the project lists nothing).
+  else if (pathExists(agentBase) && (repoEntryKind(agentBase, projPhys) !== 'dir' || !heldPath(projPhys, ['.claude', 'agent-memory'], agentBase))) {
+    skipped.push({ label: 'agent-memory', reason: '.claude/agent-memory is not a directory inside the project (a link out of it, or not a directory): no role store in it is read' });
+  } else {
+    // A role entry reaches addStore only when its directory entry reports a directory. A junction reports as a symbolic link, so it is not a role entry here; addStore resolves the path and checks containment.
+    try { roles = fs.readdirSync(agentBase, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort(); } catch { /* none */ }
+  }
+  for (const role of roles) addStore(`agent:${role}`, path.join(agentBase, role), { root: projPhys, names: ['.claude', 'agent-memory', role] });
+  stores.skipped = skipped;
   return stores;
 }
 
@@ -234,12 +261,12 @@ export function collectStores({ projectRoot = process.cwd(), home = os.homedir()
 // demotion planning (the deterministic candidate rules)
 // ---------------------------------------------------------------------------
 
-function isPointerLine(line) {
+export function isPointerLine(line) {
   return line.includes(`](${OVERFLOW_BASENAME})`);
 }
 // Demotable index line: non-blank, not a heading, not the overflow pointer,
 // not inside a leading frontmatter block.
-function demotableLineMask(lines) {
+export function demotableLineMask(lines) {
   const mask = new Array(lines.length).fill(true);
   let i = 0;
   if (lines[0] !== undefined && lines[0].trim() === '---') {
@@ -260,7 +287,7 @@ function demotableLineMask(lines) {
 // needed relief, value-neutral (no age judgment — age is shield, never
 // sword). Upgrade path: least-recently-REFERENCED ranking when a recall
 // tracker exists (the spec's own e.g.).
-export function planIndexDemotion(indexText, env) {
+export function planIndexDemotion(indexText, env, counter = null) {
   const text = String(indexText);
   const tokensBefore = tokensEst(text);
   const lines = text.split('\n');
@@ -280,12 +307,31 @@ export function planIndexDemotion(indexText, env) {
     }
     return kept.join('\n');
   };
-  // Greedy fill: measure the REAL assembled text each step (stores are <=
-  // ~25 KB — the O(n^2) re-measure is cheap and exact; ponytail: replace with
-  // a running estimate if a giant store ever surfaces).
+  // Greedy fill. The token estimate is additive over characters, so the kept lines' ASCII and non-ASCII counts are kept as running totals,
+  // and the assembled text is not built inside the loop: each joint is one ASCII newline, and a pointer line adds its own counts once.
+  // That is exactly what assemble() joins, so the decisions are the same. `counter` (optional) counts the line visits.
+  const charCounts = (s) => { let a = 0; for (let k = 0; k < s.length; k++) if (s.charCodeAt(k) < 128) a++; return [a, s.length - a]; };
+  const pointerCounts = charCounts(OVERFLOW_POINTER);
+  const counts = lines.map(charCounts);
+  let keptAscii = 0;
+  let keptNon = 0;
+  let keptCount = lines.length;
+  for (const [a, n] of counts) { keptAscii += a; keptNon += n; }
+  if (counter) counter.visits = (counter.visits || 0) + lines.length;
+  const assembledTokens = () => {
+    const pointer = moved.size > 0 && !hasPointer;
+    const elements = keptCount + (pointer ? 1 : 0);
+    const ascii = keptAscii + Math.max(0, elements - 1) + (pointer ? pointerCounts[0] : 0);
+    const non = keptNon + (pointer ? pointerCounts[1] : 0);
+    return Math.round(ascii / 4 + non / 1.5);
+  };
   for (const c of cand) {
-    if (tokensEst(assemble()) <= env.fillCeiling) break;
+    if (assembledTokens() <= env.fillCeiling) break;
     moved.add(c.i);
+    keptAscii -= counts[c.i][0];
+    keptNon -= counts[c.i][1];
+    keptCount -= 1;
+    if (counter) counter.visits += 1;
   }
   const indexNew = assemble();
   const movedLines = [...moved].sort((a, b) => a - b).map((i) => lines[i]);
@@ -325,11 +371,14 @@ export function planIndexDemotion(indexText, env) {
 // it never manufactures a false "unreferenced".
 const DELIM_RE = /[-_\s]+/g;
 const normDelim = (s) => s.replace(DELIM_RE, ' ');
-function countRuns(h, n2) {
-  let n = 0;
-  let i = h.indexOf(n2);
-  while (i !== -1) { n++; i = h.indexOf(n2, i + n2.length); }
-  return n;
+// One folded haystack, counted through the shared prefix index. The index is built on the first
+// needle long enough to use it, once for this haystack, and every count equals the indexOf loop it replaced.
+function foldedCounter(hay, counter = null, useIndex = true) {
+  let index = null;
+  return (needle) => {
+    if (useIndex && needle.length >= PREFIX_K && !index) index = buildPrefixIndex(hay, PREFIX_K, counter);
+    return countNonOverlapping(index, hay, needle, counter);
+  };
 }
 // grad10 F6 [MEDIUM, opposite-polarity — introduced by grad9's own F4 fix]:
 // the delimiter fold above was scoped to the WHOLE corpus. A stem that
@@ -356,21 +405,25 @@ function wikilinkSpans(hay) {
   while ((m = WIKILINK_RE.exec(hay))) out += `${m[1]}\n`;
   return out;
 }
-function countOccurrences(hay, needle, delimHay = hay) {
-  if (!needle) return 0;
-  const h = hay.toLowerCase();
-  const n2 = needle.toLowerCase();
-  // BOTH counted, never short-circuited: a topic's own text commonly
-  // contains its own EXACT hyphenated stem (e.g. a self-titled header),
-  // which would make an exact-count>0 early-return miss a delimiter-variant
-  // reference living ELSEWHERE (the wikilink in an index line) — the two
-  // counts are of DIFFERENT occurrences and neither substitutes for the
-  // other. max(), not sum(): still monotone-widening (never below the old
-  // exact-only count), never double-counts one real occurrence twice.
-  // `delimHay` is the NARROWER haystack the delimiter-normalized leg reads
-  // from — bracket-scoped spans for the corpus, or `hay` itself (unchanged
-  // old behavior) when the caller has no narrower span to offer.
-  return Math.max(countRuns(h, n2), countRuns(normDelim(delimHay.toLowerCase()), normDelim(n2)));
+// BOTH legs counted, never short-circuited: a topic's own text commonly
+// contains its own EXACT hyphenated stem (e.g. a self-titled header),
+// which would make an exact-count>0 early-return miss a delimiter-variant
+// reference living ELSEWHERE (the wikilink in an index line) — the two
+// counts are of DIFFERENT occurrences and neither substitutes for the
+// other. max(), not sum(): still monotone-widening (never below the old
+// exact-only count), never double-counts one real occurrence twice.
+// `delimHay` is the NARROWER haystack the delimiter-normalized leg reads
+// from — bracket-scoped spans for the corpus, or `hay` itself (unchanged
+// old behavior) when the caller has no narrower span to offer. Returns a
+// counter over one needle; the haystacks are indexed once, on first use.
+function countOccurrencesFor(hay, delimHay = hay, counter = null, useIndex = true) {
+  const exact = foldedCounter(hay.toLowerCase(), counter, useIndex);
+  const delim = foldedCounter(normDelim(delimHay.toLowerCase()), counter, useIndex);
+  return (needle) => {
+    if (!needle) return 0;
+    const n2 = needle.toLowerCase();
+    return Math.max(exact(n2), delim(normDelim(n2)));
+  };
 }
 
 // grad10 F7a [MEDIUM, content-loss] percent-encoding: a markdown link target
@@ -406,26 +459,31 @@ function englishSingular(stem) {
 // stem matching prose) keeps the file in place — the safe fail direction.
 // ponytail: substring reference test; upgrade path = real link-graph
 // resolution if FP-keeps ever matter.
-export function unreferencedTopics(store, allTextConcat) {
+export function unreferencedTopics(store, allTextConcat, counter = null) {
   const out = [];
   const wikilinkHay = wikilinkSpans(allTextConcat); // grad10 F6: computed once, not per topic
   const decodedHay = percentDecodeAscii(allTextConcat).toLowerCase(); // grad10 F7a: computed once, not per topic
+  // Five needles a topic at most on the corpus; below the gate the corpus is read by indexOf, and no index is built.
+  const useIndex = store.topics.length * 5 >= INDEX_MIN_NEEDLES;
+  const allCount = countOccurrencesFor(allTextConcat, wikilinkHay, counter, useIndex);
+  const decodedCount = foldedCounter(decodedHay, counter, useIndex);
   for (const t of store.topics) {
     if (t.basename === OVERFLOW_BASENAME) continue; // the ladder's own tier-2 rung — never cascades itself
     const stem = t.basename.replace(/\.md$/i, '');
-    const ownBase = countOccurrences(t.text, t.basename); // own text: unscoped, unaffected by F6/F7
-    const ownStem = countOccurrences(t.text, stem);
-    let allBase = countOccurrences(allTextConcat, t.basename, wikilinkHay); // grad10 F6: delimiter leg scoped to [[...]] spans
-    let allStem = countOccurrences(allTextConcat, stem, wikilinkHay);
+    const ownCount = countOccurrencesFor(t.text, t.text, counter, false); // own text: unscoped, unaffected by F6/F7; two needles never pay for an index
+    const ownBase = ownCount(t.basename);
+    const ownStem = ownCount(stem);
+    let allBase = allCount(t.basename); // grad10 F6: delimiter leg scoped to [[...]] spans
+    let allStem = allCount(stem);
     // grad10 F7a: also try the percent-decoded corpus, exact-only (no delimiter
     // fold — decoding already produced the real hyphen/underscore/space).
-    allBase = Math.max(allBase, countRuns(decodedHay, t.basename.toLowerCase()));
-    allStem = Math.max(allStem, countRuns(decodedHay, stem.toLowerCase()));
+    allBase = Math.max(allBase, decodedCount(t.basename.toLowerCase()));
+    allStem = Math.max(allStem, decodedCount(stem.toLowerCase()));
     // grad10 F7b: also try the stem's English singular as an additional
     // reference candidate (basename is skipped — the ".md" extension already
     // breaks the "ends in s" test, so it never applies there).
     const singular = englishSingular(stem);
-    if (singular) allStem = Math.max(allStem, countOccurrences(allTextConcat, singular, wikilinkHay));
+    if (singular) allStem = Math.max(allStem, allCount(singular));
     if (allBase > ownBase || allStem > ownStem) continue; // referenced elsewhere (case-insensitive) -> stays
     out.push(t);
   }
@@ -674,6 +732,8 @@ export function retierScan({ projectRoot = process.cwd(), home = os.homedir(), r
   // CC-layout-assumed scan. NAMED divergence: retierScan's `flags` field is the
   // #55 contradiction array (retierScanLines iterates it as claim objects), so
   // the conservative note rides `verdict` here, not `flags`.
+  // AG reason (29g fire 412, head ruling 4): RE-TIER demotes inside Claude Code's memory layout (the ccMemoryDir store). An AG-only box
+  // has no such layout, so this refusal is the named answer, not a gap.
   if (detectPlatform(home) !== 'claude-code') {
     return { platform: 'unknown', env, stores: [], flags: [], overArm: 0, verdict: `no action — ${UNKNOWN_PLATFORM_FLAG}` };
   }
@@ -708,12 +768,14 @@ export function retierScan({ projectRoot = process.cwd(), home = os.homedir(), r
   return {
     env,
     stores: out,
+    skipped: stores.skipped || [], // a store refused by a named rule: printed by retierScanLines, one line each
     flags,
     overArm,
     verdict: overArm ? `over-arm: ${overArm} store(s)` : 'no action (no store over the arm line)',
   };
 }
 
+const show = (v) => escapeRawControls(String(v)); // a name or a reason the RE-TIER report prints goes through the escaper at its line
 export function retierScanLines(scan) {
   const e = scan.env;
   const lines = [];
@@ -722,12 +784,13 @@ export function retierScanLines(scan) {
   const itemsOver = scan.stores.reduce((n, s) => n + (s.band === 'over-arm' ? s.plannedLineDemotions + s.plannedTopicDemotions : 0), 0);
   lines.push(`[CoalWash] RE-TIER scan — ${scan.stores.length} store(s), ${scan.overArm} over-arm · envelope target ~${e.targetTokens} tok (arm ~${e.armAt} / disarm ~${e.disarmAt} / fill ~${e.fillCeiling}, ~est) · items over: ${itemsOver} · planned demotions: ${totLines} line(s) + ${totTopics} topic file(s) · verdict: ${scan.verdict}`);
   for (const s of scan.stores) {
-    lines.push(`  ${s.label}: index ~${s.indexTokens} tok = ${s.band}${s.band === 'over-arm' ? ` -> demote ${s.plannedLineDemotions} line(s) + ${s.plannedTopicDemotions} unreferenced topic(s)${s.shortfall ? ' (still over after demotion — the gated wash is the next lever, never auto-condense)' : ''}` : ''}`);
+    lines.push(`  ${escapeRawControls(String(s.label))}: index ~${s.indexTokens} tok = ${s.band}${s.band === 'over-arm' ? ` -> demote ${s.plannedLineDemotions} line(s) + ${s.plannedTopicDemotions} unreferenced topic(s)${s.shortfall ? ' (still over after demotion — the gated wash is the next lever, never auto-condense)' : ''}` : ''}`);
     if (s.anchorLine) lines.push(`  ${s.anchorLine}`);
   }
+  for (const s of scan.skipped || []) lines.push(`  skipped ${show(s.label)}: ${show(s.reason)}`);
   for (const f of scan.flags.slice(0, CLAIM_FLAG_CAP)) {
-    const parts = f.claims.map((c) => `${c.store}/${c.file}: ${c.value}`).join(' vs ');
-    lines.push(`  #55 cross-store contradiction [${f.key}]: ${parts} — report only, reconcile by hand`);
+    const parts = f.claims.map((c) => `${show(c.store)}/${show(c.file)}: ${show(c.value)}`).join(' vs ');
+    lines.push(`  #55 cross-store contradiction [${show(f.key)}]: ${parts} — report only, reconcile by hand`);
   }
   if (scan.flags.length > CLAIM_FLAG_CAP) lines.push(`  #55: +${scan.flags.length - CLAIM_FLAG_CAP} more (see --json)`);
   return lines.join('\n');
@@ -763,7 +826,8 @@ export function moveVerify({ origIndex, indexNew, overflowText, movedLines }) {
 // safe direction: a failed rollback beats a write outside the stores).
 export function rollbackFromSnapshot(snapshotDir, createdPaths = [], trustedRoots = []) {
   let manifest;
-  try { manifest = JSON.parse(fs.readFileSync(path.join(snapshotDir, 'manifest.json'), 'utf8')); } catch { return -1; }
+  // R46-2: bounded and contained to the folder the snapshot sits in, like recoverDangling's twin read (a link out reads as none).
+  try { manifest = JSON.parse(readRepoFileBounded(path.join(snapshotDir, 'manifest.json'), path.dirname(snapshotDir), MAX_DOC_BYTES) ?? ''); } catch { return -1; }
   // CWK-120 row 2: `JSON.parse` enforces no shape, and this is the LAST resort of a failed post-commit probe -- an
   // exception escaping here means the rollback never completes. Reject a non-array at the read boundary (the same -1
   // sentinel as an unreadable manifest; anchor-diff's manifest reader already does), and treat an entry that is not
@@ -778,12 +842,17 @@ export function rollbackFromSnapshot(snapshotDir, createdPaths = [], trustedRoot
     try {
       const src = path.join(snapshotDir, m.snap);
       const srcPhys = physicalOrNull(src);
-      const dstPhys = physicalForCreate(m.original);
+      // the folder is resolved, the last name is not; `lit` is the literal target the restore writes to.
+      const lit = path.resolve(m.original);
+      const litFolder = physicalForCreate(path.dirname(lit));
+      const dstPhys = litFolder && path.join(litFolder, path.basename(lit));
       if (!snapPhys || !srcPhys || !containedIn(srcPhys, [snapPhys]) || !dstPhys || !containedIn(dstPhys, roots)) { failed++; continue; }
-      // Write to dstPhys — the form that was VALIDATED — not the raw `m.original`.
-      // Same check-one-spelling-act-on-another mismatch as apply.mjs's restore twin;
-      // fixed in the same commit so the two do not drift.
-      fs.copyFileSync(src, dstPhys);
+      // The write goes to the literal target `lit`, not to `dstPhys`: restoreFile proves the literal folder equals its own
+      // resolution, or refuses. Passing the resolved path back in would follow a link at the file. Do not change this to dstPhys.
+      // the snapshot is read contained and bounded, then restored the forward path's way (a link at the target is replaced).
+      const snapOut = repoReadOutcome(src, snapPhys, MAX_DOC_BYTES);
+      if (!snapOut.buf) { failed++; continue; }
+      restoreFile(lit, snapOut.buf, src, roots);
     } catch { failed++; }
   }
   for (const p of createdPaths) {
@@ -810,10 +879,18 @@ export function runRetier({
   // layout to re-tier — conservative no-op BEFORE the lock, nothing
   // touched (mirrors discoverClassB; `refused` = RE-TIER's own no-action shape,
   // the same outcome as the dead-zone refusal). The verbatim flag rides reason.
+  // AG reason (29g fire 412, head ruling 4): RE-TIER demotes inside Claude Code's memory layout (the ccMemoryDir store). An AG-only box
+  // has no such layout, so this refusal is the named answer, not a gap.
   if (detectPlatform(home) !== 'claude-code') {
     return { ok: false, refused: true, platform: 'unknown', reason: `no action — ${UNKNOWN_PLATFORM_FLAG}`, env };
   }
   const stores = collectStores({ projectRoot, home });
+  // A store skipped at its index name is not in the census: its references would be missing, so a topic elsewhere could read as
+  // unreferenced and move. The run is refused before any plan is made.
+  if (stores.skipped && stores.skipped.length) {
+    const named = stores.skipped.map((s) => `${show(s.label)}: ${show(s.reason)}`).join('; ');
+    return { ok: false, refused: true, env, kept: [], reason: `${stores.skipped.length} store(s) skipped at their index name (${named}): the census would miss their references, so nothing was changed` };
+  }
   const allTextConcat = stores.map((s) => [s.indexText, ...s.topics.map((t) => t.text)].join('\n')).join('\n');
   const plans = stores.map((st) => ({ st, p: planStore(st, env, allTextConcat) }));
   const over = plans.filter(({ p }) => p.band === 'over-arm');
@@ -825,8 +902,25 @@ export function runRetier({
   if (!lock.acquired) return { ok: false, deferred: true, error: lock.reason };
   const gzWritten = [];
   const rmGz = () => { for (const g of gzWritten) { try { fs.rmSync(g, { force: true }); } catch {} } };
-  try {
+  // THE FENCE (fire 119, 18a): this run's global lock can be taken over once it is LOCK_STALE_MS old. Before each write the
+  // run re-reads it, and a robbed run stops with no clean-up and no rollback (either could undo or overwrite what the new
+  // holder wrote since). The archive copies it already wrote stay, so a topic it deleted is never left without its copy.
+  // The writes INSIDE applyPlan are fenced by applyPlan's own project lock, which guards those files.
+  const kept = [];
+  // fire 122: only a foreign token is a theft; a lock file that stays unreadable through the retries stops the run with its
+  // own message (lockLostHead). Both keep `robbed`; `lockLost` says which.
+  const stolen = (where, state) => {
+    const s = lock.state();
+    if (s.state === 'own') return null;
+    const head = lockLostHead(s, { run: 'RE-TIER run', file: globalLockPath(home), where, after: 'with no clean-up and no rollback' });
+    return { ok: false, robbed: 'global', lockLost: s.state === 'unreadable' ? 'unreadable' : 'stolen', env, kept, error: `${head} ${state}` };
+  };
+  let out;
+  let rel;
+  let thrown = null;
+  try { out = (() => { // fire 122: the body's returns land in `out`, so the release below can be reported on every result
     const archiveDir = resolveArchiveDir(estate, home);
+    const untouched = () => `nothing in the memory store was touched; the ${gzWritten.length} archive copy(ies) already written stay in ${archiveDir}`;
     // Write-side containment root (the SAME guard as archiveSession — loss
     // class #57 / GHSA-2hvf-7c8p-28fx): resolve the archive root physically
     // ONCE; every hop-2 dest below must land inside it. Unresolvable root =
@@ -844,7 +938,6 @@ export function runRetier({
     const roots = [];
     const digRows = [];
     const createdPaths = [];
-    const kept = [];
     let seq = 0;
 
     // #3 STRANDING GUARD: the archived-topic dig rows persist ONLY when
@@ -911,10 +1004,14 @@ export function runRetier({
         // copy-verify (the estate protocol): write .gz -> gunzip back -> byte-compare.
         // A failed verify keeps the original in place (that topic is skipped).
         try {
+          const gz = gzip(buf);
+          const robbedGz = stolen(`the archive copy of ${t.path}`, untouched());
+          if (robbedGz) return robbedGz;
           fs.mkdirSync(path.dirname(dest), { recursive: true });
-          fs.writeFileSync(dest, gzip(buf));
+          writeDurable(dest, gz); // a temp then a rename, so a link at dest is replaced and its target untouched; 0600 by default
+          // 29n F472-2: the archive holds a copy of memory content, owner-only
           gzWritten.push(dest);
-          const back = zlib.gunzipSync(fs.readFileSync(dest));
+          const back = zlib.gunzipSync(fs.readFileSync(dest), { maxOutputLength: buf.length + 1 }); // bounded by the topic's own length
           if (!back.equals(buf)) throw new Error('verify mismatch');
         } catch (e) {
           try { fs.rmSync(dest, { force: true }); } catch {}
@@ -974,8 +1071,18 @@ export function runRetier({
     // projectRoot rides opts (the CALLER-TRUSTED anchor applyPlan uses for
     // containment) — runRetier's projectRoot is itself cwd-derived (cli.mjs passes
     // findProjectRoot(cwd)); the plan field is ignored by applyPlan.
+    const robbedTx = stolen('the transaction', untouched());
+    if (robbedTx) return robbedTx;
+    // 29fd fire 696 (F695-1): read BEFORE the commit records its reading, so a rollback below can put these back.
+    const washSnap = postWashSnapshot(home, projectRoot);
     const r = applyPlan({ projectRoot, roots, actions, sessionId, origin: 'wizard-cut', approvedDrops }, { home, now, projectRoot });
-    if (!r.ok) { rmGz(); return { ...r, env, kept }; }
+    // A robbed transaction may already have deleted topics, so their archive copies stay (removing them would leave no copy).
+    if (!r.ok) {
+      if (r.robbed) return { ...r, env, kept, error: `${r.error} RE-TIER kept its ${gzWritten.length} archive copy(ies) in ${archiveDir}.` };
+      rmGz();
+      return { ...r, env, kept };
+    }
+    const afterCommit = (what) => `the transaction had committed and ${what}; the snapshot ${r.snapshotDir} holds every original and the ${gzWritten.length} archive copy(ies) stay in ${archiveDir} (no rollback ran: compare the store against the snapshot by hand)`;
 
     // THE CLOSING CHECK — top-anchor survival: the N most-referenced pre-pass
     // anchors must still resolve somewhere in the post-pass tree (hot index,
@@ -1002,7 +1109,10 @@ export function runRetier({
     try {
       misses = probeAnchors(anchors, postTexts);
     } catch (e) {
+      const robbedThrow = stolen('the rollback', afterCommit(`the top-anchor survival probe threw (${e.message})`));
+      if (robbedThrow) return robbedThrow;
       const failed = rollbackFromSnapshot(r.snapshotDir, createdPaths, roots);
+      restorePostWashSnapshot(home, projectRoot, washSnap); // 29fd 696: a rolled-back run records nothing
       rmGz();
       return {
         ok: false,
@@ -1019,7 +1129,10 @@ export function runRetier({
       // `roots` = the resolved over-store dirs (already realpath-contained); the
       // snapshot's originals + this run's created overflow files all live inside
       // them, so they pass the H1 containment while a tampered manifest can't.
+      const robbedMiss = stolen('the rollback', afterCommit(`the top-anchor survival probe missed ${misses.length} of ${anchors.length} anchor(s)`));
+      if (robbedMiss) return { ...robbedMiss, anchorMisses: misses };
       const failed = rollbackFromSnapshot(r.snapshotDir, createdPaths, roots);
+      restorePostWashSnapshot(home, projectRoot, washSnap); // 29fd 696: a rolled-back run records nothing
       rmGz();
       return {
         ok: false,
@@ -1033,10 +1146,14 @@ export function runRetier({
     // dig rows AFTER deletes + probe (row-follows-bytes: a crash here only
     // under-indexes; restore scans the archive itself, never the index).
     let rows = 0;
-    if (indexEnabled) for (const row of digRows) { if (appendIndexRow(archiveDir, row)) rows++; }
-
-    return {
-      ok: true,
+    if (indexEnabled && digRows.length) {
+      const robbedRows = stolen('the dig-index rows', `the transaction committed and the top-anchor survival probe passed; the ${gzWritten.length} archive copy(ies) stay in ${archiveDir}, but their ${digRows.length} dig-index row(s) were not appended (estate-restore reads the archive itself, so every demoted topic stays restorable)`);
+      if (robbedRows) return robbedRows;
+    }
+    let refusedRows = 0;
+    if (indexEnabled) for (const row of digRows) { if (appendIndexRow(archiveDir, row)) rows++; else refusedRows++; }
+    // The committed facts, built ONCE for both returns: a refused dig row is a failure after the commit, so the caller keeps the snapshot, the kept list and the archive names.
+    const committed = {
       env,
       snapshotDir: r.snapshotDir,
       archiveDir,
@@ -1062,6 +1179,7 @@ export function runRetier({
       deadLinks: r.deadLinks || [],
       deadLinkLine: r.deadLinkLine || null,
       binConflicts: r.binConflicts || [],
+      binMismatches: r.binMismatches || [], // 29ax: the same thread as binConflicts (counts-only, no renderer yet)
       stores: over.map(({ st, p }) => ({
         label: st.label,
         movedLines: p.hop1.movedLines.length,
@@ -1071,12 +1189,28 @@ export function runRetier({
         shortfall: p.hop1.shortfall,
       })),
     };
-  } finally {
-    lock.release();
+    // A refused row is not a success: the archive copies stay restorable through estate-restore, but the index is short, and the caller must see it.
+    if (refusedRows) return { ...committed, ok: false, error: `${refusedRows} dig-index row(s) were refused by the archive index (a link or a special file holds its name, or the write failed): ${afterCommit(`${refusedRows} of ${digRows.length} dig-index row(s) were refused`)}; estate-restore still reads the archive itself` };
+    return { ok: true, ...committed };
+  })(); } catch (e) { thrown = e; } finally {
+    rel = lock.release();
   }
+  const lockLeft = lockLeftNote(globalLockPath(home), rel, LOCK_STALE_MS);
+  if (thrown) throw withLockLeft(thrown, lockLeft); // fire 123: an unexpected error still names a lock left behind
+  // N125-3: a lock the transaction underneath left rides in out.lockLeft already; this run's own joins it, never replaces it
+  return lockLeft ? { ...out, lockLeft: out && out.lockLeft ? `${out.lockLeft} ${lockLeft}` : lockLeft } : out;
 }
 
+// fire 122: a lock the release had to leave behind is named under every report shape.
 export function runRetierReport(res) {
+  const body = retierReportBody(res);
+  // N125-3: print each note once. A failed result's error already carries the notes of the transaction underneath, so the
+  // LOCK LEFT line names only those it does not. Every note opens "The lock file " (lockLeftNote), the split point.
+  const notes = res && res.lockLeft ? String(res.lockLeft).split(/ (?=The lock file )/).filter((n) => !String(res.error || '').includes(n)) : [];
+  return notes.length ? `${body}\n  LOCK LEFT: ${notes.join(' ')}` : body;
+}
+
+function retierReportBody(res) {
   if (!res) return '[CoalWash] RE-TIER: no result';
   if (res.refused) return `[CoalWash] RE-TIER refused: ${res.reason}`;
   if (res.deferred) return `[CoalWash] RE-TIER deferred: ${res.error || 'lock held'} — nothing touched`;
@@ -1085,8 +1219,8 @@ export function runRetierReport(res) {
     // OWN per-file refusals (e.g. a bin-stash failure) — real diagnostic
     // context for a failed run, not something the rollback should also
     // erase from the operator's view.
-    const base = `[CoalWash] RE-TIER failed: ${res.error}${res.rolledBack ? ` (rolled back: ${res.rolledBack})` : ''}`;
-    const flaggedLines = (res.flagged || []).map((f) => `\n  FLAGGED ${f.path}: ${f.reason}`).join('');
+    const base = `[CoalWash] RE-TIER failed: ${show(res.error)}${res.rolledBack ? ` (rolled back: ${show(res.rolledBack)})` : ''}`;
+    const flaggedLines = (res.flagged || []).map((f) => `\n  FLAGGED ${show(f.path)}: ${show(f.reason)}`).join('');
     return base + flaggedLines;
   }
   const lines = [];
@@ -1094,14 +1228,14 @@ export function runRetierReport(res) {
   const arch = res.stores.reduce((n, s) => n + s.topicsArchived, 0);
   lines.push(`[CoalWash] RE-TIER — ${res.stores.length} store(s) re-tiered: ${moved} index line(s) demoted (lossless) + ${arch} unreferenced topic(s) archived byte-exact · nothing summarized, nothing deleted`);
   for (const s of res.stores) {
-    lines.push(`  ${s.label}: index ~${s.indexTokensBefore} -> ~${s.indexTokensAfter} tok${s.shortfall ? ' (still over fill — the gated wash is the next lever)' : ''} · ${s.topicsArchived} topic(s) -> archive`);
+    lines.push(`  ${escapeRawControls(String(s.label))}: index ~${s.indexTokensBefore} -> ~${s.indexTokensAfter} tok${s.shortfall ? ' (still over fill — the gated wash is the next lever)' : ''} · ${s.topicsArchived} topic(s) -> archive`);
   }
-  lines.push(`  undo: snapshot ${res.snapshotDir} · archived topics restore via cli.mjs estate-restore <retier-id> (${res.indexRows} dig row(s) appended)`);
-  for (const k of res.kept) lines.push(`  KEPT ${k.path}: ${k.reason}`);
+  lines.push(`  undo: snapshot ${show(res.snapshotDir)} · archived topics restore via cli.mjs estate-restore <retier-id> (${res.indexRows} dig row(s) appended)`);
+  for (const k of res.kept) lines.push(`  KEPT ${show(k.path)}: ${show(k.reason)}`);
   // WAVE-16 finding 2: render applyPlan's per-file refusals here too — the
   // same reason KEPT is rendered above (a per-file exclusion the operator
   // needs to see), never silently dropped now that it is threaded through.
-  for (const f of res.flagged || []) lines.push(`  FLAGGED ${f.path}: ${f.reason}`);
+  for (const f of res.flagged || []) lines.push(`  FLAGGED ${show(f.path)}: ${show(f.reason)}`);
   // grad7 ruling Root D: deadLinkLine is applyPlan's own one-line advisory
   // (already formatted — see apply.mjs's deadLinkLine), mirroring exactly
   // how receipt.mjs already renders it on the main apply path. It was

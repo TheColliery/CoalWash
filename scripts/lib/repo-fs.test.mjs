@@ -21,9 +21,9 @@ import { spawnSync } from 'node:child_process';
 import {
   MAX_CONFIG_BYTES, MAX_DOC_BYTES, repoEntryKind, repoReadOutcome, readRepoFileBounded, readRepoBytesBounded, loadMergedConfig,
 } from './config-load.mjs';
-import { ownSandboxDir, RepoWriteRefused, writeRepoFile } from './repo-fs.mjs';
+import { ownSandboxDir, RepoWriteRefused, writeRepoFile, escapesRoot } from './repo-fs.mjs';
 import { sweepWriteguard, snapshotOnFirstWrite } from './writeguard.mjs';
-import { recordBinItem, restoreFromBin, sweepFatBin, readDeathLog, FAT_BIN_NAME } from './tailings.mjs';
+import { recordBinItem, restoreFromBin, sweepFatBin, readDeathLog, FAT_BIN_NAME, __testHooks as tailHooks } from './tailings.mjs';
 import { acquireLock, applyPlan, sweepSnapshots, verifySnapshot, LOCK_STALE_MS } from './apply.mjs';
 import { chJournalGuard, readRosterSids } from './estate-archive.mjs';
 import { HORIZON_MS } from './retention.mjs';
@@ -171,12 +171,16 @@ test('a project config reached through a link that leaves the project is NOT mer
   assert.notEqual(cfg.fileMaxSizeKb, 99, 'the outside file must not supply a setting');
 });
 
-// The FIFO leg exists only on POSIX: it probes mkfifo and SKIPS VISIBLY here (win32).
-// CI's ubuntu/macOS legs are its venue -- it is NOT proven on this box.
-test('a FIFO in the config position is refused as not-regular, without a read (POSIX)', (t) => {
+// The FIFO leg runs only where a FIFO can be made. The probe is the CAPABILITY, never the platform name (E2-5, PR #18): `mkfifo`
+// exits 0 AND the entry it leaves reads as a FIFO. An MSYS `mkfifo` on a Windows PATH exits 0 and leaves nothing Node can see, so
+// exit 0 alone is not the probe. It SKIPS VISIBLY on such a box; CI's ubuntu/macOS legs are its venue.
+test('a FIFO in the config position is refused as not-regular, without a read (where a FIFO can be made)', (t) => {
   const { project } = sandbox(t, 'fifo');
   const fifo = path.join(project, 'AGENTS.md');
-  if (process.platform === 'win32' || spawnSync('mkfifo', [fifo]).status !== 0) { t.skip('no mkfifo on this platform'); return; }
+  const made = spawnSync('mkfifo', [fifo], { stdio: 'ignore', timeout: 10000 });
+  let isFifo = false;
+  try { isFifo = made.status === 0 && fs.lstatSync(fifo).isFIFO(); } catch { isFifo = false; }
+  if (!isFifo) { t.skip(`no FIFO could be made here (mkfifo ${made.error ? made.error.code : `exit ${made.status}`}, and no FIFO at the path)`); return; }
   assert.equal(repoReadOutcome(fifo, project, MAX_DOC_BYTES).why, 'not-regular');
   assert.equal(readRepoFileBounded(fifo, null, MAX_DOC_BYTES), null, 'refused even with no containment');
 });
@@ -421,7 +425,9 @@ test('CWK-137: the CoalHearth journal guard reads a bounded, contained file -- a
   const file = path.join(project, '.claude', 'coalhearth', 'session_handoff.json');
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, 'not json');
-  assert.deepEqual(chJournalGuard(project), NONE, 'garbage content is still "no session" (unchanged)');
+  // 917 sweep (named step): garbage content read as "no session" was the fail-open this leg used to pin as unchanged; a journal the
+  // guard cannot judge now counts as in progress, dated by its own mtime
+  assert.equal(chJournalGuard(project).inProgress, true, 'garbage content is UNCERTAIN, never "no session"');
   fs.writeFileSync(file, '{"status":"in_progress","sessionId":"abc"}');
   assert.equal(chJournalGuard(project).sessionId, 'abc', 'control: a readable in-progress journal is read');
   overBoundFile(file, '{"status":"in_progress","pad":"');
@@ -696,12 +702,35 @@ function renameFails(t) {
 test('CodeQL #43/#44 sibling: writeRepoFile falls back to an in-place write for a plain single-link file when the rename fails (the control for the swap test below)', (t) => {
   const { project } = sandbox(t, 'wrfplain');
   const target = path.join(project, 'cfg.json');
-  fs.writeFileSync(target, 'OLD');
+  // 29hz fire 803 (CWK2-069 (c)): the old content is LONGER than the new, so the exact-bytes assert below also proves the fallback
+  // truncates first. MUTANT: delete the fs.ftruncateSync(o.fd, 0) line in writeRepoFile -- this test must go red (a stale tail).
+  fs.writeFileSync(target, 'OLD CONTENT, LONGER THAN THE NEW BYTES WRITTEN OVER IT');
   const restore = renameFails(t);
   writeRepoFile(target, 'NEW BYTES', project);
   restore();
   assert.equal(fs.readFileSync(target, 'utf8'), 'NEW BYTES', 'the in-place fallback wrote through the verified handle');
   assert.deepEqual(fs.readdirSync(project).sort(), ['cfg.json'], 'and left no temp file behind');
+});
+
+// 29hz fire 803 (CWK2-069 (b), the class fix of CoalMine 02dff20): a write that throws partway (a full disk) leaves no temp file
+// behind, and the caller gets the original error.
+test('CWK2-069: writeRepoFile, a write that throws mid-flight removes its temp and rethrows the original error (ENOSPC)', (t) => {
+  const { project } = sandbox(t, 'wrfnospc');
+  const target = path.join(project, 'cfg.json');
+  fs.writeFileSync(target, 'OLD');
+  const real = fs.writeFileSync;
+  // A disk that fills mid-write: two bytes land in the temp (by path or by its fd), then the write throws.
+  fs.writeFileSync = function patched(p, data, ...r) {
+    if (typeof p !== 'number' && !String(p).includes('.coalwash-tmp-')) return real.call(fs, p, data, ...r);
+    real.call(fs, p, String(data).slice(0, 2), ...r);
+    throw Object.assign(new Error('ENOSPC: simulated'), { code: 'ENOSPC' });
+  };
+  const restore = () => { fs.writeFileSync = real; };
+  t.after(restore);
+  assert.throws(() => writeRepoFile(target, 'NEW', project), (e) => e.code === 'ENOSPC' && e.message === 'ENOSPC: simulated', 'the original error');
+  restore();
+  assert.deepEqual(fs.readdirSync(project).sort(), ['cfg.json'], 'no *.coalwash-tmp-* file is left behind');
+  assert.equal(fs.readFileSync(target, 'utf8'), 'OLD', 'the target bytes are unchanged');
 });
 
 test('CodeQL #43/#44 sibling: writeRepoFile\'s in-place fallback does not write to the file its open landed on when the name was swapped after the check', (t) => {
@@ -715,4 +744,453 @@ test('CodeQL #43/#44 sibling: writeRepoFile\'s in-place fallback does not write 
   restoreRename();
   assert.equal(fs.readFileSync(keep, 'utf8'), KEEP, 'the file the open landed on is byte-identical');
   assert.equal(fs.readFileSync(target, 'utf8'), 'OLD', 'and the target was not rewritten either');
+});
+
+// CWK2-048 (the chief's ruling (a), CoalLedger's exemplar 31a1c3f + ed36168): a project config write refuses a link or
+// junction at ANY folder between the project root and the target's folder, WHEREVER it points, a link that stays inside the
+// project included, and makes nothing at the place the link names. Fire 77 measured the gap (leg E): `.claude` a junction to
+// `project/inner`, and the write landed at `project/inner/coal/coalwash.json`. The root itself is not walked.
+const insideLinkTarget = (project) => path.join(project, '.claude', 'coal', 'coalwash.json');
+function insideLinkLeg(t, label, at) {
+  const sb = sandbox(t, label);
+  const inner = path.join(sb.project, 'inner');
+  fs.mkdirSync(inner);
+  if (at.length > 1) fs.mkdirSync(path.join(sb.project, ...at.slice(0, -1)), { recursive: true });
+  if (!dirLink(inner, path.join(sb.project, ...at))) { t.skip('this volume cannot make a directory link'); return null; }
+  return { ...sb, inner };
+}
+
+test('CWK2-048: a project write through a `.claude` link that points INSIDE the project is refused, and nothing is made at the link target', (t) => {
+  const sb = insideLinkLeg(t, 'in-claude', ['.claude']);
+  if (!sb) return;
+  assert.throws(() => writeRepoFile(insideLinkTarget(sb.project), '{}\n', sb.project), { code: 'COALWASH_WRITE_REFUSED', message: /is a link/, folder: path.join(sb.project, '.claude') }, 'a link on the way is refused wherever it points, and the error carries the folder');
+  assert.deepEqual(fs.readdirSync(sb.inner), [], 'no `coal` folder and no config appear in the folder the link names');
+});
+
+test('CWK2-048: a project write through a `.claude/coal` link that points INSIDE the project is refused, and nothing is written at the link target', (t) => {
+  const sb = insideLinkLeg(t, 'in-coal', ['.claude', 'coal']);
+  if (!sb) return;
+  assert.throws(() => writeRepoFile(insideLinkTarget(sb.project), '{}\n', sb.project), { code: 'COALWASH_WRITE_REFUSED', message: /is a link/ }, 'the link at the target folder itself is refused, by name');
+  assert.deepEqual(fs.readdirSync(sb.inner), [], 'no config and no temp file land in the folder the link names');
+});
+
+test('CWK2-048: a `.claude` DIRECTORY SYMLINK (not a junction) that points inside the project is refused too', (t) => {
+  const sb = sandbox(t, 'in-dirsym');
+  const inner = path.join(sb.project, 'inner');
+  fs.mkdirSync(inner);
+  try { fs.symlinkSync(inner, path.join(sb.project, '.claude'), 'dir'); } catch (e) { t.skip(`no directory symlink here (${(e && e.code) || e})`); return; }
+  assert.throws(() => writeRepoFile(insideLinkTarget(sb.project), '{}\n', sb.project), RepoWriteRefused);
+  assert.deepEqual(fs.readdirSync(inner), []);
+});
+
+test('CWK2-048: a `.claude` link that points OUTSIDE the project is still refused, and the outside folder keeps only its own file', (t) => {
+  const sb = sandbox(t, 'out-claude');
+  if (!dirLink(sb.outside, path.join(sb.project, '.claude'))) { t.skip('this volume cannot make a directory link'); return; }
+  assert.throws(() => writeRepoFile(insideLinkTarget(sb.project), '{}\n', sb.project), RepoWriteRefused);
+  assert.deepEqual(fs.readdirSync(sb.outside), ['keep.txt']);
+  assert.equal(fs.readFileSync(sb.keep, 'utf8'), KEEP);
+});
+
+test('CWK2-048: the plain cases still write: missing parents are made as real folders, and an existing real chain is used as is', (t) => {
+  const { project } = sandbox(t, 'plain');
+  const target = insideLinkTarget(project);
+  writeRepoFile(target, 'ONE\n', project);
+  assert.equal(fs.readFileSync(target, 'utf8'), 'ONE\n', 'missing `.claude/coal` made, the config written');
+  for (const p of [path.join(project, '.claude'), path.join(project, '.claude', 'coal')]) {
+    const st = fs.lstatSync(p);
+    assert.ok(st.isDirectory() && !st.isSymbolicLink(), `${p} is a real folder`);
+  }
+  writeRepoFile(target, 'TWO\n', project);
+  assert.equal(fs.readFileSync(target, 'utf8'), 'TWO\n', 'the existing real chain is written again');
+  writeRepoFile(path.join(project, '.coalwash.json'), 'ROOT\n', project);
+  assert.equal(fs.readFileSync(path.join(project, '.coalwash.json'), 'utf8'), 'ROOT\n', 'a file directly in the root needs no walk');
+});
+
+test('CWK2-048: mkdirRepoParents tests the FIRST path segment for an escape, never a lexical prefix: a real `..cfg` folder passes, a sibling outside is refused and nothing is made', async (t) => {
+  const { mkdirRepoParents } = await import('./repo-fs.mjs');
+  assert.equal(typeof mkdirRepoParents, 'function', 'repo-fs.mjs exports mkdirRepoParents');
+  const { project, outside } = sandbox(t, 'escape');
+  mkdirRepoParents(path.join(project, '..cfg', 'coal'), project);
+  assert.ok(fs.lstatSync(path.join(project, '..cfg', 'coal')).isDirectory(), 'a child folder whose name starts with `..` is inside the project');
+  assert.throws(() => mkdirRepoParents(path.join(outside, 'made'), project), RepoWriteRefused, 'a folder beside the project is outside it');
+  assert.deepEqual(fs.readdirSync(outside), ['keep.txt'], 'and nothing is made there');
+  mkdirRepoParents(project, project);
+  const st = fs.lstatSync(path.join(project, '..cfg'));
+  assert.ok(st.isDirectory() && !st.isSymbolicLink());
+});
+
+test('CWK2-048: mkdirRepoParents refuses a FILE where a folder is needed, and makes nothing past it', async (t) => {
+  const { mkdirRepoParents } = await import('./repo-fs.mjs');
+  const { project } = sandbox(t, 'notdir');
+  fs.writeFileSync(path.join(project, '.claude'), 'a file\n');
+  assert.throws(() => mkdirRepoParents(path.join(project, '.claude', 'coal'), project), { code: 'COALWASH_WRITE_REFUSED', message: /exists and is not a directory/, folder: path.join(project, '.claude') }, 'the reason names the file in the way, and the error carries it');
+  assert.equal(fs.readFileSync(path.join(project, '.claude'), 'utf8'), 'a file\n');
+});
+
+test('CWK2-048: mkdirRepoParents with no root (the user\'s own global file) makes the whole chain as before', async (t) => {
+  const { mkdirRepoParents } = await import('./repo-fs.mjs');
+  const { dir } = sandbox(t, 'nullroot');
+  mkdirRepoParents(path.join(dir, 'a', 'b', 'c'), null);
+  assert.ok(fs.lstatSync(path.join(dir, 'a', 'b', 'c')).isDirectory());
+});
+
+// L83-2 (INSPECT 83): the two survivors of the fire-80 table that a test can reach.
+test('CWK2-048 L83-2: a folder on ANOTHER DRIVE is outside the project root, refused by name, and nothing is made (probed: path.relative yields an absolute path)', async (t) => {
+  const { mkdirRepoParents } = await import('./repo-fs.mjs');
+  const { project } = sandbox(t, 'xdrive');
+  const other = 'Z:' + path.sep + 'cw-x';
+  if (!path.isAbsolute(path.relative(project, other))) { t.skip('path.relative never yields an absolute path here (no drive letters)'); return; }
+  assert.throws(() => mkdirRepoParents(other, project), { code: 'COALWASH_WRITE_REFUSED', message: /is outside the project root/ });
+  assert.deepEqual(fs.readdirSync(project), [], 'nothing is made inside the project either');
+  assert.equal(fs.existsSync(other), false);
+});
+
+test('CWK2-048 L83-2: a project root REACHED THROUGH A LINK still takes a write at the root itself (the root is never walked)', (t) => {
+  const { dir } = sandbox(t, 'linkroot');
+  const real = path.join(dir, 'real-project');
+  fs.mkdirSync(real);
+  const viaLink = path.join(dir, 'project-link');
+  if (!dirLink(real, viaLink)) { t.skip('this volume cannot make a directory link'); return; }
+  writeRepoFile(path.join(viaLink, '.coalwash.json'), 'AT ROOT\n', viaLink);
+  assert.equal(fs.readFileSync(path.join(real, '.coalwash.json'), 'utf8'), 'AT ROOT\n', 'the write lands in the folder the root link names');
+});
+
+// R86-1 (RE-INSPECT 86): a folder refused by the CONTAINMENT check (before the walk) carries the folder and its cause too,
+// and checkRepoWriteTarget's string reason stays byte-identical for its callers.
+test('R86-1: a `.claude` link that resolves OUTSIDE the project is refused carrying that link as the folder (kind link); the string reason is unchanged', async (t) => {
+  const { checkRepoWriteTarget } = await import('./repo-fs.mjs');
+  const sb = sandbox(t, 'r86-out');
+  const at = path.join(sb.project, '.claude');
+  if (!dirLink(sb.outside, at)) { t.skip('this volume cannot make a directory link'); return; }
+  const target = insideLinkTarget(sb.project);
+  assert.equal(checkRepoWriteTarget(target, sb.project), `${at} resolves to ${sb.outside}, outside ${sb.project}`);
+  assert.throws(() => writeRepoFile(target, '{}\n', sb.project), { code: 'COALWASH_WRITE_REFUSED', message: `${at} resolves to ${sb.outside}, outside ${sb.project}`, folder: at, kind: 'link' });
+  assert.deepEqual(fs.readdirSync(sb.outside), ['keep.txt']);
+});
+
+test('R86-1: a DANGLING `.claude` link is refused carrying that link as the folder (kind link); the string reason is unchanged', async (t) => {
+  const { checkRepoWriteTarget } = await import('./repo-fs.mjs');
+  const sb = sandbox(t, 'r86-dang');
+  const gone = path.join(sb.dir, 'gone');
+  fs.mkdirSync(gone);
+  const at = path.join(sb.project, '.claude');
+  if (!dirLink(gone, at)) { t.skip('this volume cannot make a directory link'); return; }
+  fs.rmdirSync(gone);
+  const target = insideLinkTarget(sb.project);
+  assert.equal(checkRepoWriteTarget(target, sb.project), `${at} does not resolve`);
+  assert.throws(() => writeRepoFile(target, '{}\n', sb.project), { code: 'COALWASH_WRITE_REFUSED', message: `${at} does not resolve`, folder: at, kind: 'link' });
+});
+
+test('R86-1: the walk\'s refusals carry their kind: a link and a file in the way, and a sibling outside the root', async (t) => {
+  const { mkdirRepoParents } = await import('./repo-fs.mjs');
+  const sb = insideLinkLeg(t, 'r86-walk', ['.claude']);
+  if (!sb) return;
+  assert.throws(() => mkdirRepoParents(path.join(sb.project, '.claude', 'coal'), sb.project), { folder: path.join(sb.project, '.claude'), kind: 'link' });
+  const { project, outside } = sandbox(t, 'r86-walk2');
+  fs.writeFileSync(path.join(project, '.claude'), 'x');
+  assert.throws(() => mkdirRepoParents(path.join(project, '.claude', 'coal'), project), { folder: path.join(project, '.claude'), kind: 'not-dir' });
+  assert.throws(() => mkdirRepoParents(path.join(outside, 'x'), project), { folder: path.join(outside, 'x'), kind: 'escape' });
+});
+
+// R89-1 (RE-INSPECT 89): in every leg above the link IS the nearest existing ancestor. Here `.claude` links to an outside folder that
+// already holds `coal/`, so the nearest existing ancestor of the target folder is `.claude/coal`, a real folder inside the link's
+// target, and the folder to fix must still be the FIRST link, `.claude`.
+test('R89-1: when the first link differs from the nearest existing ancestor, the refusal names the first link (kind link), never the ancestor', async (t) => {
+  const sb = sandbox(t, 'r89-anc');
+  fs.mkdirSync(path.join(sb.outside, 'coal'));
+  const at = path.join(sb.project, '.claude');
+  if (!dirLink(sb.outside, at)) { t.skip('this volume cannot make a directory link'); return; }
+  assert.ok(fs.existsSync(path.join(at, 'coal')), 'the premise: the nearest existing ancestor is .claude/coal, past the link');
+  assert.throws(() => writeRepoFile(insideLinkTarget(sb.project), '{}\n', sb.project), { code: 'COALWASH_WRITE_REFUSED', folder: at, kind: 'link' });
+  assert.deepEqual(fs.readdirSync(sb.outside).sort(), ['coal', 'keep.txt']);
+  assert.deepEqual(fs.readdirSync(path.join(sb.outside, 'coal')), [], 'nothing is written through the link');
+});
+
+test('CWK2-051: escapesRoot tests the FIRST path segment: ..x and ..cfg are inside, .. and ../a and an absolute path are outside', () => {
+  assert.strictEqual(escapesRoot('..x'), false);
+  assert.strictEqual(escapesRoot(path.join('..cfg', 'a')), false);
+  assert.strictEqual(escapesRoot('..'), true);
+  assert.strictEqual(escapesRoot(path.join('..', 'a')), true);
+  assert.strictEqual(escapesRoot(path.resolve('/abs')), true);
+});
+
+// 29k build 460 (RED first, F452-B): a bin lock whose release fails is reported by the sweep, and by recordBinItem through onLockLeft.
+test('F452-B sweepFatBin reports a bin lock its release could not remove, with the bin lock\'s own 5 s window', (t) => {
+  const { project } = sandbox(t, 'binlockrel');
+  const { now } = binWithOneOldItem(project, 'notes/old.md');
+  const binLock = path.join(project, '.claude', 'coalwash', FAT_BIN_NAME, '.bin.lock');
+  const real = fs.rmSync;
+  const want = path.resolve(binLock);
+  fs.rmSync = function patched(p, ...rest) {
+    if (path.resolve(String(p)) === want) throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+    return real.call(fs, p, ...rest);
+  };
+  try {
+    const r = sweepFatBin(project, { now });
+    assert.equal(r.destroyed, 1, 'the sweep ran');
+    assert.ok(r.lockLeft && r.lockLeft.includes(`The lock file ${binLock} could not be removed (EBUSY), so it was left in place`), JSON.stringify(r));
+    assert.ok(r.lockLeft.includes('(5 s)'), `the wait is the bin lock's own 5 s window: ${r.lockLeft}`);
+  } finally { fs.rmSync = real; }
+});
+
+test('F452-B recordBinItem hands a bin lock whose release failed to its caller through onLockLeft, and keeps the item', (t) => {
+  const { project } = sandbox(t, 'binnoterel');
+  const binLock = path.join(project, '.claude', 'coalwash', FAT_BIN_NAME, '.bin.lock');
+  const real = fs.rmSync;
+  const want = path.resolve(binLock);
+  fs.rmSync = function patched(p, ...rest) {
+    if (path.resolve(String(p)) === want) throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+    return real.call(fs, p, ...rest);
+  };
+  const notes = [];
+  try {
+    const id = recordBinItem(project, FAT_BIN_NAME, { content: 'x', original: 'x.md', now: Date.now(), onLockLeft: (n) => notes.push(n) });
+    assert.ok(id, 'the item was saved: a release failure does not undo it');
+    assert.equal(notes.length, 1, JSON.stringify(notes));
+    assert.ok(notes[0].includes(`The lock file ${binLock} could not be removed (EBUSY), so it was left in place`), notes[0]);
+  } finally { fs.rmSync = real; }
+});
+
+// 29k fire 463 (F452-B2, RED first): a sweep that throws inside its locked section still reports a bin lock its release could not remove.
+test('F452-B2 a sweep that throws inside its locked section still names a bin lock its release could not remove', (t) => {
+  const { project } = sandbox(t, 'binthrow');
+  const { now } = binWithOneOldItem(project, 'notes/old.md');
+  const binLock = path.join(project, '.claude', 'coalwash', FAT_BIN_NAME, '.bin.lock');
+  const real = fs.rmSync;
+  const want = path.resolve(binLock);
+  fs.rmSync = function patched(p, ...rest) {
+    if (path.resolve(String(p)) === want) throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+    return real.call(fs, p, ...rest);
+  };
+  tailHooks.beforeSweepPlan = () => { throw new Error('simulated failure inside the locked sweep'); };
+  try {
+    const r = sweepFatBin(project, { now });
+    assert.equal(r.destroyed, 0, 'the sweep threw, so nothing was destroyed');
+    assert.ok(r.lockLeft && r.lockLeft.includes(`The lock file ${binLock} could not be removed (EBUSY), so it was left in place`), `the throw path keeps the note: ${JSON.stringify(r)}`);
+  } finally { tailHooks.beforeSweepPlan = null; fs.rmSync = real; }
+});
+
+// 29n fire 470 (T-F row 48): replaceFile honours the mode it is given, 0600 by default (the seam is the write call).
+import { replaceFile as f470Replace } from './repo-fs.mjs';
+
+// 29hz fire 803 (CWK2-069 (b)): the seam moved from the write call to the open call, where the temp is now created (the open and the
+// write are separate); the property is unchanged: the mode each temp is created with.
+test('F470-f replaceFile creates its temp with the mode it is given, 0600 by default (the seam is the open call)', () => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'rf-f470f-')));
+  const realOpen = fs.openSync;
+  const modes = [];
+  fs.openSync = function patched(p, flags, mode, ...rest) {
+    if (flags === 'wx' && String(p).includes('.coalwash-tmp-')) modes.push(mode);
+    return realOpen.call(fs, p, flags, mode, ...rest);
+  };
+  try {
+    f470Replace(path.join(dir, 'a.txt'), 'x');
+    f470Replace(path.join(dir, 'b.txt'), 'y', 0o640);
+    assert.deepStrictEqual(modes, [0o600, 0o640], `the mode each temp is created with: ${JSON.stringify(modes)}`);
+  } finally { fs.openSync = realOpen; fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+// 29n fire 473 (F472-2, RED first): the bin blob and index are created at 0600 (the seam is the open and write calls).
+import { recordBinItem as f472Bin, FAT_BIN_NAME as f472Fat } from './tailings.mjs';
+
+test('F472-2 the bin blob and index are created at 0600 (the seam is the open and write calls)', () => {
+  const proj = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'bin-f472-')));
+  const realOpen = fs.openSync;
+  const realWrite = fs.writeFileSync;
+  const made = [];
+  const skip = (p) => /\.gitignore$|\.lock$/.test(String(p));
+  fs.openSync = function patched(p, flags, mode, ...rest) {
+    if (String(flags) === 'wx' && !skip(p)) made.push({ at: 'open', mode });
+    return realOpen.call(fs, p, flags, mode, ...rest);
+  };
+  fs.writeFileSync = function patched(p, data, o, ...rest) {
+    if (o && typeof o === 'object' && o.flag === 'wx' && !skip(p)) made.push({ at: 'write', mode: o.mode });
+    return realWrite.call(fs, p, data, o, ...rest);
+  };
+  try {
+    f472Bin(proj, f472Fat, { content: 'alpha', original: path.join(proj, 'a.md'), now: Date.now() });
+    assert.ok(made.length >= 2, `the blob and the index were both created: ${JSON.stringify(made)}`);
+    assert.deepStrictEqual(made.filter((m) => m.mode !== 0o600), [], `every bin writer is created at 0600: ${JSON.stringify(made)}`);
+  } finally { fs.openSync = realOpen; fs.writeFileSync = realWrite; fs.rmSync(proj, { recursive: true, force: true }); }
+});
+
+// 29ib fire 807 (INSPECT 806 L806-2): the EEXIST branch of replaceFile. A file already standing at our temp name is not ours: the
+// write is refused in words naming it, and that file is never removed or changed. MUTANTS: the branch unlinks it, or rethrows raw.
+test('L806-2: replaceFile refuses in words when its temp name is taken, and leaves that file untouched', (t) => {
+  const { project } = sandbox(t, 'eexist');
+  const target = path.join(project, 'cfg.json');
+  fs.writeFileSync(target, 'OLD');
+  const realOpen = fs.openSync;
+  let planted = null;
+  fs.openSync = function patched(p, flags, ...r) {
+    if (flags === 'wx' && String(p).includes('.coalwash-tmp-')) {
+      planted = String(p);
+      realOpen.call(fs, planted, 'w'); // a file someone else left at exactly this name
+      fs.writeFileSync(planted, 'PLANTED');
+      throw Object.assign(new Error(`EEXIST: file already exists, open '${p}'`), { code: 'EEXIST' });
+    }
+    return realOpen.call(fs, p, flags, ...r);
+  };
+  t.after(() => { fs.openSync = realOpen; });
+  assert.throws(() => writeRepoFile(target, 'NEW', project), (e) => e instanceof RepoWriteRefused && e.message.includes(planted) && /remove/.test(e.message));
+  fs.openSync = realOpen;
+  assert.equal(fs.readFileSync(planted, 'utf8'), 'PLANTED', 'the planted file is not ours, so it is unchanged');
+  assert.equal(fs.readFileSync(target, 'utf8'), 'OLD');
+});
+
+// 29ib fire 807 (INSPECT 806 L806-5, the class of CWK2-069 at four more sites): a temp written in one call (`writeFileSync(tmp, ...,
+// 'wx')`) that throws part-way stays on disk. Each site now goes through writeOwnTemp, which removes its own temp and rethrows.
+// The stub tracks fd -> path so a write by fd is matched to the temp it writes.
+function throwingTempWrites(t, re) {
+  const realOpen = fs.openSync;
+  const realWrite = fs.writeFileSync;
+  const fdPath = new Map();
+  let hits = 0;
+  fs.openSync = function patched(p, ...r) { const fd = realOpen.call(fs, p, ...r); fdPath.set(fd, String(p)); return fd; };
+  fs.writeFileSync = function patched(p, data, ...r) {
+    const name = typeof p === 'number' ? fdPath.get(p) || '' : String(p);
+    if (!re.test(name)) return realWrite.call(fs, p, data, ...r);
+    hits++;
+    realWrite.call(fs, p, String(data).slice(0, 2), ...r);
+    throw Object.assign(new Error('ENOSPC: simulated'), { code: 'ENOSPC' });
+  };
+  const restore = () => { fs.openSync = realOpen; fs.writeFileSync = realWrite; };
+  t.after(restore);
+  return { restore, hits: () => hits };
+}
+function tempsUnder(dir) {
+  const out = [];
+  const walk = (d) => { let es; try { es = fs.readdirSync(d, { withFileTypes: true }); } catch { return; } for (const e of es) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (/\.[0-9a-f]{24}\.tmp$/.test(e.name)) out.push(p); } };
+  walk(dir);
+  return out.sort();
+}
+import { setLeanFloor as l5Floor, oldStatePath as l5Old } from './caliper.mjs';
+
+test('L806-5 keeps.mjs: a keeps write that throws part-way leaves no temp', (t) => {
+  const { dir, project } = sandbox(t, 'l5keeps');
+  const w = throwingTempWrites(t, /keeps\.json\.[0-9a-f]{24}\.tmp$/);
+  const out = recordKeep(project, { target: 'a.md', reason: 'r' });
+  w.restore();
+  assert.ok(w.hits() > 0 && out && out.ok === false, JSON.stringify(out));
+  assert.deepEqual(tempsUnder(dir), []);
+});
+
+test('L806-5 tailings.mjs: a bin index write that throws part-way leaves no temp', (t) => {
+  const { dir, project } = sandbox(t, 'l5bin');
+  const w = throwingTempWrites(t, /index\.json\.[0-9a-f]{24}\.tmp$/);
+  try { recordBinItem(project, FAT_BIN_NAME, { content: 'cut text', original: 'a.md' }); } catch { /* the outcome is not the point */ }
+  w.restore();
+  assert.ok(w.hits() > 0);
+  assert.deepEqual(tempsUnder(dir), []);
+});
+
+test('L806-5 caliper.mjs saveState: a state write that throws part-way leaves no temp', (t) => {
+  const { dir, project } = sandbox(t, 'l5state');
+  const home = path.join(dir, 'home');
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  // no slug folder in this fixture, so the state lands at the fallback `coal/coalwash/state-<slug>.json`
+  const w = throwingTempWrites(t, /coalwash[\\/]state-[^\\/]*\.json\.[0-9a-f]{24}\.tmp$/);
+  try { l5Floor(home, project, 1000); } catch { /* fail-silent or not, the temp is the point */ }
+  w.restore();
+  assert.ok(w.hits() > 0);
+  assert.deepEqual(tempsUnder(dir), []);
+});
+
+test('L806-5 caliper.mjs legacy-file migration: a rewrite that throws part-way leaves no temp', (t) => {
+  const { dir, project, outside } = sandbox(t, 'l5legacy');
+  const home = path.join(dir, 'home');
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  // two live entries, so the migration rewrites the legacy file instead of removing it
+  fs.writeFileSync(l5Old(home), JSON.stringify({ projects: { [path.resolve(project)]: {}, [path.resolve(outside)]: {} } }));
+  const w = throwingTempWrites(t, /\.coalwash-state\.json\.[0-9a-f]{24}\.tmp$/);
+  try { l5Floor(home, project, 1000); } catch { /* fail-silent by design */ }
+  w.restore();
+  assert.ok(w.hits() > 0, 'the migration reached its rewrite');
+  assert.deepEqual(tempsUnder(dir), []);
+});
+// 29ig fire 813 (RE-CHECK 808 L808-2, the rename leg of the L806-5 class): a rename refused after the temp is written (Windows EPERM,
+// a target another program holds) leaves no temp: the site removes its own temp and rethrows, as keeps.mjs and replaceFile do.
+function refusedRenames(t, re) {
+  const real = fs.renameSync;
+  let hits = 0;
+  fs.renameSync = function patched(from, ...r) {
+    if (!re.test(String(from))) return real.call(fs, from, ...r);
+    hits++;
+    throw Object.assign(new Error(`EPERM: operation not permitted, rename '${from}'`), { code: 'EPERM' });
+  };
+  const restore = () => { fs.renameSync = real; };
+  t.after(restore);
+  return { restore, hits: () => hits };
+}
+
+test('L808-2 tailings.mjs: a bin index rename that is refused leaves no temp', (t) => {
+  const { dir, project } = sandbox(t, 'l8bin');
+  const w = refusedRenames(t, /index\.json\.[0-9a-f]{24}\.tmp$/);
+  try { recordBinItem(project, FAT_BIN_NAME, { content: 'cut text', original: 'a.md' }); } catch { /* the outcome is not the point */ }
+  w.restore();
+  assert.ok(w.hits() > 0);
+  assert.deepEqual(tempsUnder(dir), []);
+});
+
+test('L808-2 caliper.mjs saveState: a state rename that is refused leaves no temp', (t) => {
+  const { dir, project } = sandbox(t, 'l8state');
+  const home = path.join(dir, 'home');
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  const w = refusedRenames(t, /coalwash[\\/]state-[^\\/]*\.json\.[0-9a-f]{24}\.tmp$/);
+  try { l5Floor(home, project, 1000); } catch { /* fail-silent or not, the temp is the point */ }
+  w.restore();
+  assert.ok(w.hits() > 0);
+  assert.deepEqual(tempsUnder(dir), []);
+});
+
+test('L808-2 caliper.mjs legacy-file migration: a rename that is refused leaves no temp', (t) => {
+  const { dir, project, outside } = sandbox(t, 'l8legacy');
+  const home = path.join(dir, 'home');
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  fs.writeFileSync(l5Old(home), JSON.stringify({ projects: { [path.resolve(project)]: {}, [path.resolve(outside)]: {} } }));
+  const w = refusedRenames(t, /\.coalwash-state\.json\.[0-9a-f]{24}\.tmp$/);
+  try { l5Floor(home, project, 1000); } catch { /* fail-silent by design */ }
+  w.restore();
+  assert.ok(w.hits() > 0, 'the migration reached its rename');
+  assert.deepEqual(tempsUnder(dir), []);
+});
+
+// Z, T-RD-0444 (29mm item Z, inspect-906 §5 D2): a target that exists as a file with no write bit (mode & 0o222 === 0; on Windows the
+// read-only attribute, which Node reports as 0o444) is REFUSED BY NAME before the temp exists, and its mode is kept. On POSIX the
+// rename over it used to replace it as 0600; on Windows the rename and the in-place fallback failed with a bare EPERM. The test
+// asserts on the MODE, never on EACCES (root ignores the bit), and needs no non-root user, since the check reads the mode itself.
+test('T-RD-0444: writeRepoFile refuses a read-only target by name before any temp, the file and its mode kept', (t) => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cw-0444-')));
+  t.after(() => { try { fs.chmodSync(path.join(root, 'cfg.json'), 0o644); } catch { /* absent */ } fs.rmSync(root, { recursive: true, force: true }); });
+  const target = path.join(root, 'cfg.json');
+  fs.writeFileSync(target, '{"keep":"me"}\n');
+  fs.chmodSync(target, 0o444);
+  const mode = fs.statSync(target).mode & 0o777;
+  assert.strictEqual(mode & 0o222, 0, 'the fixture has no write bit');
+  let err = null;
+  try { writeRepoFile(target, '{"replaced":true}\n', root); } catch (e) { err = e; }
+  assert.ok(err instanceof RepoWriteRefused, 'refused by name, never a bare I/O error: ' + (err && (err.code || err.message)));
+  assert.strictEqual(err.kind, 'read-only');
+  assert.match(err.message, /read-only/);
+  assert.strictEqual(fs.readFileSync(target, 'utf8'), '{"keep":"me"}\n', 'the file is unchanged');
+  assert.strictEqual(fs.statSync(target).mode & 0o777, mode, 'its mode is kept');
+  assert.deepStrictEqual(fs.readdirSync(root).filter((n) => n.includes('coalwash-tmp')), [], 'no temp was made');
+});
+test('T-RD-0444: a target that cannot be inspected is refused with a file sentence, "could not be inspected"', (t) => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cw-0444i-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const target = path.resolve(path.join(root, 'cfg.json'));
+  fs.writeFileSync(target, '{}\n');
+  const realLstat = fs.lstatSync;
+  fs.lstatSync = function (p, ...rest) {
+    if (path.resolve(String(p)) === target) { const e = new Error(`EPERM: lstat '${p}'`); e.code = 'EPERM'; throw e; }
+    return realLstat.call(fs, p, ...rest);
+  };
+  let err = null;
+  try { writeRepoFile(target, 'x', root); } catch (e) { err = e; } finally { fs.lstatSync = realLstat; }
+  assert.ok(err instanceof RepoWriteRefused, String(err && err.message));
+  assert.strictEqual(err.kind, 'inspect', 'the refusal is the file\'s, not a folder\'s');
+  assert.strictEqual(err.folder, null);
+  assert.match(err.message, /could not be inspected \(EPERM\)/);
+  assert.strictEqual(fs.readFileSync(target, 'utf8'), '{}\n');
 });

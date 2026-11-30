@@ -1,3 +1,5 @@
+import * as applyLib from './apply.mjs';
+import { rollbackFromSnapshot } from './retier.mjs';
 import { test, after } from 'node:test';
 import assert from 'node:assert';
 import fs from 'node:fs';
@@ -6,12 +8,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execSync, spawnSync } from 'node:child_process';
 import { gitEnv } from './git-env.mjs';
-import { applyPlan, recoverDangling, acquireLock, sweepSnapshots, isPinned, txDirFor, LOCK_STALE_MS, verifySnapshot, sniffUnrewritable, globalLockPath, deadLinkLine, __testHooks, writeDurable } from './apply.mjs';
-import { recordKeep, recordGlobalKeep, loadKeeps } from './keeps.mjs';
-import { FAT_BIN_NAME, STORE_OLD_NAME, recordBinItem, listBin, restoreFromBin } from './tailings.mjs';
+import { applyPlan, recoverDangling, acquireLock, sweepSnapshots, isPinned, txDirFor, LOCK_STALE_MS, LOCK_READ_WAIT_MS, verifySnapshot, sniffUnrewritable, globalLockPath, deadLinkLine, __testHooks, writeDurable } from './apply.mjs';
+import { recordKeep, recordGlobalKeep, loadKeeps, keepsPath, globalKeepsPath } from './keeps.mjs';
+import { FAT_BIN_NAME, STORE_OLD_NAME, recordBinItem, listBin, restoreFromBin, __testHooks as tailHooks } from './tailings.mjs';
 import { HORIZON_MS, retentionPlan } from './retention.mjs';
 import { recordVerdict, loadState } from './caliper.mjs';
 import { ccMemoryDir } from './class-b.mjs';
+import { removeTree } from './test-plan.mjs';
 
 function sandbox() {
   const proj = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-proj-')));
@@ -20,7 +23,7 @@ function sandbox() {
   return { proj, store };
 }
 function clean(...dirs) {
-  for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
+  for (const d of dirs) removeTree(d);
 }
 function write(p, content) {
   fs.mkdirSync(path.dirname(p), { recursive: true });
@@ -50,7 +53,7 @@ function planFor(proj, store, actions, extra = {}) {
 // a file's tests serially, and every state record inside it is keyed by that
 // test's own unique project dir.
 const SANDBOX_HOME = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-home-shared-')));
-after(() => fs.rmSync(SANDBOX_HOME, { recursive: true, force: true }));
+after(() => removeTree(SANDBOX_HOME));
 const apply = (plan, opts = {}) => applyPlan(plan, { projectRoot: plan && plan.projectRoot, home: SANDBOX_HOME, ...opts });
 // CWK-162 B12: a plan that names one target twice is refused at plan time, so the old way to make a mutation throw mid-transaction
 // (delete the same file twice: the second rmSync hits ENOENT) no longer reaches the mutation. The same failure is injected: rmSync
@@ -1005,11 +1008,32 @@ test('grad6 F1: a bin-stash failure is a VISIBLE flag, never silent — the muta
     write(A, 'plain content, no structured tokens');
     const binDir = path.join(txDirFor(proj), 'fat-bin');
     fs.mkdirSync(binDir, { recursive: true });
-    fs.writeFileSync(path.join(binDir, '.bin.lock'), JSON.stringify({ sessionId: 'other-live-session', pid: 424242, at: Date.now(), token: ['other-live-session', '424242', '0'].join(':') }));  // assembled at runtime: the same bytes, and no secret-shaped literal for the house scan (CWK-174)
+    // acquireLock judges staleness by the lock file's mtime alone, and the bin lock's window is 5 s: planted an hour ahead on
+    // its row and its mtime, the lock reads live for the whole run on any runner, with no wait.
+    const liveAhead = Date.now() + 60 * 60 * 1000;
+    const binLock = path.join(binDir, '.bin.lock');
+    fs.writeFileSync(binLock, JSON.stringify({ sessionId: 'other-live-session', pid: 424242, at: liveAhead, token: ['other-live-session', '424242', '0'].join(':') }));  // assembled at runtime: the same bytes, and no secret-shaped literal for the house scan (CWK-174)
+    fs.utimesSync(binLock, liveAhead / 1000, liveAhead / 1000);
     const r = apply(planFor(proj, store, [{ type: 'delete', path: A }]));
     assert.strictEqual(r.ok, true, JSON.stringify(r));
     assert.strictEqual(fs.existsSync(A), false, 'the delete itself must still succeed even when the bin-stash cannot');
     assert.ok((r.flagged || []).some((f) => /bin-stash failed/.test(f.reason)), `a bin-stash failure must be flagged, not silent: ${JSON.stringify(r.flagged)}`);
+  } finally { clean(proj); }
+});
+
+// fire 63 (CodeRabbit t114): recordBinItem returns null for more than the lock (the bin's catch-all .gitignore, a link at the bin path, the
+// item or index write), so the flag must not name the lock as the cause. Here the lock is free and the bin's .gitignore is a directory.
+test('fire 63: a bin-stash failure that is NOT the lock is flagged without blaming the lock', () => {
+  const { proj, store } = sandbox();
+  try {
+    const A = path.join(store, 'a.md');
+    write(A, 'plain content, no structured tokens');
+    fs.mkdirSync(path.join(txDirFor(proj), 'fat-bin', '.gitignore'), { recursive: true }); // the catch-all cannot be put in place
+    const r = apply(planFor(proj, store, [{ type: 'delete', path: A }]));
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    const f = (r.flagged || []).find((x) => /bin-stash failed/.test(x.reason));
+    assert.ok(f, `flagged: ${JSON.stringify(r.flagged)}`);
+    assert.doesNotMatch(f.reason, /could not acquire its per-bin lock/, 'the flag names no cause it did not see');
   } finally { clean(proj); }
 });
 
@@ -1153,6 +1177,29 @@ test('global-scope lock: a global-scope action takes a lock beside the global st
     assert.strictEqual(fs.readFileSync(g, 'utf8'), 'new global content');
     assert.strictEqual(fs.existsSync(globalLockPath(home)), false, 'the global lock is released after a successful apply');
   } finally { clean(proj, home); }
+});
+
+// fire 63 (CodeRabbit t114, apply.mjs:1336 at f0a57f0): the transaction folder's mkdir sat between the early returns that release the global
+// lock, outside any try/finally, so a throw there (EACCES, ENOTDIR) left the global lock held until its 30-minute stale window.
+test('global-scope lock: a transaction folder that cannot be created refuses the run AND releases the global lock', () => {
+  const { proj, store } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-ghome-mk-')));
+  const txDir = txDirFor(proj);
+  const realMkdir = fs.mkdirSync;
+  try {
+    const g = path.join(store, 'global.md');
+    write(g, 'global content');
+    fs.mkdirSync = (p, ...rest) => {
+      if (path.resolve(String(p)) === path.resolve(txDir)) { const e = new Error(`EACCES: permission denied, mkdir '${p}'`); e.code = 'EACCES'; throw e; }
+      return realMkdir.call(fs, p, ...rest);
+    };
+    const r = apply(planFor(proj, store, [{ type: 'rewrite', path: g, content: 'new global content', scope: 'global' }]), { home });
+    fs.mkdirSync = realMkdir;
+    assert.strictEqual(r.ok, false, JSON.stringify(r));
+    assert.match(r.error, /EACCES/, r.error);
+    assert.strictEqual(fs.readFileSync(g, 'utf8'), 'global content', 'nothing applied');
+    assert.strictEqual(fs.existsSync(globalLockPath(home)), false, 'the global lock is released when the transaction folder cannot be created');
+  } finally { fs.mkdirSync = realMkdir; clean(proj, home); }
 });
 
 test('global-scope lock: a held global lock defers a DIFFERENT project\'s global-scope run even though its OWN project lock is free', () => {
@@ -1556,6 +1603,23 @@ test('KEEPS-GATE: GLOBAL keeps are consulted too (an adjudicated keep shields ma
   } finally { clean(proj, home); }
 });
 
+// A poisoned PROJECT ledger must not drop the GLOBAL keep that shields the same text.
+test('KEEPS-GATE: an unreadable project ledger leaves the GLOBAL keeps in force (the cut is still refused)', () => {
+  const { proj, store } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-home-')));
+  try {
+    const f = path.join(store, 'shared.md');
+    write(f, 'Global wisdom: never trust a raw floor value. Extra.');
+    recordGlobalKeep(home, { target: 'shared', anchor: 'never trust a raw floor value', anchorFile: f });
+    write(keepsPath(proj), '{"v":{"toString":1},"keeps":[]}');
+    const r = apply(planFor(proj, store, [
+      { type: 'rewrite', path: f, content: 'Global wisdom: (trimmed). Extra.' },
+    ]), { home });
+    assert.strictEqual(r.ok, false, 'the global keep must still refuse the cut');
+    assert.match(fs.readFileSync(f, 'utf8'), /never trust a raw floor value/);
+  } finally { clean(proj, home); }
+});
+
 test('KEEPS-GATE: pre-beta.12 keeps (no anchor handle) stay advisory — zero behavior change', () => {
   const { proj, store } = sandbox();
   try {
@@ -1851,8 +1915,11 @@ test('#57 EXDEV (the Claude Code #32533 class): a cross-device rename failure mi
   // U7 every durable write renames (the journal included), so a blanket throw
   // would kill the journal write before a step ever ran and this test would stop
   // exercising the mid-apply failure it is named for.
+  // the fault hits the FORWARD write only. The rollback's own restore is a rename too (writeDurable), and must be allowed to land.
+  let thrown = false;
   fs.renameSync = (from, to) => {
-    if (to !== f1) return origRename(from, to);
+    if (to !== f1 || thrown) return origRename(from, to);
+    thrown = true;
     const e = new Error('EXDEV: cross-device link not permitted');
     e.code = 'EXDEV';
     throw e;
@@ -1870,12 +1937,17 @@ test('#57 EXDEV (the Claude Code #32533 class): a cross-device rename failure mi
   } finally { clean(proj); }
 });
 
+// 29gx fire 756 narrowed this pin to what it guards: the hop from the LIVE tree to the archive is copy-verify-then-delete, never a
+// rename. The archive's own commit (main's ruling: write the new copy beside the old, verify it, then rename it over) renames a staged
+// file onto a name in the SAME folder, built as a string suffix of the final path (stageBeside), so no rename crosses a device. Those
+// two sites are pinned by their exact text, and any other rename in either file fails this test.
 test('#57: the cross-device archive hop (estate-archive + retier) NEVER uses rename — copy-verify-then-delete only (an archiveDir may sit on another drive by design)', () => {
   const libDir = path.dirname(fileURLToPath(import.meta.url));
-  for (const f of ['estate-archive.mjs', 'retier.mjs']) {
-    const src = fs.readFileSync(path.join(libDir, f), 'utf8');
-    assert.ok(!src.includes('renameSync'), `${f} must not rename across a potential device boundary`);
-  }
+  assert.ok(!fs.readFileSync(path.join(libDir, 'retier.mjs'), 'utf8').includes('renameSync'), 'retier.mjs must not rename across a potential device boundary');
+  const ea = fs.readFileSync(path.join(libDir, 'estate-archive.mjs'), 'utf8');
+  const renames = ea.split(/\r?\n/).filter((l) => l.includes('renameSync')).map((l) => l.trim());
+  assert.deepStrictEqual(renames, ['fs.renameSync(o.gen.tmp, o.gen.final);', 'fs.renameSync(o.tmp, o.gz);'], 'estate-archive.mjs renames only a staged file onto its final name in the same folder (the commit)');
+  assert.ok(/const tmp = `\$\{finalPath\}\.\$\{crypto\.randomBytes\(12\)\.toString\('hex'\)\}\.\$\{STAGE_SUFFIX\}`;/.test(ea), 'a staged file is named as a suffix of its final path, so it sits in the same folder');
 });
 
 // The event identity is a CALL-SITE contract and it was broken by sweeping ONE
@@ -2465,7 +2537,9 @@ test('RUNG-5 §1.1: the create-undo delete BANKS the bytes into the fat bin befo
 
 test('RUNG-5 §1.1: a create-undo that CANNOT be banked refuses instead of destroying — partial, journal kept', () => {
   const { proj, store } = sandbox();
-  const origRead = fs.readFileSync;
+  // The bank's read is the bounded, kind-gated read, which judges the entry with lstat before it opens it. The pin check (openSync)
+  // is not touched, so the refusal is the bank's own and is counted as one.
+  const origLstat = fs.lstatSync;
   const created = path.join(store, 'unbankable.md');
   try {
     write(created, 'bytes that must not vanish\n');
@@ -2480,17 +2554,17 @@ test('RUNG-5 §1.1: a create-undo that CANNOT be banked refuses instead of destr
     }));
     // Make ONLY this file unreadable (the bank's input); everything else — the
     // journal, the manifest — delegates to the real read.
-    fs.readFileSync = (p, ...rest) => {
+    fs.lstatSync = (p, ...rest) => {
       if (String(p) === created) { const e = new Error('EACCES: permission denied'); e.code = 'EACCES'; throw e; }
-      return origRead.call(fs, p, ...rest);
+      return origLstat.call(fs, p, ...rest);
     };
     const r = recoverDangling(proj);
-    fs.readFileSync = origRead;
+    fs.lstatSync = origLstat;
     assert.strictEqual(r.recovered, 'partial', 'an un-bankable create is refused, not destroyed');
     assert.ok(r.refusedOutOfRoot >= 1, 'counted, so the report is honest');
     assert.strictEqual(fs.existsSync(created), true, 'the file survives — an un-undone create is a mixed state a human can fix; an unrecoverable delete is not');
     assert.strictEqual(fs.existsSync(path.join(txDir, 'journal.json')), true, 'the journal is kept for that human');
-  } finally { fs.readFileSync = origRead; clean(proj); }
+  } finally { fs.lstatSync = origLstat; clean(proj); }
 });
 
 // ---------------------------------------------------------------------------
@@ -3285,7 +3359,7 @@ function hardlinkCapable() {
     return true;
   } catch {
     return false;
-  } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  } finally { removeTree(d); }
 }
 
 test('U7 HIGH: an alias pre-placed at the write temp NEVER receives the content -- the file outside every approved root is untouched and the run fails closed', (t) => {
@@ -3693,10 +3767,10 @@ test('CWK-081 A4 FOURTH TENSE: applyPlan\'s CODE-READ input census is PINNED —
     ['actions', 'approvedDrops', 'origin', 'roots', 'sessionId'],
     'plan.* moved — re-adjudicate the new field against A4 before touching this pin');
   assert.deepStrictEqual(c.opts,
-    ['cwd', 'home', 'isPlaceholder', 'keepSnapshots', 'now', 'projectRoot', 'txDir'],
+    ['cwd', 'home', 'isPlaceholder', 'keepSnapshots', 'now', 'platform', 'projectRoot', 'txDir'],
     'opts.* moved — this is the exact case the A4 note used to say nothing fires on');
   assert.deepStrictEqual(c.ambient, ['Date.now()', 'os.homedir()', 'process.cwd()'], 'the ambient channel moved');
-  assert.strictEqual(c.plan.length + c.opts.length, 12, '12 CODE-READ named inputs — the figure the A4 note publishes');
+  assert.strictEqual(c.plan.length + c.opts.length, 13, '13 CODE-READ named inputs (5 plan + 8 opts, all read) — the figure the A4 note publishes (29h F415-1 added opts.platform)');
 });
 
 // THE TRUST ANCHOR, pinned from the other side: `plan.projectRoot` is RECEIVED
@@ -3928,9 +4002,13 @@ test('CWK-162 B9: inGitDir tells a git control directory BELOW a root from a pat
 // a tarball) still replays; the provenance unit (a MAC the journal carries) is the answer to that and stays out of scope here.
 // ---------------------------------------------------------------------------
 const HAS_GIT = spawnSync('git', ['--version'], { encoding: 'utf8', timeout: 20000, windowsHide: true, env: gitEnv() }).status === 0;
+// P95-2: the 8,000-name leg below took 36 s whole at BREATHE (fire 154) and its `git add` passed the old 30 s clock under load, reading
+// as `null !== 0`. 120 s sits inside the suite's per-test clock (test-plan.mjs), and a killed git now fails by name.
+const GIT_FX_TIMEOUT_MS = 120000;
 function gitFx(cwd, args) {
   const r = spawnSync('git', ['-c', 'user.name=cw', '-c', 'user.email=cw@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args],
-    { cwd, env: gitEnv(path.dirname(cwd)), encoding: 'utf8', timeout: 30000, windowsHide: true });
+    { cwd, env: gitEnv(path.dirname(cwd)), encoding: 'utf8', timeout: GIT_FX_TIMEOUT_MS, killSignal: 'SIGKILL', windowsHide: true });
+  if (r.error && r.error.code === 'ETIMEDOUT') assert.fail(`git ${args.join(' ')} did not finish within ${GIT_FX_TIMEOUT_MS} ms and was killed`);
   assert.strictEqual(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
   return r.stdout;
 }
@@ -4459,4 +4537,1483 @@ test('CWK-162 B12: a plan whose staged bytes exceed STAGED_BYTES_MAX is refused 
     assert.match(r.error, /staged/i);
     for (const f of files) assert.strictEqual(fs.existsSync(f), true, `${path.basename(f)} untouched`);
   } finally { clean(proj); }
+});
+
+// ---------------------------------------------------------------------------
+// fire 119 (18a): THE LOCK FENCE. A lock older than LOCK_STALE_MS can be taken over, so a transaction that stalled that long
+// may have been robbed. Before each write it re-reads its locks and a robbed run stops: no further write, no rollback. Every
+// leg steals the lock the way a second CoalWash run would (the held lock's mtime backdated past the stale window, then a real
+// acquireLock), snapshots the whole sandbox at the moment of the theft, and proves the robbed run wrote nothing after it.
+// ---------------------------------------------------------------------------
+function treeOf(roots, skip = () => false) {
+  const out = {};
+  const walk = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (skip(p)) continue;
+      if (e.isDirectory()) { out[p] = 'dir'; walk(p); } else out[p] = fs.readFileSync(p).toString('base64');
+    }
+  };
+  for (const r of roots) if (fs.existsSync(r)) walk(r);
+  return out;
+}
+function stealLock(lockPath) {
+  const old = new Date(Date.now() - LOCK_STALE_MS - 60000);
+  fs.utimesSync(lockPath, old, old);
+  const thief = acquireLock(lockPath, { sessionId: 'thief' });
+  assert.ok(thief.acquired && thief.stale, `the thief took the stale lock over (${JSON.stringify(thief)})`);
+  return thief;
+}
+const txLockOf = (proj) => path.join(txDirFor(proj), '.coalwash.lock');
+
+test('fire 119: a transaction robbed of its PROJECT lock stops before its next write: nothing more is written, no rollback, and the thief\'s writes survive', () => {
+  const { proj, store } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-f119-')));
+  const a = path.join(store, 'a.md');
+  const b = path.join(store, 'b.md');
+  const fatBin = path.join(txDirFor(proj), FAT_BIN_NAME);
+  try {
+    write(a, 'alpha\nkeep\n');
+    write(b, 'beta\n');
+    assert.ok(recordBinItem(proj, FAT_BIN_NAME, { content: 'an older cut', original: a, now: Date.now() - (HORIZON_MS.fat + 86400000) }), 'a bin item PAST its horizon: the preflight sweep destroys it, and only a sweep that destroys saves the index (29ax), so the seam is reached');
+    let thief = null;
+    let shot = null;
+    tailHooks.beforeIndexSave = () => {
+      tailHooks.beforeIndexSave = null;
+      thief = stealLock(txLockOf(proj));
+      write(a, 'THIEF'); // the new holder's own write
+      shot = treeOf([proj, home], (p) => p.startsWith(fatBin)); // the sweep in progress holds its own bin lock (fire 107)
+    };
+    let r;
+    try { r = apply(planFor(proj, store, [{ type: 'rewrite', path: a, content: 'alpha\n' }, { type: 'delete', path: b }]), { home }); } finally { tailHooks.beforeIndexSave = null; }
+    assert.ok(shot, 'the theft happened inside the transaction');
+    assert.strictEqual(r.ok, false, JSON.stringify(r));
+    assert.strictEqual(r.robbed, 'project');
+    assert.strictEqual(r.lockLost, 'stolen', 'a foreign token is a theft (fire 122)');
+    assert.ok(r.error.includes('lock stolen') && r.error.includes('stopped before the snapshot') && r.error.includes('nothing of this plan had been written'), r.error);
+    assert.deepStrictEqual(treeOf([proj, home], (p) => p.startsWith(fatBin)), shot, 'the robbed run wrote nothing after the theft (no snapshot, no journal, no target)');
+    assert.strictEqual(fs.readFileSync(a, 'utf8'), 'THIEF', 'the thief\'s write survives: no rollback ran over it');
+    assert.strictEqual(fs.readFileSync(b, 'utf8'), 'beta\n', 'the delete never ran');
+    assert.strictEqual(thief.owns(), true, 'the robbed run\'s release left the thief\'s lock in place');
+  } finally { clean(proj, home); }
+});
+
+test('fire 119: a transaction robbed of its GLOBAL lock stops before its next write the same way, and names the global lock', () => {
+  const { proj, store } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-f119g-')));
+  const g = path.join(store, 'global.md');
+  const fatBin = path.join(txDirFor(proj), FAT_BIN_NAME);
+  // the run still owns its PROJECT lock, so releasing that one on the way out is its own business, not a write over the thief
+  const skip = (p) => p.startsWith(fatBin) || p === txLockOf(proj);
+  try {
+    write(g, 'global content');
+    assert.ok(recordBinItem(proj, FAT_BIN_NAME, { content: 'an older cut', original: g, now: Date.now() - (HORIZON_MS.fat + 86400000) })); // past its horizon: destroyed, so the sweep saves (29ax)
+    let thief = null;
+    let shot = null;
+    tailHooks.beforeIndexSave = () => {
+      tailHooks.beforeIndexSave = null;
+      thief = stealLock(globalLockPath(home));
+      write(g, 'THIEF');
+      shot = treeOf([proj, home], skip);
+    };
+    let r;
+    try { r = apply(planFor(proj, store, [{ type: 'rewrite', path: g, content: 'new global content', scope: 'global' }]), { home }); } finally { tailHooks.beforeIndexSave = null; }
+    assert.ok(shot, 'the theft happened inside the transaction');
+    assert.strictEqual(r.ok, false, JSON.stringify(r));
+    assert.strictEqual(r.robbed, 'global');
+    assert.ok(r.error.includes('took over the global lock') && r.error.includes('stopped before the snapshot'), r.error);
+    assert.deepStrictEqual(treeOf([proj, home], skip), shot, 'the robbed run wrote nothing after the theft');
+    assert.strictEqual(fs.existsSync(txLockOf(proj)), false, 'its own project lock was released');
+    assert.strictEqual(fs.readFileSync(g, 'utf8'), 'THIEF', 'the thief\'s write survives');
+    assert.strictEqual(thief.owns(), true, 'the global lock is still the thief\'s');
+  } finally { clean(proj, home); }
+});
+
+// Every fence on the success path, one fresh run each: the theft lands exactly at that fence and nothing is written after it.
+test('fire 119: every fence of a committing transaction stops a robbed run on the spot (15 fences, one theft each)', () => {
+  const expected = (a, c, b) => [
+    'the preflight snapshot retention', 'the preflight bin retention', 'the snapshot', 'the journal',
+    `step 1 of 3 (rewrite ${a})`, `the journal record of step 1 of 3 (rewrite ${a})`,
+    `step 2 of 3 (create ${c})`, `the journal record of step 2 of 3 (create ${c})`,
+    `step 3 of 3 (delete ${b})`, `the journal record of step 3 of 3 (delete ${b})`,
+    'the commit record', 'removing the committed journal', 'the post-commit snapshot retention', 'the bin recovery copies', 'the Full-clean record',
+  ];
+  const fixture = () => {
+    const { proj, store } = sandbox();
+    const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-f119s-')));
+    const a = path.join(store, 'a.md');
+    const b = path.join(store, 'b.md');
+    const c = path.join(store, 'c.md');
+    write(a, 'alpha\nkeep\n');
+    write(b, 'beta\n');
+    return { proj, store, home, a, b, c, plan: planFor(proj, store, [
+      { type: 'rewrite', path: a, content: 'alpha\n' }, { type: 'create', path: c, content: 'gamma\n' }, { type: 'delete', path: b },
+    ], { origin: 'wizard-cut' }) };
+  };
+  // the control: an unrobbed run passes exactly these fences, in this order. The limit (INSPECT 121 L121-1): this pin
+  // catches a fence removed, moved or added, never a NEW write step added with no fence, which leaves the list unchanged.
+  const ctl = fixture();
+  const seen = [];
+  __testHooks.onFence = (w) => seen.push(w);
+  try {
+    const r = apply(ctl.plan, { home: ctl.home });
+    assert.strictEqual(r.ok, true, r.error);
+    assert.deepStrictEqual(seen, expected(ctl.a, ctl.c, ctl.b), 'the fence list moved: a fence was removed, moved or added (a new write step with no fence would not show here)');
+  } finally { __testHooks.onFence = null; clean(ctl.proj, ctl.home); }
+  for (let label = 0; label < 15; label++) {
+    const fx = fixture();
+    const where = expected(fx.a, fx.c, fx.b)[label];
+    let shot = null;
+    __testHooks.onFence = (w) => {
+      if (w !== where || shot) return;
+      stealLock(txLockOf(fx.proj));
+      write(fx.a, 'THIEF');
+      shot = treeOf([fx.proj, fx.home]);
+    };
+    try {
+      const r = apply(fx.plan, { home: fx.home });
+      assert.ok(shot, `the theft at ${where} happened`);
+      assert.strictEqual(r.robbed, 'project', `${where}: ${JSON.stringify(r)}`);
+      assert.ok(r.error.includes(`stopped before ${where}`), r.error);
+      assert.ok(!r.error.includes('the rollback after'), `${where}: a robbed step never enters the rollback (${r.error})`);
+      if (label < 4) assert.ok(r.error.includes('nothing of this plan had been written'), r.error);
+      else if (label < 11) assert.ok(r.error.includes(`${[0, 1, 1, 2, 2, 3, 3][label - 4]} of 3 step(s) had landed`), `${where}: the refusal counts the landed steps (${r.error})`);
+      assert.strictEqual(r.committed, label >= 11, `${where}: committed is true only once the commit record was written`);
+      assert.deepStrictEqual(treeOf([fx.proj, fx.home]), shot, `${where}: the robbed run wrote nothing after the theft`);
+    } finally { __testHooks.onFence = null; clean(fx.proj, fx.home); }
+  }
+});
+
+// The rollback path: step 3 meets an external writer, the rollback starts, and the theft lands at each of its fences.
+test('fire 119: a rollback robbed of its lock stops too, before its next restore, removal or journal record (4 fences)', () => {
+  const fixture = () => {
+    const { proj, store } = sandbox();
+    const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-f119r-')));
+    const a = path.join(store, 'a.md');
+    const c = path.join(store, 'c.md');
+    const d = path.join(store, 'd.md');
+    write(a, 'alpha\nkeep\n');
+    write(d, 'delta\nkeep\n');
+    return { proj, home, a, c, d, plan: planFor(proj, store, [
+      { type: 'rewrite', path: a, content: 'alpha\n' }, { type: 'create', path: c, content: 'gamma\n' }, { type: 'rewrite', path: d, content: 'delta\n' },
+    ]) };
+  };
+  const prefixes = (fx) => [`restoring ${fx.a} (the rollback after: external writer`, `restoring ${fx.d} (the rollback after: external writer`, 'removing the created file(s) (the rollback after: external writer', "the rollback's journal record (the rollback after: external writer"];
+  const tamper = (fx) => (w) => { if (w === `the journal record of step 2 of 3 (create ${fx.c})`) write(fx.d, 'FOREIGN'); };
+  const ctl = fixture();
+  const seen = [];
+  const tCtl = tamper(ctl);
+  __testHooks.onFence = (w) => { tCtl(w); seen.push(w); };
+  try {
+    const r = apply(ctl.plan, { home: ctl.home });
+    assert.strictEqual(r.rolledBack, true, JSON.stringify(r));
+    const tail = seen.slice(seen.indexOf(`the journal record of step 2 of 3 (create ${ctl.c})`) + 1);
+    assert.strictEqual(tail.length, 4, `the rollback passed 4 fences (${JSON.stringify(tail)})`);
+    prefixes(ctl).forEach((p, i) => assert.ok(tail[i].startsWith(p), `${tail[i]} starts with ${p}`));
+  } finally { __testHooks.onFence = null; clean(ctl.proj, ctl.home); }
+  for (let i = 0; i < 4; i++) {
+    const fx = fixture();
+    const t = tamper(fx);
+    let shot = null;
+    __testHooks.onFence = (w) => {
+      t(w);
+      if (shot || !w.startsWith(prefixes(fx)[i])) return;
+      stealLock(txLockOf(fx.proj));
+      shot = treeOf([fx.proj, fx.home]);
+    };
+    try {
+      const r = apply(fx.plan, { home: fx.home });
+      assert.ok(shot, `the theft at rollback fence ${i + 1} happened`);
+      assert.strictEqual(r.robbed, 'project', JSON.stringify(r));
+      assert.ok(r.error.includes(`stopped before ${prefixes(fx)[i]}`), r.error);
+      assert.strictEqual(r.rolledBack, undefined, 'a robbed rollback never reports itself rolled back');
+      assert.deepStrictEqual(treeOf([fx.proj, fx.home]), shot, `rollback fence ${i + 1}: the robbed run wrote nothing after the theft`);
+    } finally { __testHooks.onFence = null; clean(fx.proj, fx.home); }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// fire 122 (INSPECT 121 M121-1): a lock file that cannot be READ is not a stolen one. Another program holding the file open
+// with a share mode that refuses reads (an indexer, antivirus or sync client on Windows) makes the open fail with EBUSY.
+// These legs make exactly that happen through fs.openSync, for the lock path's READ opens only, `n` times after `skip`
+// successful reads: a short burst is retried and the run finishes and releases; a burst that outlasts the retries stops
+// the run with the honest message and leaves the lock it cannot prove is its own.
+// ---------------------------------------------------------------------------
+function faultLockReads(lockPath, { skip = 0, n = Infinity } = {}) {
+  const real = fs.openSync;
+  const want = path.resolve(lockPath);
+  const f = { armed: false, skip, n, hits: 0 };
+  fs.openSync = function patched(p, flags, ...rest) {
+    const isRead = typeof flags === 'number' && (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR)) === 0;
+    if (f.armed && isRead && path.resolve(String(p)) === want) {
+      if (f.skip > 0) f.skip--;
+      else if (f.n > 0) { f.n--; f.hits++; throw Object.assign(new Error(`EBUSY: resource busy or locked, open '${p}'`), { code: 'EBUSY' }); }
+    }
+    return real.call(fs, p, flags, ...rest);
+  };
+  f.restore = () => { fs.openSync = real; };
+  return f;
+}
+function unreadableFixture(tag) {
+  const { proj, store } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), `cwa-f122${tag}-`)));
+  const a = path.join(store, 'a.md');
+  const b = path.join(store, 'b.md');
+  const c = path.join(store, 'c.md');
+  write(a, 'alpha\nkeep\n');
+  write(b, 'beta\n');
+  write(c, 'gamma\nold\n');
+  const plan = planFor(proj, store, [{ type: 'rewrite', path: a, content: 'alpha\n' }, { type: 'rewrite', path: c, content: 'gamma\n' }, { type: 'delete', path: b }]);
+  return { proj, store, home, a, b, c, plan, lockPath: txLockOf(proj) };
+}
+// Runs fx.plan with the fault armed when the fence labelled `at` (a prefix) is reached.
+function applyWithFault(fx, at, spec) {
+  const fault = faultLockReads(fx.lockPath, spec);
+  __testHooks.onFence = (w) => { if (w.startsWith(at)) fault.armed = true; };
+  try { return { r: apply(fx.plan, { home: fx.home }), fault }; } finally { __testHooks.onFence = null; fault.restore(); }
+}
+
+test('fire 122: a lock file unreadable for a moment mid-run (EBUSY for 3 reads) is retried: the run finishes, releases its lock and reports no theft', () => {
+  const fx = unreadableFixture('t');
+  try {
+    const { r, fault } = applyWithFault(fx, 'step 2 of 3', { n: 3 });
+    assert.strictEqual(fault.hits, 3, 'the three failed reads happened');
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(r.robbed, undefined);
+    assert.strictEqual(r.lockLeft, undefined);
+    assert.strictEqual(fs.existsSync(fx.lockPath), false, 'the lock was released');
+    assert.strictEqual(fs.readFileSync(fx.c, 'utf8'), 'gamma\n', 'every step landed');
+    assert.strictEqual(fs.existsSync(fx.b), false);
+  } finally { clean(fx.proj, fx.home); }
+});
+
+test('fire 122: a lock file that stays unreadable stops the run with an honest refusal, never "another CoalWash run took over", and leaves the lock; the next gauge rolls the store back', () => {
+  const fx = unreadableFixture('p');
+  try {
+    const { r } = applyWithFault(fx, 'step 2 of 3', {});
+    assert.strictEqual(r.ok, false, JSON.stringify(r));
+    assert.strictEqual(r.robbed, 'project', 'callers keep their copies on it, as for a theft');
+    assert.strictEqual(r.lockLost, 'unreadable');
+    assert.ok(!r.error.includes('took over'), `no theft is claimed (${r.error})`);
+    assert.ok(r.error.includes(`lock unreadable: this transaction could not read its own project lock file ${fx.lockPath} for about 1 second(s) (EBUSY)`), r.error);
+    assert.ok(r.error.includes('another program may be holding it open (an indexer, antivirus or sync client)'), r.error);
+    assert.ok(r.error.includes('stopped before step 2 of 3') && r.error.includes('1 of 3 step(s) had landed'), r.error);
+    assert.ok(r.error.includes("the journal on disk is still this run's, so the next gauge (recoverDangling) rolls the store back from that snapshot once this lock is stale"), r.error);
+    assert.ok(!r.error.includes('undoing steps that had all landed'), 'only 1 of 3 had landed');
+    assert.ok(r.lockLeft && r.lockLeft.includes(`The lock file ${fx.lockPath} could not be read to confirm it is this run's own (EBUSY), so it was left in place`), JSON.stringify(r));
+    assert.ok(r.error.endsWith(r.lockLeft), 'the refusal says the lock was left');
+    assert.strictEqual(fs.existsSync(fx.lockPath), true, 'a lock it cannot prove is its own is never deleted');
+    // 29j F450-1 (ruling 1): the lock this run left is FRESH, so the next gauge defers, touching nothing, until it goes stale.
+    const storeBefore = fs.readFileSync(fx.a, 'utf8');
+    const rec = recoverDangling(fx.proj, { home: fx.home });
+    assert.strictEqual(rec.deferred, true, JSON.stringify(rec));
+    assert.strictEqual(fs.readFileSync(fx.a, 'utf8'), storeBefore, 'the store is untouched while the lock is fresh');
+    const later = recoverDangling(fx.proj, { home: fx.home, now: Date.now() + LOCK_STALE_MS + 1000 });
+    assert.strictEqual(later.recovered, 'rolled-back', JSON.stringify(later));
+    assert.strictEqual(fs.readFileSync(fx.a, 'utf8'), 'alpha\nkeep\n', 'as the refusal said, the store is rolled back from the snapshot once the lock is stale');
+  } finally { clean(fx.proj, fx.home); }
+});
+
+test('fire 122: a lock unreadable at the commit record says the next gauge will undo steps that had all landed', () => {
+  const fx = unreadableFixture('c');
+  try {
+    const { r } = applyWithFault(fx, 'the commit record', {});
+    assert.strictEqual(r.lockLost, 'unreadable', JSON.stringify(r));
+    assert.ok(r.error.includes('3 of 3 step(s) had landed') && r.error.includes('undoing steps that had all landed'), r.error);
+  } finally { clean(fx.proj, fx.home); }
+});
+
+test('fire 122: the release retries a lock file unreadable for a moment, so a transient handle does not leave the lock behind', () => {
+  const fx = unreadableFixture('r');
+  try {
+    // armed at the last fence: its own read passes (skip 1), then the release meets 3 failed reads
+    const { r, fault } = applyWithFault(fx, 'the bin recovery copies', { skip: 1, n: 3 });
+    assert.strictEqual(fault.hits, 3, 'the release met the failed reads');
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(r.lockLeft, undefined);
+    assert.strictEqual(fs.existsSync(fx.lockPath), false, 'the lock was released');
+  } finally { clean(fx.proj, fx.home); }
+});
+
+test('fire 122: a release that still cannot read the lock leaves it in place and the finished run says so', () => {
+  const fx = unreadableFixture('l');
+  try {
+    const { r } = applyWithFault(fx, 'the bin recovery copies', { skip: 1 });
+    assert.strictEqual(r.ok, true, 'the wash itself landed and committed');
+    assert.ok(r.lockLeft && r.lockLeft.includes('so it was left in place: a later run defers until it goes stale (30 minutes)'), JSON.stringify(r));
+    assert.ok(r.flagged.some((f) => f.path === fx.lockPath && f.reason === r.lockLeft), 'and flags it on the receipt');
+    assert.strictEqual(fs.existsSync(fx.lockPath), true, 'never deleted unproven');
+  } finally { clean(fx.proj, fx.home); }
+});
+
+test('fire 122: a bin lock unreadable for a moment still records the cut and releases (the fire-107 re-merge stays correct)', () => {
+  const { proj } = sandbox();
+  const binLock = path.join(txDirFor(proj), FAT_BIN_NAME, '.bin.lock');
+  const fault = faultLockReads(binLock, { n: 3 });
+  try {
+    tailHooks.beforeIndexSave = () => { fault.armed = true; };
+    const id = recordBinItem(proj, FAT_BIN_NAME, { content: 'a cut', original: path.join(proj, 'memory', 'a.md') });
+    tailHooks.beforeIndexSave = null;
+    fault.restore();
+    assert.strictEqual(fault.hits, 3);
+    assert.ok(id, 'the cut was recorded');
+    assert.deepStrictEqual(listBin(proj, FAT_BIN_NAME).map((i) => i.id), [id], 'and listed once');
+    assert.strictEqual(fs.existsSync(binLock), false, 'the bin lock was released');
+  } finally { tailHooks.beforeIndexSave = null; fault.restore(); clean(proj); }
+});
+
+// E1 t181 #2: this leg used to arm the fault "until Date.now() + 300" and accept 2 to 4 failed reads, so what it proved
+// depended on how many reads a loaded box fits into 300 ms of wall time. It now counts the pauses themselves: three failed
+// reads, so three pauses of LOCK_READ_WAIT_MS, one before each retry, whatever the clock does.
+test('fire 122: failed lock reads are retried LOCK_READ_WAIT_MS apart, one pause before each retry (counted at the pause, no clock): they wait, never spin', () => {
+  const fx = unreadableFixture('w');
+  const fault = faultLockReads(fx.lockPath, { n: 3 });
+  const realWait = Atomics.wait;
+  const waits = [];
+  // the seam: the pause itself (apply.mjs waits with Atomics.wait), counted while the failed reads are being retried
+  Atomics.wait = function patched(arr, idx, val, ms) { if (fault.hits > 0 && fault.hits <= 3) waits.push(ms); return realWait.call(Atomics, arr, idx, val, ms); };
+  __testHooks.onFence = (w) => { if (w.startsWith('step 2 of 3')) fault.armed = true; };
+  try {
+    const r = apply(fx.plan, { home: fx.home });
+    Atomics.wait = realWait;
+    assert.strictEqual(fault.hits, 3, 'three reads failed');
+    assert.deepStrictEqual(waits.filter((ms) => ms === LOCK_READ_WAIT_MS), [LOCK_READ_WAIT_MS, LOCK_READ_WAIT_MS, LOCK_READ_WAIT_MS], `one pause of ${LOCK_READ_WAIT_MS} ms before each retry (${JSON.stringify(waits)})`);
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(fs.existsSync(fx.lockPath), false, 'the lock was released');
+  } finally { Atomics.wait = realWait; __testHooks.onFence = null; fault.restore(); clean(fx.proj, fx.home); }
+});
+
+test('fire 122: a release whose remove fails for a moment retries it; one that keeps failing leaves the lock and says it could not be removed', () => {
+  for (const [n, left] of [[3, false], [Infinity, true]]) {
+    const fx = unreadableFixture(left ? 'x' : 'y');
+    const real = fs.rmSync;
+    const want = path.resolve(fx.lockPath);
+    let armed = false;
+    let budget = n;
+    fs.rmSync = function patched(p, ...rest) {
+      if (armed && budget > 0 && path.resolve(String(p)) === want) { budget--; throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' }); }
+      return real.call(fs, p, ...rest);
+    };
+    __testHooks.onFence = (w) => { if (w === 'the bin recovery copies') armed = true; };
+    try {
+      const r = apply(fx.plan, { home: fx.home });
+      assert.strictEqual(r.ok, true, JSON.stringify(r));
+      assert.strictEqual(fs.existsSync(fx.lockPath), left, `n=${n}: the lock is ${left ? 'left' : 'released'}`);
+      if (left) assert.ok(r.lockLeft && r.lockLeft.includes(`The lock file ${fx.lockPath} could not be removed (EBUSY), so it was left in place`), JSON.stringify(r));
+      else assert.strictEqual(r.lockLeft, undefined);
+    } finally { __testHooks.onFence = null; fs.rmSync = real; clean(fx.proj, fx.home); }
+  }
+});
+
+test('fire 122: a lock that cannot be read back right after it is created defers with that reason and is left in place', () => {
+  const { proj } = sandbox();
+  const lockPath = txLockOf(proj);
+  const fault = faultLockReads(lockPath);
+  try {
+    fault.armed = true;
+    const r = acquireLock(lockPath, { sessionId: 'f122' });
+    fault.restore();
+    assert.strictEqual(r.acquired, false);
+    assert.ok(r.reason.includes('it had just created could not be read back (EBUSY; another program may be holding it open)'), r.reason);
+    assert.strictEqual(fs.existsSync(lockPath), true, 'never deleted unproven');
+  } finally { fault.restore(); clean(proj); }
+});
+
+test('fire 122: a bin recorder that cannot read its bin lock after a theft re-merges from disk (doubt is not ownership), so the new holder\'s row survives in full', () => {
+  const { proj } = sandbox();
+  const binLock = path.join(txDirFor(proj), FAT_BIN_NAME, '.bin.lock');
+  const fault = faultLockReads(binLock);
+  let thiefId = null;
+  try {
+    tailHooks.beforeIndexSave = () => {
+      tailHooks.beforeIndexSave = null;
+      const old = new Date(Date.now() - 60000); // past BIN_LOCK_STALE_MS (5 s): the stall the fire-107 legs model
+      fs.utimesSync(binLock, old, old);
+      thiefId = recordBinItem(proj, FAT_BIN_NAME, { content: 'the thief\'s cut', original: path.join(proj, 'memory', 'thief.md') });
+      fs.writeFileSync(binLock, JSON.stringify({ sessionId: 'third', token: 'third:1:1' })); // a lock the stalled recorder never held
+      fault.armed = true; // ...and it cannot be read either
+    };
+    const id = recordBinItem(proj, FAT_BIN_NAME, { content: 'my cut', original: path.join(proj, 'memory', 'mine.md') });
+    tailHooks.beforeIndexSave = null;
+    fault.restore();
+    assert.ok(id && thiefId, 'both cuts were recorded');
+    const rows = Object.fromEntries(listBin(proj, FAT_BIN_NAME).map((i) => [i.id, i.original]));
+    assert.strictEqual(rows[thiefId], path.join(proj, 'memory', 'thief.md'), 'the thief\'s row kept its original (not only a reconciled bare row)');
+    assert.strictEqual(rows[id], path.join(proj, 'memory', 'mine.md'));
+    assert.strictEqual(fs.existsSync(binLock), true, 'the lock it cannot prove is its own is left');
+  } finally { tailHooks.beforeIndexSave = null; fault.restore(); clean(proj); }
+});
+
+test('fire 123: an unexpected error inside the transaction still names a lock the release had to leave behind', () => {
+  const fx = unreadableFixture('g');
+  const fault = faultLockReads(fx.lockPath);
+  // the seam throws an ordinary error at the commit record (outside the per-step catch) and, from then on, the lock
+  // file cannot be read, so the finally's release has to leave it
+  __testHooks.onFence = (w) => { if (w === 'the commit record') { fault.armed = true; throw new Error('simulated failure'); } };
+  try {
+    const r = apply(fx.plan, { home: fx.home });
+    fault.restore();
+    assert.strictEqual(r.ok, false, JSON.stringify(r));
+    assert.strictEqual(r.robbed, undefined, 'an ordinary error, not a lock refusal');
+    assert.ok(r.lockLeft && r.lockLeft.includes(`The lock file ${fx.lockPath} could not be read to confirm it is this run's own (EBUSY), so it was left in place`), JSON.stringify(r));
+    assert.strictEqual(r.error, `apply: simulated failure. ${r.lockLeft}`, 'the note is its own sentence (N125-2)');
+    assert.strictEqual(fs.existsSync(fx.lockPath), true);
+  } finally { __testHooks.onFence = null; fault.restore(); clean(fx.proj, fx.home); }
+});
+
+// ---------------------------------------------------------------------------
+// N125-1, N125-2 (INSPECT 125): a lock left behind is named by its own path, and its note is its own sentence.
+// ---------------------------------------------------------------------------
+test('N125-1: after a finished wash, each lock left behind is flagged under its own path (the global lock here, not the project one)', () => {
+  const { proj, store } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-n125-')));
+  const g = path.join(store, 'global.md');
+  write(g, 'global content\nkeep\n');
+  // the last fence reads the project lock and then the global one (skip 1); from then on the global lock cannot be read
+  const fault = faultLockReads(globalLockPath(home), { skip: 1 });
+  __testHooks.onFence = (w) => { if (w === 'the bin recovery copies') fault.armed = true; };
+  try {
+    const r = apply(planFor(proj, store, [{ type: 'rewrite', path: g, content: 'global content\n', scope: 'global' }]), { home });
+    fault.restore();
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    const left = r.flagged.filter((f) => String(f.reason).startsWith('The lock file '));
+    assert.deepStrictEqual(left.map((f) => f.path), [globalLockPath(home)], 'one entry, for the lock that was left, under its path');
+    assert.ok(left[0].reason.startsWith(`The lock file ${globalLockPath(home)} could not be read`), left[0].reason);
+    assert.strictEqual(fs.existsSync(txLockOf(proj)), false, 'the project lock was released');
+  } finally { __testHooks.onFence = null; fault.restore(); clean(proj, home); }
+});
+
+test('N125-2: a refusal that names a lock left behind gives the note its own sentence', () => {
+  const fx = unreadableFixture('s');
+  try {
+    const { r } = applyWithFault(fx, 'step 2 of 3', {});
+    assert.ok(r.lockLeft, JSON.stringify(r));
+    assert.ok(r.error.endsWith(`rolls the store back from that snapshot once this lock is stale (about 30 minutes), or at once if it is removed by hand. ${r.lockLeft}`), r.error);
+  } finally { clean(fx.proj, fx.home); }
+});
+
+// 29h fire 430, F415-1 (code half) and F415-3: on the AG route applyPlan trusts the PROJECT root only. The Claude Code memory store is
+// refused there (red today: the store is a trusted root for every platform), and so are the five ~/.gemini rule files. The wall is the
+// trusted roots, not the discovery tag. The project GEMINI.md still lands (the control).
+test('F415-1/F415-3 an AG-route plan trusts the project root only: the CC memory store and the five ~/.gemini files are refused', async () => {
+  const { proj } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-f415-home-')));
+  try {
+    const { ccMemoryDir } = await import('./class-b.mjs');
+    const ccFile = path.join(ccMemoryDir(proj, home), 'MEMORY.md');
+    write(ccFile, 'cc memory\n');
+    const globals = [
+      path.join(home, '.gemini', 'GEMINI.md'),
+      path.join(home, '.gemini', 'AGENTS.md'),
+      path.join(home, '.gemini', 'config', 'GEMINI.md'),
+      path.join(home, '.gemini', 'config', 'AGENTS.md'),
+      path.join(home, '.gemini', 'config', 'rules', 'AGENTS.md'),
+    ];
+    for (const g of globals) write(g, 'global rules\n');
+    for (const target of [ccFile, ...globals]) {
+      const before = fs.readFileSync(target, 'utf8');
+      const r = applyPlan({ roots: [path.dirname(target)], actions: [{ type: 'rewrite', path: target, content: 'CUT\n' }], sessionId: 'f415-1' }, { projectRoot: proj, home, platform: 'antigravity' });
+      assert.strictEqual(r.ok, false, `refused on the AG route: ${target}`);
+      assert.strictEqual(fs.readFileSync(target, 'utf8'), before, `unchanged: ${target}`);
+    }
+    const gem = path.join(proj, 'GEMINI.md');
+    write(gem, 'old\n');
+    const ok = applyPlan({ roots: [proj], actions: [{ type: 'rewrite', path: gem, content: 'new\n' }], sessionId: 'f415-1b' }, { projectRoot: proj, home, platform: 'antigravity' });
+    assert.strictEqual(ok.ok, true, `control: the project GEMINI.md lands on the AG route: ${ok.error}`);
+    assert.strictEqual(fs.readFileSync(gem, 'utf8'), 'new\n');
+  } finally { clean(proj, home); }
+});
+
+// 29i fire 440, F435-1 (CodeRabbit t239, ruling 1): the AG route's crash recovery leaves any journal that reaches outside the AG trusted
+// roots (the project root only) untouched, before the first touch. A half rollback is worse than either whole, so no row is restored.
+// A journal wholly inside the project recovers as before. The CC route (no platform) is unchanged.
+function danglingTx(proj, rows, roots, cc) {
+  const txDir = path.join(proj, '.claude', 'coalwash');
+  const snap = path.join(txDir, 'snap-1');
+  fs.mkdirSync(snap, { recursive: true });
+  rows.forEach((r, i) => { fs.writeFileSync(path.join(snap, `f${i}`), r.before, 'utf8'); });
+  fs.writeFileSync(path.join(snap, 'snap.complete'), '', 'utf8');
+  fs.writeFileSync(path.join(snap, 'manifest.json'), JSON.stringify(rows.map((r, i) => ({ snap: `f${i}`, original: r.target }))), 'utf8');
+  fs.writeFileSync(path.join(txDir, 'journal.json'), JSON.stringify({ version: 1, status: 'applying', snapDir: snap, roots, steps: [] }), 'utf8');
+  return { txDir, snap, cc };
+}
+test('F435-1 an AG-route recovery of a journal that reaches the CC memory store leaves it untouched: nothing restored, journal and snapshot kept', async () => {
+  const { proj } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-f435-home-')));
+  try {
+    const { ccMemoryDir } = await import('./class-b.mjs');
+    const ccFile = path.join(ccMemoryDir(proj, home), 'MEMORY.md');
+    write(ccFile, 'AFTER (mid-transaction CC write)\n');
+    const { txDir, snap } = danglingTx(proj, [{ target: ccFile, before: 'BEFORE (CC snapshot)\n' }], [proj]); // 29j F445-1: only [proj] as roots, so the manifest guard is what refuses
+    const r = recoverDangling(proj, { home, platform: 'antigravity' });
+    assert.strictEqual(r.recovered, 'none', `refused on the AG route: ${JSON.stringify(r)}`);
+    assert.match(r.error || '', /trusted roots/, 'the refusal is named');
+    assert.strictEqual(fs.readFileSync(ccFile, 'utf8'), 'AFTER (mid-transaction CC write)\n', 'the CC memory file is untouched');
+    assert.ok(fs.existsSync(path.join(txDir, 'journal.json')), 'the journal is kept for a Claude Code session');
+    assert.ok(fs.existsSync(path.join(snap, 'snap.complete')), 'the snapshot is kept');
+  } finally { clean(proj, home); }
+});
+test('F435-1 an AG-route journal holding one project row and one CC-store row restores NOTHING (no half rollback)', async () => {
+  const { proj } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-f435-half-')));
+  try {
+    const { ccMemoryDir } = await import('./class-b.mjs');
+    const projFile = path.join(proj, 'GEMINI.md');
+    const ccFile = path.join(ccMemoryDir(proj, home), 'MEMORY.md');
+    write(projFile, 'AFTER project\n');
+    write(ccFile, 'AFTER cc\n');
+    danglingTx(proj, [{ target: projFile, before: 'BEFORE project\n' }, { target: ccFile, before: 'BEFORE cc\n' }], [proj]); // 29j F445-1: [proj] only
+    const r = recoverDangling(proj, { home, platform: 'antigravity' });
+    assert.strictEqual(r.recovered, 'none', `refused whole: ${JSON.stringify(r)}`);
+    assert.strictEqual(fs.readFileSync(projFile, 'utf8'), 'AFTER project\n', 'the project row was NOT restored either');
+    assert.strictEqual(fs.readFileSync(ccFile, 'utf8'), 'AFTER cc\n', 'the CC row was not restored');
+  } finally { clean(proj, home); }
+});
+test('F435-1 an AG-route journal wholly inside the project recovers whole', async () => {
+  const { proj } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-f435-ok-')));
+  try {
+    const projFile = path.join(proj, 'GEMINI.md');
+    write(projFile, 'AFTER\n');
+    danglingTx(proj, [{ target: projFile, before: 'BEFORE\n' }], [proj]);
+    const r = recoverDangling(proj, { home, platform: 'antigravity' });
+    assert.strictEqual(r.recovered, 'rolled-back', JSON.stringify(r));
+    assert.strictEqual(r.restored, 1);
+    assert.strictEqual(fs.readFileSync(projFile, 'utf8'), 'BEFORE\n');
+  } finally { clean(proj, home); }
+});
+test('F435-1 control: the Claude Code route (no platform) still recovers the CC memory row', async () => {
+  const { proj } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-f435-cc-')));
+  try {
+    const { ccMemoryDir } = await import('./class-b.mjs');
+    const ccFile = path.join(ccMemoryDir(proj, home), 'MEMORY.md');
+    write(ccFile, 'AFTER\n');
+    danglingTx(proj, [{ target: ccFile, before: 'BEFORE\n' }], [path.dirname(ccFile)]);
+    const r = recoverDangling(proj, { home });
+    assert.strictEqual(r.recovered, 'rolled-back', JSON.stringify(r));
+    assert.strictEqual(fs.readFileSync(ccFile, 'utf8'), 'BEFORE\n');
+  } finally { clean(proj, home); }
+});
+
+// 29j fire 450, (a) the recovery lock (ruling 1): a dangling journal is recovered under the SAME project transaction lock applyPlan holds.
+// A live owner's lock defers the recovery (named, nothing touched). A stale lock is taken over; no lock recovers as before. The lock file is
+// the apply.mjs LOCK_NAME; it is named here because apply.mjs does not export it.
+const TX_LOCK = '.coalwash.lock';
+test('F450-1 a live transaction lock defers the recovery on both routes: nothing touched, the lock left as it was', async () => {
+  for (const platform of [undefined, 'antigravity']) {
+    const { proj } = sandbox();
+    const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-f450-live-')));
+    try {
+      const projFile = path.join(proj, 'GEMINI.md');
+      write(projFile, 'AFTER\n');
+      const { txDir } = danglingTx(proj, [{ target: projFile, before: 'BEFORE\n' }], [proj]);
+      const lockPath = path.join(txDir, TX_LOCK);
+      const lockBody = JSON.stringify({ sessionId: 'live-other-run', pid: 4242, at: Date.now(), token: 'held-by-another-run' });
+      fs.writeFileSync(lockPath, lockBody, 'utf8');
+      const journalBefore = fs.readFileSync(path.join(txDir, 'journal.json'), 'utf8');
+      const r = recoverDangling(proj, { home, platform });
+      assert.strictEqual(r.recovered, 'none', `deferred on platform ${platform}: ${JSON.stringify(r)}`);
+      assert.strictEqual(r.deferred, true, 'the deferral is named');
+      assert.match(r.error || '', /holds the store/, 'the error names the held lock');
+      // 29j fire 453 (F452-1): the deferral names the remedy in plain words: the lock path, the stale wait, and the removal by hand.
+      assert.ok(r.error.includes(lockPath), `the error names the lock file path: ${r.error}`);
+      assert.match(r.error, /remove the lock file by hand/, 'the error says how to clear it by hand');
+      assert.match(r.error, /stale \(about 30 minutes\)/, 'the error says recovery runs once the lock is stale');
+      assert.strictEqual(fs.readFileSync(projFile, 'utf8'), 'AFTER\n', 'the project file is untouched');
+      assert.strictEqual(fs.readFileSync(path.join(txDir, 'journal.json'), 'utf8'), journalBefore, 'the journal is byte-for-byte unchanged');
+      assert.strictEqual(fs.readFileSync(lockPath, 'utf8'), lockBody, 'the live owner lock is byte-for-byte unchanged');
+    } finally { clean(proj, home); }
+  }
+});
+test('F450-1 control: a STALE lock (older than LOCK_STALE_MS) is taken over, the recovery proceeds, and the lock is released', () => {
+  const { proj } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-f450-stale-')));
+  try {
+    const projFile = path.join(proj, 'GEMINI.md');
+    write(projFile, 'AFTER\n');
+    const { txDir } = danglingTx(proj, [{ target: projFile, before: 'BEFORE\n' }], [proj]);
+    const now = Date.now();
+    const lockPath = path.join(txDir, TX_LOCK);
+    fs.writeFileSync(lockPath, JSON.stringify({ sessionId: 'crashed-run', pid: 4243, at: now - LOCK_STALE_MS - 1000, token: 'crashed' }), 'utf8');
+    const oldMtime = new Date(now - LOCK_STALE_MS - 1000); // acquireLock judges staleness by the file's mtime
+    fs.utimesSync(lockPath, oldMtime, oldMtime);
+    const r = recoverDangling(proj, { home, now });
+    assert.strictEqual(r.recovered, 'rolled-back', JSON.stringify(r));
+    assert.strictEqual(fs.readFileSync(projFile, 'utf8'), 'BEFORE\n');
+    assert.strictEqual(fs.existsSync(lockPath), false, 'the stale lock is released after the recovery');
+  } finally { clean(proj, home); }
+});
+test('F450-1 control: with no lock the recovery proceeds as before, and it leaves no lock behind', () => {
+  const { proj } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-f450-none-')));
+  try {
+    const projFile = path.join(proj, 'GEMINI.md');
+    write(projFile, 'AFTER\n');
+    const { txDir } = danglingTx(proj, [{ target: projFile, before: 'BEFORE\n' }], [proj]);
+    const r = recoverDangling(proj, { home });
+    assert.strictEqual(r.recovered, 'rolled-back', JSON.stringify(r));
+    assert.strictEqual(fs.readFileSync(projFile, 'utf8'), 'BEFORE\n');
+    assert.strictEqual(fs.existsSync(path.join(txDir, TX_LOCK)), false, 'no lock file is left behind');
+  } finally { clean(proj, home); }
+});
+
+// 29j fire 450, (c) F442-3 (ruling 3): a malformed manifest row refuses the WHOLE recovery on the CC route too. Today the CC loop restores the
+// earlier valid row and then throws on the row with no original, so the restore is partial.
+test('F442-3 a manifest row with no original refuses the whole recovery on the CC route: no earlier row is restored', async () => {
+  const { proj } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-f442-')));
+  try {
+    const { ccMemoryDir } = await import('./class-b.mjs');
+    const projFile = path.join(proj, 'GEMINI.md');
+    const ccFile = path.join(ccMemoryDir(proj, home), 'MEMORY.md');
+    write(projFile, 'AFTER project\n');
+    write(ccFile, 'AFTER cc\n');
+    const { snap } = danglingTx(proj, [{ target: projFile, before: 'BEFORE project\n' }, { target: ccFile, before: 'BEFORE cc\n' }], [proj, path.dirname(ccFile)]);
+    fs.writeFileSync(path.join(snap, 'manifest.json'), JSON.stringify([{ snap: 'f0', original: projFile }, { snap: 'f1' }]), 'utf8');
+    const r = recoverDangling(proj, { home });
+    assert.strictEqual(r.recovered, 'none', `refused whole: ${JSON.stringify(r)}`);
+    assert.strictEqual(fs.readFileSync(projFile, 'utf8'), 'AFTER project\n', 'the valid earlier row was NOT restored');
+  } finally { clean(proj, home); }
+});
+
+// 29k build 460 (RED first, F452-R / N2 / D / the applyPlan carry of the bin lock). Each release-failure witness makes the REAL removal fail.
+test('F452-R a recovery whose lock release fails names the lock it left behind, on both routes', () => {
+  for (const platform of [undefined, 'antigravity']) {
+    const { proj } = sandbox();
+    const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-f452r-')));
+    const real = fs.rmSync;
+    try {
+      const projFile = path.join(proj, 'GEMINI.md');
+      write(projFile, 'AFTER\n');
+      const { txDir } = danglingTx(proj, [{ target: projFile, before: 'BEFORE\n' }], [proj]);
+      const lockPath = path.join(txDir, TX_LOCK);
+      const want = path.resolve(lockPath);
+      fs.rmSync = function patched(p, ...rest) {
+        if (path.resolve(String(p)) === want) throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+        return real.call(fs, p, ...rest);
+      };
+      const r = recoverDangling(proj, { home, platform });
+      assert.strictEqual(r.recovered, 'rolled-back', `the rollback landed on platform ${platform}: ${JSON.stringify(r)}`);
+      assert.strictEqual(fs.readFileSync(projFile, 'utf8'), 'BEFORE\n', 'the rollback restored the file');
+      assert.ok(r.lockLeft && r.lockLeft.includes(`The lock file ${lockPath} could not be removed (EBUSY), so it was left in place`), `the release failure rides on the return: ${JSON.stringify(r)}`);
+      assert.ok(fs.existsSync(lockPath), 'the lock stays in place: never deleted by force');
+    } finally { fs.rmSync = real; clean(proj, home); }
+  }
+});
+
+test('F452-N2 a journal removed while recovery waited for the lock is nothing to recover, not an unreadable journal', () => {
+  for (const platform of [undefined, 'antigravity']) {
+    const { proj } = sandbox();
+    const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-f452n2-')));
+    const realExists = fs.existsSync;
+    try {
+      const projFile = path.join(proj, 'GEMINI.md');
+      write(projFile, 'AFTER\n');
+      const { txDir } = danglingTx(proj, [{ target: projFile, before: 'BEFORE\n' }], [proj]);
+      const journal = path.join(txDir, 'journal.json');
+      const want = path.resolve(journal);
+      let raced = false;
+      // the race, made deterministic: the journal exists at the first check, then a live run removes it before the read.
+      fs.existsSync = function patched(p) {
+        const hit = realExists.call(fs, p);
+        if (!raced && hit && path.resolve(String(p)) === want) { raced = true; fs.rmSync(journal, { force: true }); }
+        return hit;
+      };
+      const r = recoverDangling(proj, { home, platform });
+      assert.strictEqual(raced, true, 'the journal was removed after the existence check');
+      assert.strictEqual(r.recovered, 'none', `nothing to recover on platform ${platform}: ${JSON.stringify(r)}`);
+      assert.strictEqual(r.error, undefined, `no error is reported: ${r.error}`);
+      assert.strictEqual(fs.readFileSync(projFile, 'utf8'), 'AFTER\n', 'the project file is untouched');
+    } finally { fs.existsSync = realExists; clean(proj, home); }
+  }
+});
+
+test('F452-D the deferral waits as long as the lock\'s own stale window, never a typed 30 minutes', () => {
+  const { proj } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-f452d-')));
+  try {
+    const projFile = path.join(proj, 'GEMINI.md');
+    write(projFile, 'AFTER\n');
+    const { txDir } = danglingTx(proj, [{ target: projFile, before: 'BEFORE\n' }], [proj]);
+    fs.writeFileSync(path.join(txDir, TX_LOCK), JSON.stringify({ sessionId: 'live-other-run', pid: 4242, at: Date.now(), token: 'held-by-another-run' }), 'utf8');
+    const r = recoverDangling(proj, { home, staleMs: 2 * 60000 });
+    assert.strictEqual(r.deferred, true, JSON.stringify(r));
+    assert.match(r.error, /stale \(about 2 minutes\)/, r.error);
+    assert.doesNotMatch(r.error, /30 minutes/, 'the typed 30 minutes is gone from the deferral');
+  } finally { clean(proj, home); }
+});
+
+test('F452-B a preflight bin sweep whose bin-lock release fails rides on applyPlan\'s result, named', () => {
+  const fx = unreadableFixture('bz');
+  const binLock = path.join(fx.proj, '.claude', 'coalwash', FAT_BIN_NAME, '.bin.lock');
+  recordBinItem(fx.proj, FAT_BIN_NAME, { content: 'old', original: 'old.md', now: Date.now() - (HORIZON_MS.fat + 86400000) });
+  const real = fs.rmSync;
+  const want = path.resolve(binLock);
+  let armed = false;
+  fs.rmSync = function patched(p, ...rest) {
+    if (armed && path.resolve(String(p)) === want) throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+    return real.call(fs, p, ...rest);
+  };
+  // armed for the preflight sweep only: the next fence disarms it, so the cuts' own bin locks still release.
+  __testHooks.onFence = (w) => { armed = w === 'the preflight bin retention'; };
+  try {
+    const r = apply(fx.plan, { home: fx.home });
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.ok(r.lockLeft && r.lockLeft.includes(`The lock file ${binLock} could not be removed (EBUSY), so it was left in place`), `the bin-lock release failure rides on applyPlan's result: ${JSON.stringify(r)}`);
+  } finally { __testHooks.onFence = null; fs.rmSync = real; clean(fx.proj, fx.home, fx.store); }
+});
+
+// 29k fire 464 (F462-2, RED first): an early refusal releases the global lock and reports it when that release fails.
+test('F462-2 an early refusal releases the global lock it took, and names it when that release cannot remove it', () => {
+  const { proj, store } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-f464-')));
+  const real = fs.rmSync;
+  try {
+    const g = path.join(store, 'global.md');
+    write(g, 'global content');
+    // a LIVE transaction lock held by another run: applyPlan takes the global lock first, then refuses at the tx lock.
+    const lockPath = txLockOf(proj);
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+    fs.writeFileSync(lockPath, JSON.stringify({ sessionId: 'live-other-run', pid: 4242, at: Date.now(), token: 'held-by-another-run' }), 'utf8');
+    const gl = path.resolve(globalLockPath(home));
+    fs.rmSync = function patched(p, ...rest) {
+      if (path.resolve(String(p)) === gl) throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+      return real.call(fs, p, ...rest);
+    };
+    const r = apply(planFor(proj, store, [{ type: 'rewrite', path: g, content: 'new global content', scope: 'global' }]), { home });
+    assert.strictEqual(r.ok, false, JSON.stringify(r));
+    assert.strictEqual(r.deferred, true, 'the refusal is the deferral at the tx lock');
+    assert.strictEqual(fs.readFileSync(g, 'utf8'), 'global content', 'nothing was written');
+    assert.ok(r.lockLeft && r.lockLeft.includes(`The lock file ${globalLockPath(home)} could not be removed (EBUSY), so it was left in place`), `the global-lock release failure rides on the refusal: ${JSON.stringify(r)}`);
+    assert.ok(r.error.endsWith(r.lockLeft), 'the note is its own sentence on the error');
+  } finally { fs.rmSync = real; clean(proj, home); }
+});
+
+// 29n fire 470 (T-F rows 7, 48): the copies the room writes are created with an owner-only mode by default (the seam is the open call).
+test('F470-f writeDurable creates its temp with 0600 by default (the seam is the open call)', () => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-f470f-')));
+  const realOpen = fs.openSync;
+  const modes = [];
+  fs.openSync = function patched(p, flags, mode, ...rest) {
+    if (String(flags) === 'wx') modes.push(mode);
+    return realOpen.call(fs, p, flags, mode, ...rest);
+  };
+  try {
+    writeDurable(path.join(dir, 'snap.json'), 'x');
+    assert.deepStrictEqual(modes, [0o600], `the temp is opened with 0600 by default: ${JSON.stringify(modes)}`);
+  } finally { fs.openSync = realOpen; fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('W5 (29ax): applyPlan reports an index-disk mismatch as a counts-only line that carries no row id', () => {
+  const { proj, store } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-home-')));
+  try {
+    const now = Date.now();
+    recordBinItem(proj, FAT_BIN_NAME, { content: 'g'.repeat(100), original: 'g.md', now });
+    const idxPath = path.join(txDirFor(proj), FAT_BIN_NAME, 'index.json');
+    const ghostId = `${now - 3600000}-dddddddddddd`;
+    const rows = JSON.parse(fs.readFileSync(idxPath, 'utf8'));
+    rows.push({ id: ghostId, at: now - 3600000, bytes: 100, original: 'ghost.md', origin: 'program-cut' });
+    fs.writeFileSync(idxPath, JSON.stringify(rows));
+    const f1 = path.join(store, 'f1.md');
+    write(f1, 'plain prose\n');
+    const r = apply(planFor(proj, store, [{ type: 'rewrite', path: f1, content: 'still plain prose\n' }]), { home });
+    assert.strictEqual(r.ok, true, r.error);
+    assert.ok(Array.isArray(r.binMismatches), 'the receipt field exists');
+    assert.strictEqual(r.binMismatches.length, 1, 'exactly the disagreeing bin reports');
+    assert.ok(/the index and the disk disagree on 1 rows/.test(r.binMismatches[0]), 'the count is stated');
+    assert.ok(!r.binMismatches.join('\n').includes(ghostId), 'no row id in the line');
+    assert.ok(fs.existsSync(path.join(txDirFor(proj), FAT_BIN_NAME, 'index.json')), 'the index file is untouched');
+  } finally { clean(proj, home); }
+});
+
+test('29ay M24: a row-less blob is counted on its own binMismatches line, with no id', () => {
+  const { proj, store } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-home-')));
+  try {
+    const now = Date.now();
+    const id = recordBinItem(proj, FAT_BIN_NAME, { content: 'orphan', original: 'o.md', now });
+    const idxPath = path.join(txDirFor(proj), FAT_BIN_NAME, 'index.json');
+    fs.writeFileSync(idxPath, JSON.stringify(JSON.parse(fs.readFileSync(idxPath, 'utf8')).filter((x) => x.id !== id)));
+    const f1 = path.join(store, 'f1.md');
+    write(f1, 'plain prose\n');
+    const r = apply(planFor(proj, store, [{ type: 'rewrite', path: f1, content: 'still plain prose\n' }]), { home });
+    assert.strictEqual(r.ok, true, r.error);
+    assert.strictEqual(r.binMismatches.length, 1, 'the bin with a row-less blob reports one line');
+    assert.ok(/1 blobs have no row/.test(r.binMismatches[0]), 'the count is stated');
+    assert.ok(!r.binMismatches.join('\n').includes(id), 'no id in the line');
+  } finally { clean(proj, home); }
+});
+
+test('T-RD-BININDEX: a bin whose index exists but cannot be read is not swept, its index stands, and the receipt says so', () => {
+  const { proj, store } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-home-')));
+  try {
+    // E1 NIT #12: an item past every horizon, so a sweep that ran would remove it; the readable-index control below shows it does
+    const id = recordBinItem(proj, FAT_BIN_NAME, { content: 'an old cut', original: 'o.md', now: Date.now() - 400 * 86400000 });
+    const blob = path.join(txDirFor(proj), FAT_BIN_NAME, id);
+    const blobBefore = fs.readFileSync(blob);
+    const idxPath = path.resolve(path.join(txDirFor(proj), FAT_BIN_NAME, 'index.json'));
+    const before = fs.readFileSync(idxPath, 'utf8');
+    const f1 = path.join(store, 'f1.md');
+    write(f1, 'plain prose\n');
+    const realOpen = fs.openSync;
+    fs.openSync = function (p, flags, ...rest) {
+      if (path.resolve(String(p)) === idxPath && (typeof flags === 'number' ? (flags & 3) === 0 : (flags === undefined || flags === 'r'))) {
+        const e = new Error(`EPERM: operation not permitted, open '${p}'`); e.code = 'EPERM'; throw e;
+      }
+      return realOpen.call(fs, p, flags, ...rest);
+    };
+    let r;
+    try { r = apply(planFor(proj, store, [{ type: 'rewrite', path: f1, content: 'still plain prose\n' }]), { home }); } finally { fs.openSync = realOpen; }
+    assert.ok(Array.isArray(r.binMismatches) && r.binMismatches.some((l) => /fat-bin: its index exists but could not be read, so it was left as it is/.test(l)), 'the receipt names it: ' + JSON.stringify(r.binMismatches));
+    assert.strictEqual(fs.readFileSync(idxPath, 'utf8'), before, 'the index is byte for byte unchanged');
+    assert.ok(fs.readFileSync(blob).equals(blobBefore), 'the item past the horizon is byte for byte kept (E1 NIT #12)');
+  } finally { clean(proj, home); }
+});
+test('T-RD-BININDEX control (E1 NIT #12): with the index readable, the same item past the horizon is swept', () => {
+  const { proj, store } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-home-')));
+  try {
+    const id = recordBinItem(proj, FAT_BIN_NAME, { content: 'an old cut', original: 'o.md', now: Date.now() - 400 * 86400000 });
+    const blob = path.join(txDirFor(proj), FAT_BIN_NAME, id);
+    assert.ok(fs.existsSync(blob), 'the item is there before the run');
+    const f1 = path.join(store, 'f1.md');
+    write(f1, 'plain prose\n');
+    const r = apply(planFor(proj, store, [{ type: 'rewrite', path: f1, content: 'still plain prose\n' }]), { home });
+    assert.strictEqual(r.ok, true, r.error);
+    assert.ok(!fs.existsSync(blob), 'a readable index lets the sweep remove the item past the horizon');
+  } finally { clean(proj, home); }
+});
+
+// ---------------------------------------------------------------------------
+// an undo write replaces whatever sits at its target, a link included, and never writes through one.
+test('restoreFile: a hard link at the target is replaced, and the other name keeps its own bytes', (t) => {
+  const { proj, store } = sandbox();
+  try {
+    if (!hardlinkCapable()) { t.skip('no hard links on this volume'); return; }
+    const target = path.join(store, 'mem.md');
+    const other = path.join(store, 'other.md');
+    const snap = path.join(store, 'snap.bin');
+    write(other, 'other bytes');
+    fs.linkSync(other, target);
+    fs.writeFileSync(snap, 'snapshot bytes');
+    applyLib.restoreFile(target, Buffer.from('snapshot bytes'), snap, [fs.realpathSync.native(store)]);
+    assert.strictEqual(fs.readFileSync(target, 'utf8'), 'snapshot bytes', 'the target holds the snapshot bytes');
+    assert.strictEqual(fs.readFileSync(other, 'utf8'), 'other bytes', 'the other name keeps its own bytes');
+  } finally { clean(proj); }
+});
+
+test('restoreFile: a file symlink at the target is replaced, and the file it points at stays byte-identical', (t) => {
+  const { proj, store } = sandbox();
+  const outDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-bi-out-')));
+  try {
+    const target = path.join(store, 'mem.md');
+    const outside = path.join(outDir, 'outside.md');
+    const snap = path.join(store, 'snap.bin');
+    write(outside, 'outside bytes');
+    fs.writeFileSync(snap, 'snapshot bytes');
+    fs.chmodSync(snap, 0o604);
+    try { fs.symlinkSync(outside, target, 'file'); } catch (e) {
+      if (e && (e.code === 'EPERM' || e.code === 'EACCES')) { t.skip('no privilege to create a file symlink on this host'); return; }
+      throw e;
+    }
+    applyLib.restoreFile(target, Buffer.from('snapshot bytes'), snap, [fs.realpathSync.native(store)]);
+    assert.strictEqual(fs.readFileSync(outside, 'utf8'), 'outside bytes', 'the link target is untouched');
+    assert.ok(!fs.lstatSync(target).isSymbolicLink(), 'the target is now a plain file');
+    assert.strictEqual(fs.readFileSync(target, 'utf8'), 'snapshot bytes');
+  } finally { clean(proj, outDir); }
+});
+
+// The mode check is its own test: it needs two host capabilities (a file symlink, and POSIX modes kept on the volume), so
+// each is probed and a missing one is a visible t.skip naming it. The mode assertion is never behind a silent `if`.
+test('restoreFile: a restore over a file symlink takes the snapshot copy\'s mode, never the link target\'s', (t) => {
+  const { proj, store } = sandbox();
+  const outDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-bi-mode-')));
+  try {
+    const target = path.join(store, 'mem.md');
+    const outside = path.join(outDir, 'outside.md');
+    const snap = path.join(store, 'snap.bin');
+    write(outside, 'outside bytes');
+    fs.chmodSync(outside, 0o600);
+    fs.writeFileSync(snap, 'snapshot bytes');
+    fs.chmodSync(snap, 0o604);
+    try { fs.symlinkSync(outside, target, 'file'); } catch (e) {
+      if (e && (e.code === 'EPERM' || e.code === 'EACCES')) { t.skip('no privilege to create a file symlink on this host'); return; }
+      throw e;
+    }
+    const probe = path.join(store, 'mode-probe.bin');
+    fs.writeFileSync(probe, 'probe');
+    fs.chmodSync(probe, 0o604);
+    if ((fs.statSync(probe).mode & 0o777) !== 0o604) { t.skip('POSIX modes are not kept on this volume, so the restored mode cannot be read here'); return; }
+    applyLib.restoreFile(target, Buffer.from('snapshot bytes'), snap, [fs.realpathSync.native(store)]);
+    assert.ok(!fs.lstatSync(target).isSymbolicLink(), 'the target is now a plain file');
+    assert.strictEqual(fs.statSync(target).mode & 0o777, 0o604, 'the restored file takes the snapshot copy mode 0604, not the link target mode 0600');
+    assert.strictEqual(fs.statSync(outside).mode & 0o777, 0o600, 'the link target mode is untouched');
+  } finally { clean(proj, outDir); }
+});
+
+test('restoreFile: a parent directory swapped for a junction is refused: the call throws and the outside file is untouched', (t) => {
+  const { proj, store } = sandbox();
+  const outDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-bi-jn-')));
+  try {
+    const victim = path.join(outDir, 'victim.md');
+    const snap = path.join(store, 'snap.bin');
+    write(victim, 'victim bytes');
+    fs.writeFileSync(snap, 'snapshot bytes');
+    const parent = path.join(store, 'sub');
+    try { fs.symlinkSync(outDir, parent, 'junction'); } catch (e) {
+      if (e && (e.code === 'EPERM' || e.code === 'EACCES')) { t.skip('no privilege to create a junction on this host'); return; }
+      throw e;
+    }
+    const target = path.join(parent, 'victim.md');
+    assert.throws(() => applyLib.restoreFile(target, Buffer.from('snapshot bytes'), snap, [fs.realpathSync.native(store)]), (e) => !(e instanceof TypeError)); // a missing helper is a TypeError, never a pass
+    assert.strictEqual(fs.readFileSync(victim, 'utf8'), 'victim bytes', 'the outside file is untouched');
+  } finally { clean(proj, outDir); }
+});
+
+test('restoreFile: a plain target keeps its own mode; a missing target takes the snapshot copy mode', (t) => {
+  const { proj, store } = sandbox();
+  try {
+    const target = path.join(store, 'mem.md');
+    const snap = path.join(store, 'snap.bin');
+    write(target, 'old');
+    fs.chmodSync(target, 0o640);
+    fs.writeFileSync(snap, 'snapshot bytes');
+    fs.chmodSync(snap, 0o604);
+    if (((fs.statSync(target).mode) & 0o777) !== 0o640) { t.skip('this host keeps no POSIX mode'); return; }
+    applyLib.restoreFile(target, Buffer.from('snapshot bytes'), snap, [fs.realpathSync.native(store)]);
+    assert.strictEqual(fs.statSync(target).mode & 0o777, 0o640, 'the plain file keeps its own mode');
+    const gone = path.join(store, 'gone.md');
+    applyLib.restoreFile(gone, Buffer.from('snapshot bytes'), snap, [fs.realpathSync.native(store)]);
+    assert.strictEqual(fs.statSync(gone).mode & 0o777, 0o604, 'a missing target takes the snapshot copy mode');
+  } finally { clean(proj); }
+});
+
+test('site 1: an in-run rollback over a hard link at a rewritten file replaces the link, and the other name keeps its bytes', (t) => {
+  const { proj, store } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-home-')));
+  const f1 = path.join(store, 'f1.md');
+  const f2 = path.join(store, 'f2.md');
+  const other = path.join(store, 'other.md');
+  try {
+    if (!hardlinkCapable()) { t.skip('no hard links on this volume'); return; }
+    write(f1, 'f1 original');
+    write(f2, 'f2 original');
+    write(other, 'other bytes');
+    const origRm = fs.rmSync;
+    fs.rmSync = (p, ...rest) => {
+      if (String(p) === f2) {
+        // after f1 was rewritten, a link takes its place, so the rollback meets a link at its target
+        fs.unlinkSync(f1);
+        fs.linkSync(other, f1);
+        const e = new Error('ENOENT: no such file or directory'); e.code = 'ENOENT'; throw e;
+      }
+      return origRm.call(fs, p, ...rest);
+    };
+    let r;
+    try { r = apply(planFor(proj, store, [{ type: 'rewrite', path: f1, content: 'f1 new' }, { type: 'delete', path: f2 }]), { home }); } finally { fs.rmSync = origRm; }
+    assert.strictEqual(r.ok, false, 'the run fails and rolls back');
+    assert.strictEqual(fs.readFileSync(other, 'utf8'), 'other bytes', 'the other name keeps its bytes');
+    assert.strictEqual(fs.readFileSync(f1, 'utf8'), 'f1 original', 'the rollback restored f1');
+  } finally { clean(proj, home); }
+});
+
+test('site 3: a snapshot rollback over a hard link replaces the link, and the other name keeps its bytes', (t) => {
+  const { proj, store } = sandbox();
+  try {
+    if (!hardlinkCapable()) { t.skip('no hard links on this volume'); return; }
+    const snapDir = path.join(store, 'snap');
+    fs.mkdirSync(snapDir);
+    const target = path.join(store, 'mem.md');
+    const other = path.join(store, 'other.md');
+    write(other, 'other bytes');
+    fs.linkSync(other, target);
+    fs.writeFileSync(path.join(snapDir, 's1'), 'snapshot bytes');
+    fs.writeFileSync(path.join(snapDir, 'manifest.json'), JSON.stringify([{ snap: 's1', original: target }]));
+    const failed = rollbackFromSnapshot(snapDir, [], [fs.realpathSync.native(store)]);
+    assert.strictEqual(failed, 0, 'the restore succeeds');
+    assert.strictEqual(fs.readFileSync(target, 'utf8'), 'snapshot bytes');
+    assert.strictEqual(fs.readFileSync(other, 'utf8'), 'other bytes', 'the other name keeps its bytes');
+  } finally { clean(proj); }
+});
+
+test('site 2: a recovery over a hard link at a rewritten file replaces the link, and the other name keeps its bytes', (t) => {
+  const { proj } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-bi-rec-home-')));
+  try {
+    if (!hardlinkCapable()) { t.skip('no hard links on this volume'); return; }
+    const target = path.join(proj, 'mem.md');
+    const other = path.join(proj, 'other.md');
+    write(target, 'AFTER');
+    danglingTx(proj, [{ target, before: 'BEFORE' }], [proj]);
+    write(other, 'other bytes');
+    fs.unlinkSync(target);
+    fs.linkSync(other, target);
+    recoverDangling(proj, { home });
+    assert.strictEqual(fs.readFileSync(other, 'utf8'), 'other bytes', 'the other name keeps its bytes');
+    assert.strictEqual(fs.readFileSync(target, 'utf8'), 'BEFORE', 'the recovery put the snapshot bytes back');
+  } finally { clean(proj, home); }
+});
+
+test('restoreFile: a parent junction into a sibling folder inside the roots is refused by the literal-folder check', (t) => {
+  const { proj, store } = sandbox();
+  try {
+    const sibling = path.join(store, 'sibling');
+    fs.mkdirSync(sibling);
+    const victim = path.join(sibling, 'victim.md');
+    const snap = path.join(store, 'snap.bin');
+    write(victim, 'victim bytes');
+    fs.writeFileSync(snap, 'snapshot bytes');
+    const parent = path.join(store, 'alias');
+    try { fs.symlinkSync(sibling, parent, 'junction'); } catch (e) {
+      if (e && (e.code === 'EPERM' || e.code === 'EACCES')) { t.skip('no privilege to create a junction on this host'); return; }
+      throw e;
+    }
+    const target = path.join(parent, 'victim.md');
+    assert.throws(() => applyLib.restoreFile(target, Buffer.from('snapshot bytes'), snap, [fs.realpathSync.native(store)]), (e) => !(e instanceof TypeError));
+    assert.strictEqual(fs.readFileSync(victim, 'utf8'), 'victim bytes', 'the sibling file is untouched');
+  } finally { clean(proj); }
+});
+
+test('restoreFile: a rename that fails throws and never falls back to an in-place write through a link', (t) => {
+  const { proj, store } = sandbox();
+  try {
+    if (!hardlinkCapable()) { t.skip('no hard links on this volume'); return; }
+    const target = path.join(store, 'mem.md');
+    const other = path.join(store, 'other.md');
+    const snap = path.join(store, 'snap.bin');
+    write(other, 'other bytes');
+    fs.linkSync(other, target);
+    fs.writeFileSync(snap, 'snapshot bytes');
+    const origRename = fs.renameSync;
+    fs.renameSync = (from, to, ...rest) => {
+      if (String(to) === target) { const e = new Error('EPERM: operation not permitted'); e.code = 'EPERM'; throw e; }
+      return origRename.call(fs, from, to, ...rest);
+    };
+    try {
+      assert.throws(() => applyLib.restoreFile(target, Buffer.from('snapshot bytes'), snap, [fs.realpathSync.native(store)]), (e) => !(e instanceof TypeError));
+    } finally { fs.renameSync = origRename; }
+    assert.strictEqual(fs.readFileSync(other, 'utf8'), 'other bytes', 'no write reached the link target');
+  } finally { clean(proj); }
+});
+
+// ---------------------------------------------------------------------------
+// the undo restore at sites 2 and 3 must drive through a folder swap and a link at the target.
+const JUNCTION_SKIP = 'no privilege to create a junction on this host';
+const LINK_SKIP = 'no privilege to create a file symlink on this host';
+test('site 2: a folder swapped for a junction to a sibling inside the roots is not restored into the sibling', (t) => {
+  const { proj } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-j2-')));
+  try {
+    const other = path.join(proj, 'other');
+    fs.mkdirSync(other);
+    const victim = path.join(other, 'victim.md');
+    write(victim, 'VICTIM bytes');
+    const sub = path.join(proj, 'sub');
+    try { fs.symlinkSync(other, sub, 'junction'); } catch (e) { if (e && ['EPERM', 'EACCES'].includes(e.code)) { t.skip(JUNCTION_SKIP); return; } throw e; }
+    danglingTx(proj, [{ target: path.join(sub, 'victim.md'), before: 'SNAPSHOT bytes' }], [proj]);
+    const r = recoverDangling(proj, { home });
+    assert.strictEqual(fs.readFileSync(victim, 'utf8'), 'VICTIM bytes', 'the sibling file is untouched');
+    assert.strictEqual(r.recovered, 'partial', 'not a clean finish');
+    assert.strictEqual(r.restoreFailures, 1, 'exactly one restore failed');
+  } finally { clean(proj, home); }
+});
+
+test('site 3: a snapshot rollback into a folder swapped for a junction to a sibling inside the roots leaves the sibling untouched', (t) => {
+  const { proj } = sandbox();
+  try {
+    const other = path.join(proj, 'other');
+    fs.mkdirSync(other);
+    const victim = path.join(other, 'victim.md');
+    write(victim, 'VICTIM bytes');
+    const sub = path.join(proj, 'sub');
+    try { fs.symlinkSync(other, sub, 'junction'); } catch (e) { if (e && ['EPERM', 'EACCES'].includes(e.code)) { t.skip(JUNCTION_SKIP); return; } throw e; }
+    const snapDir = path.join(proj, 'snap');
+    fs.mkdirSync(snapDir);
+    fs.writeFileSync(path.join(snapDir, 's1'), 'SNAPSHOT bytes');
+    fs.writeFileSync(path.join(snapDir, 'manifest.json'), JSON.stringify([{ snap: 's1', original: path.join(sub, 'victim.md') }]));
+    const failed = rollbackFromSnapshot(snapDir, [], [fs.realpathSync.native(proj)]);
+    assert.strictEqual(fs.readFileSync(victim, 'utf8'), 'VICTIM bytes', 'the sibling file is untouched');
+    assert.ok(failed >= 1, 'the restore is counted as failed');
+  } finally { clean(proj); }
+});
+
+test('site 2: a link at the target to a file inside the roots is replaced, and the file it names is untouched', (t) => {
+  const { proj } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-l2-')));
+  try {
+    const target = path.join(proj, 'mem.md');
+    const inside = path.join(proj, 'inside.md');
+    write(target, 'AFTER');
+    write(inside, 'INSIDE bytes');
+    danglingTx(proj, [{ target, before: 'SNAPSHOT bytes' }], [proj]);
+    fs.unlinkSync(target);
+    try { fs.symlinkSync(inside, target, 'file'); } catch (e) { if (e && ['EPERM', 'EACCES'].includes(e.code)) { t.skip(LINK_SKIP); return; } throw e; }
+    recoverDangling(proj, { home });
+    assert.strictEqual(fs.readFileSync(inside, 'utf8'), 'INSIDE bytes', 'the file the link names is untouched');
+    assert.ok(!fs.lstatSync(target).isSymbolicLink(), 'the target is a plain file');
+    assert.strictEqual(fs.readFileSync(target, 'utf8'), 'SNAPSHOT bytes', 'the target holds the snapshot bytes');
+  } finally { clean(proj, home); }
+});
+
+test('site 3: a link at the target to a file inside the roots is replaced, and the file it names is untouched', (t) => {
+  const { proj } = sandbox();
+  try {
+    const target = path.join(proj, 'mem.md');
+    const inside = path.join(proj, 'inside.md');
+    write(inside, 'INSIDE bytes');
+    const snapDir = path.join(proj, 'snap');
+    fs.mkdirSync(snapDir);
+    fs.writeFileSync(path.join(snapDir, 's1'), 'SNAPSHOT bytes');
+    fs.writeFileSync(path.join(snapDir, 'manifest.json'), JSON.stringify([{ snap: 's1', original: target }]));
+    try { fs.symlinkSync(inside, target, 'file'); } catch (e) { if (e && ['EPERM', 'EACCES'].includes(e.code)) { t.skip(LINK_SKIP); return; } throw e; }
+    rollbackFromSnapshot(snapDir, [], [fs.realpathSync.native(proj)]);
+    assert.strictEqual(fs.readFileSync(inside, 'utf8'), 'INSIDE bytes', 'the file the link names is untouched');
+    assert.ok(!fs.lstatSync(target).isSymbolicLink(), 'the target is a plain file');
+    assert.strictEqual(fs.readFileSync(target, 'utf8'), 'SNAPSHOT bytes', 'the target holds the snapshot bytes');
+  } finally { clean(proj); }
+});
+
+test('site 2: a copy over the bound counts one failed restore: the target stays and the journal is kept', () => {
+  const { proj } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-o2-')));
+  try {
+    const target = path.join(proj, 'mem.md');
+    write(target, 'AFTER');
+    danglingTx(proj, [{ target, before: 'x'.repeat(4 * 1024 * 1024 + 1) }], [proj]);
+    recoverDangling(proj, { home });
+    assert.strictEqual(fs.readFileSync(target, 'utf8'), 'AFTER', 'the target is not restored from an over-bound copy');
+    assert.ok(fs.existsSync(path.join(proj, '.claude', 'coalwash', 'journal.json')), 'the journal is kept');
+  } finally { clean(proj, home); }
+});
+
+test('site 3: a copy over the bound counts one failed restore and the target stays', () => {
+  const { proj } = sandbox();
+  try {
+    const target = path.join(proj, 'mem.md');
+    write(target, 'AFTER');
+    const snapDir = path.join(proj, 'snap');
+    fs.mkdirSync(snapDir);
+    fs.writeFileSync(path.join(snapDir, 's1'), 'x'.repeat(4 * 1024 * 1024 + 1));
+    fs.writeFileSync(path.join(snapDir, 'manifest.json'), JSON.stringify([{ snap: 's1', original: target }]));
+    const failed = rollbackFromSnapshot(snapDir, [], [fs.realpathSync.native(proj)]);
+    assert.strictEqual(fs.readFileSync(target, 'utf8'), 'AFTER', 'the target is not restored from an over-bound copy');
+    assert.ok(failed >= 1, 'counted as a failed restore');
+  } finally { clean(proj); }
+});
+
+test('site 2: a copy that is a link out is refused, and the file it names is untouched', (t) => {
+  const { proj } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-c2-')));
+  const outDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-out-')));
+  try {
+    const target = path.join(proj, 'mem.md');
+    const outside = path.join(outDir, 'outside.md');
+    write(target, 'AFTER');
+    write(outside, 'OUTSIDE bytes');
+    danglingTx(proj, [{ target, before: 'SNAPSHOT bytes' }], [proj]);
+    const snapCopy = path.join(proj, '.claude', 'coalwash', 'snap-1', 'f0');
+    fs.unlinkSync(snapCopy);
+    try { fs.symlinkSync(outside, snapCopy, 'file'); } catch (e) { if (e && ['EPERM', 'EACCES'].includes(e.code)) { t.skip(LINK_SKIP); return; } throw e; }
+    recoverDangling(proj, { home });
+    assert.strictEqual(fs.readFileSync(outside, 'utf8'), 'OUTSIDE bytes', 'the file the copy-link names is untouched');
+    assert.strictEqual(fs.readFileSync(target, 'utf8'), 'AFTER', 'the target is not restored from a link out');
+  } finally { clean(proj, home, outDir); }
+});
+
+test('a persistent rename failure on a file whose bytes never changed does not turn the run into a mixed state', () => {
+  const { proj, store } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-f3-')));
+  const f1 = path.join(store, 'f1.md');
+  const f2 = path.join(store, 'f2.md');
+  write(f1, 'f1 original');
+  write(f2, 'f2 original');
+  const origRm = fs.rmSync;
+  const origRename = fs.renameSync;
+  fs.rmSync = (p, ...rest) => {
+    if (String(p) === f2) { const e = new Error('ENOENT: no such file or directory'); e.code = 'ENOENT'; throw e; }
+    return origRm.call(fs, p, ...rest);
+  };
+  fs.renameSync = (from, to, ...rest) => {
+    if (String(to) === f2) { const e = new Error('EPERM: operation not permitted'); e.code = 'EPERM'; throw e; }
+    return origRename.call(fs, from, to, ...rest);
+  };
+  let r;
+  try { r = apply(planFor(proj, store, [{ type: 'rewrite', path: f1, content: 'f1 new' }, { type: 'delete', path: f2 }]), { home }); }
+  finally { fs.rmSync = origRm; fs.renameSync = origRename; }
+  try {
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.rolledBack, true, JSON.stringify(r));
+    assert.strictEqual(fs.readFileSync(f2, 'utf8'), 'f2 original');
+  } finally { clean(proj, home); }
+});
+
+// ---------------------------------------------------------------------------
+// A link at an undo target that names a file OUTSIDE the roots. The check reads the folder and the literal last name, so the
+// link is not followed to the outside file: the restore replaces the link, and the file it named is left alone.
+test('site 2: a link at the target to a file OUTSIDE the roots is replaced, and the outside file is byte-identical', (t) => {
+  const { proj } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-home-')));
+  const outDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-out-')));
+  try {
+    const target = path.join(proj, 'mem.md');
+    const outside = path.join(outDir, 'outside.md');
+    write(target, 'AFTER');
+    write(outside, 'OUTSIDE bytes');
+    danglingTx(proj, [{ target, before: 'SNAPSHOT bytes' }], [proj]);
+    fs.unlinkSync(target);
+    try { fs.symlinkSync(outside, target, 'file'); } catch (e) { if (e && ['EPERM', 'EACCES'].includes(e.code)) { t.skip('no privilege to create a file symlink on this host'); return; } throw e; }
+    recoverDangling(proj, { home });
+    assert.strictEqual(fs.readFileSync(outside, 'utf8'), 'OUTSIDE bytes', 'the outside file is byte-identical');
+    assert.ok(!fs.lstatSync(target).isSymbolicLink(), 'the target is a plain file');
+    assert.strictEqual(fs.readFileSync(target, 'utf8'), 'SNAPSHOT bytes', 'the target holds the snapshot bytes');
+  } finally { clean(proj, home, outDir); }
+});
+
+test('site 3: a link at the target to a file OUTSIDE the roots is replaced, and the outside file is byte-identical', (t) => {
+  const { proj } = sandbox();
+  const outDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-out3-')));
+  try {
+    const target = path.join(proj, 'mem.md');
+    const outside = path.join(outDir, 'outside.md');
+    write(outside, 'OUTSIDE bytes');
+    const snapDir = path.join(proj, 'snap');
+    fs.mkdirSync(snapDir);
+    fs.writeFileSync(path.join(snapDir, 's1'), 'SNAPSHOT bytes');
+    fs.writeFileSync(path.join(snapDir, 'manifest.json'), JSON.stringify([{ snap: 's1', original: target }]));
+    try { fs.symlinkSync(outside, target, 'file'); } catch (e) { if (e && ['EPERM', 'EACCES'].includes(e.code)) { t.skip('no privilege to create a file symlink on this host'); return; } throw e; }
+    rollbackFromSnapshot(snapDir, [], [fs.realpathSync.native(proj)]);
+    assert.strictEqual(fs.readFileSync(outside, 'utf8'), 'OUTSIDE bytes', 'the outside file is byte-identical');
+    assert.ok(!fs.lstatSync(target).isSymbolicLink(), 'the target is a plain file');
+    assert.strictEqual(fs.readFileSync(target, 'utf8'), 'SNAPSHOT bytes', 'the target holds the snapshot bytes');
+  } finally { clean(proj, outDir); }
+});
+
+test('restoreFile: a link at the target is replaced even when the file it names already holds the copy bytes', (t) => {
+  const { proj, store } = sandbox();
+  try {
+    const target = path.join(store, 'mem.md');
+    const same = path.join(store, 'same.md');
+    const snap = path.join(store, 'snap.bin');
+    write(same, 'SAME bytes');
+    fs.writeFileSync(snap, 'SAME bytes');
+    try { fs.symlinkSync(same, target, 'file'); } catch (e) {
+      if (e && ['EPERM', 'EACCES'].includes(e.code)) { t.skip('no privilege to create a file symlink on this host'); return; }
+      throw e;
+    }
+    applyLib.restoreFile(target, Buffer.from('SAME bytes'), snap, [fs.realpathSync.native(store)]);
+    assert.ok(!fs.lstatSync(target).isSymbolicLink(), 'the link is replaced, not left by the early return');
+    assert.strictEqual(fs.readFileSync(target, 'utf8'), 'SAME bytes');
+    assert.strictEqual(fs.readFileSync(same, 'utf8'), 'SAME bytes', 'the file the link named is untouched');
+  } finally { clean(proj); }
+});
+
+// 4b (main's ruling on the lab's 1.19.10 reading): the KEEPS-GATE read a keeps store that EXISTS but could not be read or parsed
+// as "no keeps", so a wash cut a span the user had protected. Now either store (project or global) that cannot be read for any
+// reason but ENOENT, or cannot be parsed (not JSON, a wrong shape, a schema this version does not know), STOPS the wash with one
+// named error and cuts nothing: no action applied, no snapshot made. Each leg records a keep that pins a span the plan cuts, then
+// breaks the store; the span must survive byte for byte and the error must name the store.
+const PINNED = 'The decisive clause: asked three times deliberately. Filler prose.\n';
+const PIN = 'asked three times deliberately';
+const CUT = 'The decisive clause: (compressed). Filler prose.\n';
+function keepsBreaker(kind, file) {
+  if (kind === 'unparseable') { fs.appendFileSync(file, '\n{ not json'); return () => {}; }
+  if (kind === 'newer-schema') { const j = JSON.parse(fs.readFileSync(file, 'utf8')); fs.writeFileSync(file, JSON.stringify({ ...j, v: 99 })); return () => {}; }
+  if (kind === 'directory') { fs.rmSync(file, { force: true }); fs.mkdirSync(path.join(file, 'held'), { recursive: true }); return () => {}; }
+  if (kind === 'read-seam') {
+    const target = path.resolve(file);
+    const realOpen = fs.openSync;
+    fs.openSync = function (p, flags, ...rest) {
+      if (path.resolve(String(p)) === target && (typeof flags === 'number' ? (flags & 3) === 0 : (flags === undefined || flags === 'r'))) {
+        const e = new Error(`EPERM: operation not permitted, open '${p}'`); e.code = 'EPERM'; throw e;
+      }
+      return realOpen.call(fs, p, flags, ...rest);
+    };
+    return () => { fs.openSync = realOpen; };
+  }
+  return null;
+}
+function snapsIn(proj) {
+  const tx = txDirFor(proj);
+  try { return fs.readdirSync(tx).filter((n) => n.startsWith('snap-')); } catch { return []; }
+}
+for (const scope of ['project', 'global']) {
+  for (const kind of ['read-seam', 'unparseable', 'newer-schema', 'directory']) {
+    test(`4b KEEPS-GATE: a ${scope} keeps store that is ${kind} stops the wash by name and cuts nothing (the pinned span survives)`, () => {
+      const { proj, store } = sandbox();
+      const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-home-')));
+      let restore = () => {};
+      try {
+        const kept = path.join(store, 'kept.md');
+        write(kept, PINNED);
+        const rec = scope === 'global'
+          ? recordGlobalKeep(home, { target: 'kept.md:decisive', reason: 'user-adjudicated', anchor: PIN, anchorFile: kept })
+          : recordKeep(proj, { target: 'kept.md:decisive', reason: 'user-adjudicated', anchor: PIN, anchorFile: kept });
+        assert.strictEqual(rec.anchorStored, true, 'the keep pins the span (non-vacuity)');
+        const file = scope === 'global' ? globalKeepsPath(home) : keepsPath(proj);
+        restore = keepsBreaker(kind, file);
+        const r = apply(planFor(proj, store, [{ type: 'rewrite', path: kept, content: CUT }]), { home });
+        restore(); restore = () => {};
+        assert.strictEqual(fs.readFileSync(kept, 'utf8'), PINNED, 'the pinned span survives byte for byte');
+        assert.strictEqual(r.ok, false, 'the wash is refused: ' + JSON.stringify(r));
+        assert.ok(typeof r.error === 'string' && r.error.includes(file) && /keeps/i.test(r.error), 'the error names the store: ' + r.error);
+        assert.strictEqual(r.applied || 0, 0, 'nothing applied');
+        assert.deepStrictEqual(snapsIn(proj), [], 'no snapshot was made');
+      } finally { restore(); clean(proj, home); }
+    });
+  }
+  test(`4b KEEPS-GATE: a ${scope} keeps store the OS denies reading (Windows ACL deny, or mode 000 as a non-root user) stops the wash`, (t) => {
+    const { proj, store } = sandbox();
+    const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-home-')));
+    let undo = null;
+    try {
+      const kept = path.join(store, 'kept.md');
+      write(kept, PINNED);
+      const rec = scope === 'global'
+        ? recordGlobalKeep(home, { target: 'kept.md:decisive', anchor: PIN, anchorFile: kept })
+        : recordKeep(proj, { target: 'kept.md:decisive', anchor: PIN, anchorFile: kept });
+      assert.strictEqual(rec.anchorStored, true);
+      const file = scope === 'global' ? globalKeepsPath(home) : keepsPath(proj);
+      assert.ok(file.startsWith(scope === 'global' ? home : proj), 'the store is inside a temp root this test made');
+      if (process.platform === 'win32') {
+        const user = process.env.USERNAME;
+        if (!user) return t.skip('USERNAME is unset, so no ACL deny can name this user');
+        const d = spawnSync('icacls', [file, '/deny', `${user}:(RD)`], { encoding: 'utf8', timeout: 20000 });
+        if (d.status !== 0) return t.skip(`icacls cannot set a deny here (${d.error ? d.error.code : d.status})`);
+        undo = () => spawnSync('icacls', [file, '/remove:d', user], { encoding: 'utf8', timeout: 20000 });
+      } else {
+        if (typeof process.getuid === 'function' && process.getuid() === 0) return t.skip('running as root, which reads a mode-000 file anyway');
+        fs.chmodSync(file, 0o000);
+        undo = () => fs.chmodSync(file, 0o600);
+      }
+      let bound = false;
+      try { fs.readFileSync(file); } catch (e) { bound = e.code === 'EPERM' || e.code === 'EACCES'; }
+      if (!bound) return t.skip('the read deny does not bind this process here, so the case cannot be planted');
+      const r = apply(planFor(proj, store, [{ type: 'rewrite', path: kept, content: CUT }]), { home });
+      undo(); undo = null;
+      assert.strictEqual(fs.readFileSync(kept, 'utf8'), PINNED, 'the pinned span survives byte for byte');
+      assert.strictEqual(r.ok, false, JSON.stringify(r));
+      assert.ok(typeof r.error === 'string' && r.error.includes(file), r.error);
+      assert.deepStrictEqual(snapsIn(proj), [], 'no snapshot was made');
+    } finally { if (undo) undo(); clean(proj, home); }
+  });
+}
+
+// L920-3 (INSPECT 920): the KEEPS-GATE's advice said "make the store readable (or move it aside if you mean to drop its keeps)" for
+// every reason, which is wrong for a store written by a newer CoalWash: it is readable; this version cannot understand it. That
+// reason's advice now says to update CoalWash, and that moving the store aside drops its keeps; every other reason keeps the old advice.
+// Both forms are pinned here (no test pinned the advice text before).
+for (const [kind, form] of [['newer-schema', 'newer'], ['unparseable', 'other']]) {
+  test(`L920-3: the KEEPS-GATE advice for a ${kind} store is the ${form} form`, () => {
+    const { proj, store } = sandbox();
+    const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-home-')));
+    try {
+      const kept = path.join(store, 'kept.md');
+      write(kept, PINNED);
+      recordKeep(proj, { target: 'kept.md:decisive', anchor: PIN, anchorFile: kept });
+      keepsBreaker(kind, keepsPath(proj));
+      const r = apply(planFor(proj, store, [{ type: 'rewrite', path: kept, content: CUT }]), { home });
+      assert.strictEqual(r.ok, false);
+      if (form === 'newer') {
+        assert.match(r.error, /written by a newer CoalWash/);
+        assert.match(r.error, /update CoalWash/, 'the newer-schema advice says to update CoalWash: ' + r.error);
+        assert.match(r.error, /moving it aside drops its keeps/, 'and that moving the store aside drops its keeps: ' + r.error);
+        assert.doesNotMatch(r.error, /make the store readable/, 'never the readability advice for a readable store');
+      } else {
+        assert.ok(r.error.endsWith('-- a keep there may protect what this plan cuts, so nothing was applied; make the store readable (or move it aside if you mean to drop its keeps), then run again'), 'the other reasons keep today\'s advice verbatim: ' + r.error);
+      }
+    } finally { clean(proj, home); }
+  });
+}
+
+// Class 60 (main's ruling (2) on the lab's 1.20.0 reading, "KEEPS-GATE, keeps.json emptied to 0 bytes: CUT"): a keeps store that
+// EXISTS and holds no JSON at all (0 bytes, white space only, or a byte-order mark alone) is a value nobody wrote, not the user's
+// "no keeps": it was read as absent, so a wash cut a span the user had pinned. It is now UNPARSEABLE, so the KEEPS-GATE stops the
+// wash by name as 4b does (nothing applied, no snapshot, the pinned span byte for byte). A store that parses to an empty object or
+// an empty keeps list IS the user's own "no keeps", and the wash may cut (legs d and e: the fix must not over-refuse).
+const EMPTIED = { 'empty-0': '', whitespace: ' \r\n\t \n', 'bom-only': String.fromCharCode(0xfeff), 'bom-whitespace': String.fromCharCode(0xfeff) + '  \n' };
+for (const scope of ['project', 'global']) {
+  for (const [kind, bytes] of Object.entries(EMPTIED)) {
+    test(`class 60 KEEPS-GATE: a ${scope} keeps store emptied to ${kind} stops the wash by name and cuts nothing (the pinned span survives)`, () => {
+      const { proj, store } = sandbox();
+      const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-home-')));
+      try {
+        const kept = path.join(store, 'kept.md');
+        write(kept, PINNED);
+        const rec = scope === 'global'
+          ? recordGlobalKeep(home, { target: 'kept.md:decisive', reason: 'user-adjudicated', anchor: PIN, anchorFile: kept })
+          : recordKeep(proj, { target: 'kept.md:decisive', reason: 'user-adjudicated', anchor: PIN, anchorFile: kept });
+        assert.strictEqual(rec.anchorStored, true, 'the keep pins the span (non-vacuity)');
+        const file = scope === 'global' ? globalKeepsPath(home) : keepsPath(proj);
+        fs.writeFileSync(file, bytes, 'utf8');
+        assert.strictEqual(fs.statSync(file).size, Buffer.byteLength(bytes, 'utf8'), 'the store holds exactly the emptied bytes');
+        const r = apply(planFor(proj, store, [{ type: 'rewrite', path: kept, content: CUT }]), { home });
+        assert.strictEqual(fs.readFileSync(kept, 'utf8'), PINNED, 'the pinned span survives byte for byte');
+        assert.strictEqual(r.ok, false, 'the wash is refused: ' + JSON.stringify(r));
+        assert.ok(typeof r.error === 'string' && r.error.includes(file) && /keeps/i.test(r.error), 'the error names the store: ' + r.error);
+        assert.strictEqual(r.applied || 0, 0, 'nothing applied');
+        assert.deepStrictEqual(snapsIn(proj), [], 'no snapshot was made');
+        assert.match(r.error, /it is empty/, 'the refusal says the store is empty (N931-a): ' + r.error);
+        assert.strictEqual(fs.readFileSync(file, 'utf8'), bytes, 'the emptied store is left as it was');
+      } finally { clean(proj, home); }
+    });
+  }
+  for (const [kind, bytes] of [['empty-object', '{}'], ['empty-keeps', '{"keeps":[]}'], ['no-keeps-field', '{"v":1}']]) {
+    test(`class 60 control: a ${scope} keeps store that parses to ${kind} is the user's own "no keeps", and the wash cuts`, () => {
+      const { proj, store } = sandbox();
+      const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-home-')));
+      try {
+        const kept = path.join(store, 'kept.md');
+        write(kept, PINNED);
+        const rec = scope === 'global'
+          ? recordGlobalKeep(home, { target: 'kept.md:decisive', reason: 'user-adjudicated', anchor: PIN, anchorFile: kept })
+          : recordKeep(proj, { target: 'kept.md:decisive', reason: 'user-adjudicated', anchor: PIN, anchorFile: kept });
+        assert.strictEqual(rec.anchorStored, true, 'the keep pins the span before the store is emptied');
+        const file = scope === 'global' ? globalKeepsPath(home) : keepsPath(proj);
+        fs.writeFileSync(file, bytes, 'utf8');
+        const r = apply(planFor(proj, store, [{ type: 'rewrite', path: kept, content: CUT }]), { home });
+        assert.strictEqual(r.ok, true, 'the wash runs: ' + JSON.stringify(r));
+        assert.strictEqual(fs.readFileSync(kept, 'utf8'), CUT, 'the span is cut (no keep protects it)');
+      } finally { clean(proj, home); }
+    });
+  }
+}
+
+// L931-2 (INSPECT 931): an emptied keeps store (class 60) got the readability advice ("make the store readable"), though the file reads
+// fine and holds nothing. Its refusal now carries an `empty` mark and its own advice: write its keeps back, or delete the file if you
+// mean to have no keeps (the recovery README.md already gives). The three forms are pinned; a run that meets two kinds gives both.
+const EMPTY_ADVICE = 'write its keeps back, or delete the file if you mean to have no keeps';
+const READABLE_ADVICE = 'make the store readable (or move it aside if you mean to drop its keeps)';
+const NEWER_ADVICE = 'update CoalWash to read a store a newer CoalWash wrote (moving it aside drops its keeps)';
+function gateAdvice(projectBreak, globalBreak) {
+  const { proj, store } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-home-')));
+  try {
+    const kept = path.join(store, 'kept.md');
+    write(kept, PINNED);
+    recordKeep(proj, { target: 'kept.md:decisive', anchor: PIN, anchorFile: kept });
+    recordGlobalKeep(home, { target: 'kept.md:decisive', anchor: PIN, anchorFile: kept });
+    if (projectBreak) projectBreak(keepsPath(proj));
+    if (globalBreak) globalBreak(globalKeepsPath(home));
+    const r = apply(planFor(proj, store, [{ type: 'rewrite', path: kept, content: CUT }]), { home });
+    assert.strictEqual(fs.readFileSync(kept, 'utf8'), PINNED, 'the pinned span survives');
+    assert.strictEqual(r.ok, false, JSON.stringify(r));
+    return r.error;
+  } finally { clean(proj, home); }
+}
+const emptyIt = (file) => fs.writeFileSync(file, '', 'utf8');
+test('L931-2: the KEEPS-GATE advice for an emptied store is the empty form, never the readability advice', () => {
+  const e = gateAdvice(emptyIt, null);
+  assert.ok(e.endsWith(`; ${EMPTY_ADVICE}, then run again`), 'the empty form: ' + e);
+  assert.ok(!e.includes(READABLE_ADVICE), 'never the readability advice for an empty store: ' + e);
+});
+test('L931-2: the three KEEPS-GATE advice forms stand apart, and a run that meets an emptied and an unparseable store gives both', () => {
+  const both = gateAdvice(emptyIt, (f) => keepsBreaker('unparseable', f));
+  assert.ok(both.includes(EMPTY_ADVICE) && both.includes(READABLE_ADVICE), 'both forms: ' + both);
+  const newer = gateAdvice((f) => keepsBreaker('newer-schema', f), null);
+  assert.ok(newer.includes(NEWER_ADVICE) && !newer.includes(EMPTY_ADVICE) && !newer.includes(READABLE_ADVICE), 'the newer form alone: ' + newer);
+  const other = gateAdvice((f) => keepsBreaker('unparseable', f), null);
+  assert.ok(other.endsWith(`; ${READABLE_ADVICE}, then run again`) && !other.includes(EMPTY_ADVICE), 'the readability form alone: ' + other);
 });

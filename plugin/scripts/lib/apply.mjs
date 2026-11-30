@@ -51,29 +51,30 @@
 // This is a user-invoked engine module (CLI discipline: fail LOUD via the
 // returned result object), NOT a Phoenix hook — but it still never throws
 // across the API boundary; every path returns { ok, ... }.
+import { escapeRawControls } from './receipt.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto'; // U7: CSPRNG suffix for every write temp (zero-dep builtin)
-import { spawnSync } from 'node:child_process'; // R14 D3 only: the one optional `git ls-files` in gitTrackedRecoveryInputs (recoverDangling; never a hook path)
+import { spawnSync } from 'node:child_process'; // the one optional `git ls-files` (gitLsFiles): R14 D3's recovery check and fire 59's tracked-folder check; never a hook path
 import { gitEnv } from './git-env.mjs'; // the room's one GIT_*-stripping helper (CWK-133), shipped since R14 D3
 import { checkFidelity, inventoryDropKeys, readFrontmatter, frontmatterBlockParse } from './fidelity-gate.mjs';
 // findProjectRoot: the room's ONE trusted-anchor idiom (cli.mjs/recoverDangling
 // derive projectRoot from cwd through it, never from untrusted plan/journal data).
-import { claudeBaseDir, findProjectRoot, touchesClaudeBase, canonicalOrNull, volumeCaseFolds, readRepoFileBounded, repoReadOutcome, MAX_CONFIG_BYTES, MAX_DOC_BYTES } from './config-load.mjs';
-import { ownSandboxDir, openPlainFile } from './repo-fs.mjs';
+import { claudeBaseDir, projectRootFor, touchesClaudeBase, canonicalOrNull, volumeCaseFolds, readRepoFileBounded, repoReadOutcome, REPO_READ_FLAGS, MAX_CONFIG_BYTES, MAX_DOC_BYTES } from './config-load.mjs';
+import { ownSandboxDir, openPlainFile, ensureCatchAllIgnore, fileModeOr600 } from './repo-fs.mjs';
 // #57(d): the ONE cloud-placeholder read-poison sniff, shared with the estate
 // WARM path (one helper, called at both trust points — not a second copy). A
 // pure read-only metadata stat; apply keeps its OWN physicalOrNull/containedIn
 // (security-audit locality), but this stub-sniff is imported to stay single-source.
-import { isCloudPlaceholder, ccMemoryDir, physicalForCreate, containedIn } from './class-b.mjs';
+import { isCloudPlaceholder, ccMemoryDir, ccProjectSlug, physicalForCreate, containedIn, heldPath } from './class-b.mjs';
 // NOTE a deliberate module cycle: keeps.mjs imports txDirFor/ensureSelfIgnore
 // from THIS file. Both sides bind function declarations used only at CALL
 // time, so ESM resolves the cycle safely regardless of entry order. tailings.mjs
 // forms the SAME shape of cycle (it imports txDirFor/ensureSelfIgnore from
 // here; this file imports sweepFatBin/sweepStoreOld from there) — identical
 // reasoning, identical safety.
-import { loadKeepsAt, KEEPS_NAME, globalKeepsPath } from './keeps.mjs';
+import { keepsForGate, globalKeepsPath, KEEPS_NAME } from './keeps.mjs';
 // beta.12 item 4: the two bins' retention sweep (fat-bin 30d / store.old 60d,
 // retention.mjs's pure policy; 0i adds the store-proportional size cap)
 // piggybacks on this SAME preflight touchpoint — a sibling housekeeping call
@@ -88,7 +89,7 @@ import { TIER1_KEEP_ALL_MS } from './retention.mjs'; // the keep-all floor, for 
 // from the session gauge's cached verdict (caliper state; zero new I/O
 // beyond one small state read). caliper imports only config-load/jsonc, so
 // this adds no module cycle.
-import { loadState, markFullClean } from './caliper.mjs';
+import { loadState, markFullClean, recordPostWash, lineCounts } from './caliper.mjs';
 // Wikilink-orphan advisory (the git filter-branch cross-reference lesson):
 // ONE reference-detection implementation, shared with RE-TIER — never
 // duplicated. NOTE the same deliberate module-cycle shape as keeps.mjs/
@@ -201,12 +202,16 @@ function repoMarkerAbove(dir) {
 // INSIDE the repository this must find, which may be an ancestor of the project root.
 // Returns { tracked, failed }: `tracked` = how many tracked paths are the journal or lie under its snapshot directory; `failed` = why the
 // query could not answer in a repository (null when it answered, or when it could not have: the cannot-tell residual).
-function gitTrackedRecoveryInputs(txDir, journalPath, snapDir) {
-  let r;
+// The ONE git spawn in this lib, shared by both questions below (R14 D3's rail, pinned by apply.test.mjs: an explicit timeout, the
+// stripped environment, no shell, a bounded listing). `pre` are git's own options, `post` the ls-files pathspec part.
+function gitLsFiles(cwd, pre = [], post = []) {
   try {
-    r = spawnSync('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', 'ls-files', '-z'],
-      { cwd: txDir, env: gitEnv(), encoding: 'utf8', timeout: GIT_TRACKED_TIMEOUT_MS, windowsHide: true, maxBuffer: __testHooks.gitMaxBuffer });
-  } catch (e) { r = { error: e }; }
+    return spawnSync('git', ['--no-optional-locks', ...pre, '-c', 'core.fsmonitor=false', 'ls-files', '-z', ...post],
+      { cwd, env: gitEnv(), encoding: 'utf8', timeout: GIT_TRACKED_TIMEOUT_MS, windowsHide: true, maxBuffer: __testHooks.gitMaxBuffer });
+  } catch (e) { return { error: e }; }
+}
+function gitTrackedRecoveryInputs(txDir, journalPath, snapDir) {
+  const r = gitLsFiles(txDir);
   if (r.error && r.error.code === 'ENOENT') return { tracked: 0, failed: null }; // git is absent: the named cannot-tell residual
   if (r.error || r.status !== 0) {
     if (!repoMarkerAbove(txDir)) return { tracked: 0, failed: null }; // no repository at all (git said so): the same residual
@@ -226,7 +231,31 @@ function gitTrackedRecoveryInputs(txDir, journalPath, snapDir) {
   }
   return { tracked, failed: null };
 }
-export const __testHooks = { normPostTextsBuilds: 0, isGitSegment, inGitDir, isGitMarker, STAGED_BYTES_MAX, gitMaxBuffer: GIT_TRACKED_MAX_BYTES, gitMaxPaths: GIT_TRACKED_MAX_PATHS };
+// 15b fire 59 (INSPECT L58-1): does git TRACK anything in CoalWash's own folder `dir` (the tx dir)? Git ignore rules never apply to a
+// tracked path, so the catch-all `.gitignore` cannot keep a write there out of the next `git commit -a`: a repository that commits
+// `.claude/coalwash/keeps.json`, a bin index, the journal or the `.gitignore` itself would get CoalWash's write (a keep's anchor quotes
+// memory content) staged. Every writer of the folder asks this FIRST, before it creates or rewrites anything there, and refuses on a
+// reason. ONE query covers the whole folder (a repo has no business tracking any file in it). Returns null (nothing tracked, or no
+// repository / no git: the no-external-assumption fallback) or the reason. A query that errors where a repository IS present refuses:
+// the room's rule, an erroring check on a subject already on disk means refuse. Never on a hook path (Phoenix #5: hooks spawn
+// nothing); the airbag's writes sit under a session-id folder a repository cannot name in advance.
+export function trackedInOwnFolder(dir) {
+  let cwd = path.resolve(dir);
+  while (!fs.existsSync(cwd) && path.dirname(cwd) !== cwd) cwd = path.dirname(cwd);
+  if (!repoMarkerAbove(cwd)) return null; // no repository above: nothing can be tracked (and no spawn on the common path)
+  const spec = path.relative(cwd, path.resolve(dir)) || '.';
+  const r = gitLsFiles(cwd, ['--literal-pathspecs'], ['--', spec]);
+  if (r.error && r.error.code === 'ENOENT') return null; // git is absent: the named cannot-tell residual, as in gitTrackedRecoveryInputs
+  if (r.error || r.status !== 0) {
+    const how = r.error ? String(r.error.code || r.error.name || 'error') : r.signal ? `signal ${r.signal}` : `exit ${r.status}`;
+    return `cannot tell whether git tracks files in ${dir} (git ls-files: ${how}) — refusing, since a write over a tracked file would reach the next commit`;
+  }
+  const n = String(r.stdout).split('\0').filter(Boolean).length;
+  if (!n) return null;
+  return `git tracks ${n} file(s) in ${dir} — CoalWash writes nothing into its own folder while the repository tracks files there, since a write over a tracked file would reach the next commit (see them with: git ls-files -- .claude/coalwash)`;
+}
+// onFence (fire 119): called with the fence's label just before applyPlan re-reads its locks, so a test can steal one there.
+export const __testHooks = { collectMdFiles, normPostTextsBuilds: 0, isGitSegment, inGitDir, isGitMarker, STAGED_BYTES_MAX, gitMaxBuffer: GIT_TRACKED_MAX_BYTES, gitMaxPaths: GIT_TRACKED_MAX_PATHS, onFence: null };
 const JOURNAL_NAME = 'journal.json'; // CoalHearth-visible WAL location: <project>/.claude/coalwash/journal.json
 const LOCK_NAME = '.coalwash.lock';
 const GLOBAL_LOCK_NAME = '.coalwash-global.lock'; // the global-slice lock, at the ~/.claude root (an inert engine primitive; task #13 moved only the per-project state + update stamp, not this lock)
@@ -285,11 +314,12 @@ export function globalLockPath(home = os.homedir()) {
 // site that created it — a name-based sweep at a distance cannot find an
 // unpredictable name — and surfaces to applyPlan's step catch -> whole-run
 // rollback: fail-closed, destination untouched, no stranded temp.
-export function writeDurable(p, data) {
+// 29n F470-f: the temp is created with `mode` (owner-only 0600 by default). A rewrite of a user file passes that file's own mode.
+export function writeDurable(p, data, mode = 0o600) {
   const tmp = `${p}.${crypto.randomBytes(12).toString('hex')}.coalwash-tmp`;
   let fd = null;
   try {
-    fd = fs.openSync(tmp, 'wx');
+    fd = fs.openSync(tmp, 'wx', mode);
     fs.writeSync(fd, data);
     fs.fsyncSync(fd);
     fs.closeSync(fd);
@@ -301,6 +331,26 @@ export function writeDurable(p, data) {
     throw e;
   }
   fsyncDirBestEffort(path.dirname(p));
+}
+// an undo write puts the snapshot bytes back the way the forward path writes them: a temp beside the target, then a rename
+// over it. A link at the target is REPLACED, never followed, so the file it points at is never written. The target folder is
+// re-resolved and must equal the literal folder the target names, and sit inside the trusted roots; any refusal THROWS, and the
+// caller counts one failed restore. No in-place fallback: when the rename fails the target is left as it was.
+// Callers pass the LITERAL target (path.resolve of the manifest row): the folder check compares the literal folder with its own
+// resolution, so a folder that resolves elsewhere is refused. A link at the target is replaced. A plain file that already holds
+// the copy bytes is left alone.
+export function restoreFile(target, buf, snapPath, roots) {
+  const parent = path.dirname(target);
+  const parentPhys = physicalOrNull(parent);
+  if (!parentPhys || parentPhys !== parent || !containedIn(parentPhys, roots)) throw new Error(`restore refused: the folder of ${target} does not resolve to itself inside the trusted roots`);
+  // a target that already holds the copy bytes is left alone: no rename, so a file held open cannot fail a restore it never needed.
+  let cur = null;
+  try { cur = fs.lstatSync(target); } catch { cur = null; }
+  const same = cur && cur.isFile() && cur.size === buf.length ? repoReadOutcome(target, null, buf.length).buf : null;
+  if (same && same.equals(buf)) return;
+  let mode = fileModeOr600(snapPath);
+  try { const st = fs.lstatSync(target); if (st.isFile()) mode = st.mode & 0o777; } catch { /* absent: the snapshot copy mode */ }
+  writeDurable(target, buf, mode);
 }
 export function fsyncDirBestEffort(dir) {
   // POSIX: makes the rename itself durable. Windows: opening a dir fd throws —
@@ -390,20 +440,27 @@ const DEADLINK_FILE_CAP = 2000; // defensive walk bound; hitting it only under-r
 // Surviving .md files under the plan's own roots. The tx dir subtree is
 // excluded — its snapshots/bins CONTAIN the deleted bytes and would mark
 // every delete "still referenced". Bounded, fail-silent per entry.
-function collectMdFiles(root, txPhys, out) {
+// B9 (29oy fire 947, reader class move (d)): each entry is { p, root }, `root` the PHYSICAL walk root the path must stay inside. A child
+// whose realpath is not inside that root (a folder swapped for a link after the listing) is skipped, and the read below is contained to
+// the same root through repoReadOutcome. A check at one moment: a swap between it and the read still follows (SECURITY.md Known limits).
+function collectMdFiles(root, txPhys, out, rootPhys = null) {
   if (out.length >= DEADLINK_FILE_CAP) return;
   let st = null;
   try { st = fs.statSync(root); } catch { return; }
-  if (st.isFile()) { if (/\.md$/i.test(root)) out.push(root); return; }
+  if (st.isFile()) { if (/\.md$/i.test(root)) out.push({ p: root, root: rootPhys || path.dirname(root) }); return; }
   if (!st.isDirectory()) return;
+  const walkPhys = rootPhys || physicalOrNull(root);
+  if (!walkPhys) return;
   if (txPhys && physicalOrNull(root) === txPhys) return; // never read our own snapshots/bins
   let names;
   try { names = fs.readdirSync(root, { withFileTypes: true }); } catch { return; }
   for (const d of names) {
     if (out.length >= DEADLINK_FILE_CAP) return;
     const p = path.join(root, d.name);
-    if (d.isDirectory()) collectMdFiles(p, txPhys, out);
-    else if (d.isFile() && /\.md$/i.test(d.name)) out.push(p);
+    const phys = physicalOrNull(p);
+    if (!phys || !containedIn(phys, [walkPhys])) continue; // fail closed: not inside the walk root now
+    if (d.isDirectory()) collectMdFiles(p, txPhys, out, walkPhys);
+    else if (d.isFile() && /\.md$/i.test(d.name)) out.push({ p, root: walkPhys });
   }
 }
 
@@ -420,8 +477,9 @@ function deadLinkScan(actionable, physRoots, txDir) {
   if (!files.length) return [];
   // CWK-137: bounded + kind-gated. A surviving .md over MAX_DOC_BYTES (or one that turned out not to be a regular
   // file) contributes nothing: the advisory then UNDER-reports, which is its safe direction, and no file is read whole.
+  // B9 (29oy fire 947): each read is contained to its own physical walk root (repoReadOutcome's containment and identity), no longer null.
   const surviving = files
-    .map((p) => readRepoFileBounded(p, null, MAX_DOC_BYTES) ?? '')
+    .map((f) => readRepoFileBounded(f.p, f.root, MAX_DOC_BYTES) ?? '')
     .join('\n');
   const topics = deleted.map((a) => ({ path: a.phys, basename: path.basename(a.phys), text: '', mtimeMs: 0 }));
   const unref = new Set(unreferencedTopics({ topics }, surviving).map((t) => t.path));
@@ -432,8 +490,8 @@ function deadLinkScan(actionable, physRoots, txDir) {
 // verbatim). null when there is nothing to say — silence is the norm.
 export function deadLinkLine(deadLinks) {
   if (!Array.isArray(deadLinks) || !deadLinks.length) return null;
-  const head = deadLinks.slice(0, 5).join(', ');
-  return `advisory: ${deadLinks.length} deleted topic(s) still referenced by surviving files (possible dead [[link]]s): ${head}${deadLinks.length > 5 ? ', …' : ''} — a deliberate delete is fine; recovery door: cli.mjs restore <id>`;
+  const head = deadLinks.slice(0, 5).map((n) => escapeRawControls(String(n))).join(', ');
+  return `advisory: ${deadLinks.length} deleted topic(s) still referenced by surviving files (possible dead [[link]]s): ${head}${deadLinks.length > 5 ? ', …' : ''} — a deliberate delete is fine; recovery door: cli.mjs restore --from <a file holding the id>`;
 }
 
 // Routes through THE canonicalization primitive (config-load canonicalOrNull):
@@ -597,12 +655,14 @@ const pinKey = (k) => unquote(String(k).trim()).trim().toLowerCase() === 'pinned
 // monotone widening, see its own comment above). The common case for
 // messy/malformed content is still the gentler per-file incapacity refusal
 // below, not a whole-plan abort.
-function pinVerdict(file) {
+export function pinVerdict(file) {
   try {
-    const fd = fs.openSync(file, 'r');
+    // REPO_READ_FLAGS: a FIFO at the pin path returns at once, and the fstat below refuses it (the catch is fail-closed).
+    const fd = fs.openSync(file, REPO_READ_FLAGS);
     let head;
     let truncated;
     try {
+      if (!fs.fstatSync(fd).isFile()) throw new Error('pin path is not a regular file'); // a special file reads nothing; the catch refuses it
       const buf = Buffer.alloc(PIN_READ_BYTES);
       const n = fs.readSync(fd, buf, 0, PIN_READ_BYTES, 0);
       head = buf.toString('utf8', 0, n);
@@ -708,28 +768,118 @@ export function isPinned(file) {
 function ownerToken(sessionId) {
   return `${sessionId}:${process.pid}:${process.hrtime.bigint()}`;
 }
-function readLockToken(lockPath) {
-  // CWK-137: bounded + kind-gated -- the lock lives in the project's .claude/coalwash/,
-  // which a cloned repo can pre-populate (a lock that is a link to /dev/zero hung this).
-  try { return JSON.parse(readRepoFileBounded(lockPath, null, MAX_CONFIG_BYTES)).token ?? null; } catch { return null; }
+// THE THREE-VALUED LOCK READ (fire 122, INSPECT 121 M121-1). A lock file another program holds open (an indexer, an antivirus
+// scanner or a sync client opening it with a share mode that refuses reads, the Windows case) fails to read for a moment;
+// that is not a theft, and the old read, which returned null for it, made owns() call it one. A read that FAILS is retried
+// LOCK_READ_RETRIES times LOCK_READ_WAIT_MS apart: about one second in all, which outlasts the milliseconds such a program
+// holds a file this small, and costs a lock that stays unreadable that second once, since every caller then stops. A read
+// that succeeds is final: no token, or another run's, is a foreign lock. The wait blocks the thread (Atomics.wait); it
+// never spins.
+export const LOCK_READ_RETRIES = 8;
+export const LOCK_READ_WAIT_MS = 125;
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const LOCK_CREATE_TRANSIENT = new Set(['EPERM', 'EACCES', 'EBUSY']);
+// { state: 'token', token } (token null when the file is absent, refused or carries none) | { state: 'unreadable', code }
+function readLockState(lockPath) {
+  let code = null;
+  for (let i = 0; i <= LOCK_READ_RETRIES; i++) {
+    if (i) pause(LOCK_READ_WAIT_MS);
+    // CWK-137: bounded + kind-gated -- the lock lives in the project's .claude/coalwash/,
+    // which a cloned repo can pre-populate (a lock that is a link to /dev/zero hung this). E2-4: contained to the lock's own
+    // directory, the one its caller derived (ownSandboxDir for the tx and bin locks, ~/.claude for the global one).
+    const o = repoReadOutcome(lockPath, path.dirname(lockPath), MAX_CONFIG_BYTES);
+    if (o.why === 'unreadable') { code = o.code || 'unknown'; continue; }
+    if (!o.buf) return { state: 'token', token: null };
+    try { return { state: 'token', token: JSON.parse(o.buf.toString('utf8')).token ?? null }; } catch { return { state: 'token', token: null }; }
+  }
+  return { state: 'unreadable', code };
 }
-export function acquireLock(lockPath, { sessionId = String(process.pid), staleMs = LOCK_STALE_MS, now = Date.now() } = {}) {
+function readLockToken(lockPath) {
+  const s = readLockState(lockPath);
+  return s.state === 'token' ? s.token : null;
+}
+// The opening of a refusal for a lock this run cannot prove it still holds (fire 122): a theft only for a foreign token.
+// `s` is a lock's state(); `run` names the run ("RE-TIER run"); `after` ends the stop clause ("with no clean-up").
+export function lockLostHead(s, { run, file, where, after }) {
+  return s.state === 'unreadable'
+    ? `lock unreadable: this ${run} could not read its own lock file ${file} for about ${(LOCK_READ_RETRIES * LOCK_READ_WAIT_MS) / 1000} second(s) (${s.code}); another program may be holding it open (an indexer, antivirus or sync client), and no other CoalWash run is known to hold it. It can no longer prove it holds the lock, so it stopped before ${where}, ${after}.`
+    : `lock stolen: another CoalWash run took over the global lock this ${run} held, after it went stale (${LOCK_STALE_MS / 60000} minutes); stopped before ${where}, ${after}.`;
+}
+// An unexpected error that leaves a run (RE-TIER, ULTRA) as a throw rather than a result still names a lock its release had to
+// leave behind (fire 123): the note joins the message and rides as `lockLeft`, exactly as on a result. Returns the error.
+export function withLockLeft(e, lockLeft) {
+  if (lockLeft && e && typeof e === 'object') {
+    e.lockLeft = lockLeft;
+    e.message = withSentence(e.message, lockLeft);
+  }
+  return e;
+}
+// A note joins a message as its own sentence (N125-2): a full stop first unless the message already ends one.
+export function withSentence(msg, note) {
+  const m = String(msg).trimEnd();
+  return /[.!?]$/.test(m) ? `${m} ${note}` : `${m}. ${note}`;
+}
+// 29k F452-D: the stale window as the words a user reads it (minutes, or seconds under one). Takes no lock.
+export function staleWait(staleMs) {
+  return staleMs >= 60000 ? `${staleMs / 60000} minutes` : `${staleMs / 1000} s`;
+}
+// What a result says when a release could not remove this run's lock (fire 122): null when nothing was left behind.
+// `staleMs` (E1 t182 #1): the lock's OWN stale window, so the wait it names is the wait that lock has (the keeps lock's 5 s,
+// never the transaction's 30 minutes); it defaults to the transaction value.
+export function lockLeftNote(lockPath, rel, staleMs = LOCK_STALE_MS) {
+  if (!rel || rel.released || rel.why === 'foreign') return null;
+  const how = rel.why === 'unreadable' ? `could not be read to confirm it is this run's own (${rel.code})` : `could not be removed (${rel.code})`;
+  const wait = staleWait(staleMs);
+  return `The lock file ${lockPath} ${how}, so it was left in place: a later run defers until it goes stale (${wait}), or remove it by hand once no CoalWash run is active.`;
+}
+// `selfIgnore` (15b fire 56, census row 5): a PROJECT lock (the tx lock, a bin lock) passes true and its folder gets the
+// catch-all through ensureSelfIgnore. The default is false because the GLOBAL lock's folder is the user's own ~/.claude,
+// which a user may version: that lock writes no .gitignore and never touches one that is there.
+export function acquireLock(lockPath, { sessionId = String(process.pid), staleMs = LOCK_STALE_MS, now = Date.now(), selfIgnore = false } = {}) {
   const token = ownerToken(sessionId);
   const body = JSON.stringify({ sessionId, pid: process.pid, at: now, token });
   // release deletes the lock ONLY if it still carries OUR token (a slow/suspended
   // holder whose lock was stolen must not delete the new holder's lock — HIGH #4).
-  const releaseIfOwner = () => { try { if (readLockToken(lockPath) === token) fs.rmSync(lockPath, { force: true }); } catch {} };
+  // fire 122: 'own' | 'foreign' (a stale takeover handed it to another run, or it is gone) | 'unreadable' (after the retries).
+  const state = () => {
+    const s = readLockState(lockPath);
+    return s.state === 'unreadable' ? s : { state: s.token === token ? 'own' : 'foreign' };
+  };
+  // Returns { released: true } or { released: false, why: 'foreign' | 'unreadable' | 'remove-failed', code }. A lock it cannot
+  // read is left in place: it never deletes a lock it cannot prove is its own. A removal that fails is retried like a read.
+  const releaseIfOwner = () => {
+    try {
+      const s = state();
+      if (s.state !== 'own') return { released: false, why: s.state, code: s.code };
+      let code = null;
+      for (let i = 0; i <= LOCK_READ_RETRIES; i++) {
+        if (i) pause(LOCK_READ_WAIT_MS);
+        try { fs.rmSync(lockPath, { force: true }); return { released: true }; } catch (e) { code = (e && e.code) || 'unknown'; }
+      }
+      return { released: false, why: 'remove-failed', code };
+    } catch (e) { return { released: false, why: 'remove-failed', code: (e && e.code) || 'unknown' }; }
+  };
+  // P95-1: does this holder still own the lock, or did a stale takeover hand it to someone else? Doubt (still unreadable after
+  // the retries) = not owned, which is the conservative answer for the bin lock's re-merge; the fences ask state() instead.
+  const owns = () => state().state === 'own';
   try {
     fs.mkdirSync(path.dirname(lockPath), { recursive: true });
-    ensureSelfIgnore(path.dirname(lockPath));
+    if (selfIgnore) {
+      const why = ensureSelfIgnore(path.dirname(lockPath));
+      if (why) return { acquired: false, reason: `self-ignore: ${why}` };
+    }
     const fd = fs.openSync(lockPath, 'wx'); // atomic create: exactly one fresh acquirer wins
     try { fs.writeSync(fd, body); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     // compare-after-write (the header's named-assumption belt): a foreign
     // token on re-read = O_EXCL did not actually exclude us -> defer.
-    if (readLockToken(lockPath) !== token) return { acquired: false, reason: 'exclusive-create acquire lost a race (non-local filesystem?) — deferring' };
-    return { acquired: true, release: releaseIfOwner };
+    const back = state();
+    if (back.state === 'unreadable') return { acquired: false, transient: true, code: back.code, reason: `the lock file ${lockPath} it had just created could not be read back (${back.code}; another program may be holding it open) — deferring, and the file is left in place since this run cannot prove it is its own` };
+    if (back.state !== 'own') return { acquired: false, held: true, reason: 'exclusive-create acquire lost a race (non-local filesystem?) — deferring' };
+    return { acquired: true, release: releaseIfOwner, owns, state };
   } catch (e) {
-    if (e && e.code !== 'EEXIST') return { acquired: false, reason: `lock error: ${e.message}` };
+    // M135-1: on Windows these codes also mean another process is creating or removing the same name at that moment (measured:
+    // 4 in 900 contended keep records, each landing on the next try), so the refusal is marked `transient`, worth a retry
+    if (e && e.code !== 'EEXIST') return { acquired: false, ...(LOCK_CREATE_TRANSIENT.has(e.code) ? { transient: true, code: e.code } : {}), reason: `lock error: ${e.message}` };
   }
   // Lock exists — stale takeover ONLY when demonstrably old; any doubt = defer.
   // CWK-137: lstat, never stat, and only a plain single-link regular file is ever
@@ -755,16 +905,19 @@ export function acquireLock(lockPath, { sessionId = String(process.pid), staleMs
       // double-hold). Fixed width via truncate so a shorter write leaves no tail.
       const o = openPlainFile(lockPath, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0), st);
       if (o.why === 'not-plain') return notPlain;
-      if (o.why === 'changed') return { acquired: false, reason: 'the lock changed under the takeover — deferring' };
+      if (o.why === 'changed') return { acquired: false, held: true, reason: 'the lock changed under the takeover — deferring' };
       if (o.why === 'unverifiable') return { acquired: false, reason: `the lock ${lockPath} is stale, but this filesystem reports no file identity number, so CoalWash cannot prove the file it opens is the one it checked — refusing to take it over; remove the lock by hand if it is yours` };
       if (o.fd !== undefined) {
         try { fs.ftruncateSync(o.fd, 0); fs.writeSync(o.fd, body, 0); fs.fsyncSync(o.fd); } finally { fs.closeSync(o.fd); }
-        if (readLockToken(lockPath) === token) return { acquired: true, stale: true, release: releaseIfOwner };
-        return { acquired: false, reason: 'stale-lock takeover lost a race — deferring' };
+        if (readLockToken(lockPath) === token) return { acquired: true, stale: true, release: releaseIfOwner, owns, state };
+        return { acquired: false, held: true, reason: 'stale-lock takeover lost a race — deferring' };
       }
     }
   } catch { /* unreadable lock = doubt = defer */ }
-  return { acquired: false, reason: 'another CoalWash run (or a live session) holds the store — deferring' };
+  // `held` (E1 t182 #2) marks the refusals that mean another holder has the lock, and `transient` (M135-1) the create or read-back
+  // errors that can pass under contention; both are worth a caller's retry. A refusal with neither (another lock error code,
+  // self-ignore, a lock that is not a plain file, no file identity) will not pass by waiting.
+  return { acquired: false, held: true, reason: 'another CoalWash run (or a live session) holds the store — deferring' };
 }
 
 // ---------------------------------------------------------------------------
@@ -774,16 +927,18 @@ export function txDirFor(projectRoot) {
   return path.join(projectRoot, '.claude', 'coalwash');
 }
 
-// The tx dir self-ignores: a `.gitignore` containing `*` INSIDE it keeps the
+// The tx dir self-ignores: a `.gitignore` that is exactly `*\n` INSIDE it keeps the
 // journal/snapshots (memory-content copies) out of version control even when
 // the user's project tracks `.claude/` — code-enforced, not a doc promise.
-// Best-effort (fail-silent): a read-only fs must never block the transaction.
+// 14a fire 55 (PR #18, `apply.mjs:786`): this used to create the file `wx` and take
+// EEXIST as success, so a cloned repo that shipped the file empty, as `!*` or as a
+// comment left every copy committable. The folder is ours, so a file that is not the
+// catch-all is now REPLACED (ensureCatchAllIgnore, repo-fs.mjs), and the return is
+// the reason it could not be put in place (null = in place): applyPlan refuses the
+// transaction on it before the first journal or snapshot byte, a bin refuses the
+// item, a keep refuses the record.
 export function ensureSelfIgnore(dir) {
-  // Exclusive create (no exists-then-write TOCTOU): two racing writers both try
-  // 'wx'; one wins, the other gets EEXIST — both harmless (the content is
-  // identical). Any other error is swallowed (best-effort, must never block a tx).
-  try { fs.writeFileSync(path.join(dir, '.gitignore'), '*\n', { flag: 'wx' }); }
-  catch (e) { if (e && e.code !== 'EEXIST') { /* read-only fs etc — ignore */ } }
+  return ensureCatchAllIgnore(dir);
 }
 
 // plan = {
@@ -857,7 +1012,7 @@ export function ensureSelfIgnore(dir) {
 // home. recoverDangling never sets it: its `projectRoot` parameter is whatever
 // its caller derived from cwd, and it has no way to tell a derived anchor from a
 // vouched one, so it takes the fail-closed reading.
-function trustedRootsForAnchor(projectRoot, home, { trustedAnchor = false } = {}) {
+function trustedRootsForAnchor(projectRoot, home, { trustedAnchor = false, platform } = {}) {
   // SECURITY — DERIVED-ANCHOR HOME-SWALLOW GUARD (untrusted-anchor path only).
   // When the anchor is DERIVED, findProjectRoot can collapse it to home: cwd=home
   // with no marker (returns home), OR a non-git cwd under a home that itself
@@ -941,7 +1096,17 @@ function trustedRootsForAnchor(projectRoot, home, { trustedAnchor = false } = {}
   // never widen past these. ponytail: when the PENDING global-GOVERNANCE wash
   // driver ships (MEMORY "Global lock/keeps DRIVER"), add those SPECIFIC roots
   // here — never claudeBaseDir wholesale.
-  const roots = [physicalOrNull(projectRoot), physicalOrNull(ccMemoryDir(projectRoot, home))].filter(Boolean);
+  // 29h F415-1: on the AG route the trusted outer gate is the PROJECT root alone. Claude Code's memory store is not an AG store, so an
+  // AG session cannot reach it even when a plan names it (the plan supplies its roots; only this gate decides which roots may be named).
+  // 29pt fire 963, row 24 (main's c209): the memory root is taken only when the memory folder resolves to <base>/projects/<slug>/memory
+  // itself, hand-joined from the resolved Claude base; a memory folder that is a link (to a folder under home) adds no root, so a plan can
+  // never rewrite through it.
+  const memDir = ccMemoryDir(projectRoot, home);
+  const memPhys = physicalOrNull(memDir);
+  const memRoot = memPhys && heldPath(physicalOrNull(claudeBaseDir(home)), ['projects', ccProjectSlug(projectRoot), 'memory'], memDir) ? memPhys : null;
+  const roots = platform === 'antigravity'
+    ? [physicalOrNull(projectRoot)].filter(Boolean)
+    : [physicalOrNull(projectRoot), memRoot].filter(Boolean);
   if (!roots.length) return { ok: false, error: 'containment: no trusted root resolves (fail-closed)' };
   return { ok: true, roots };
 }
@@ -949,6 +1114,9 @@ function trustedRootsForAnchor(projectRoot, home, { trustedAnchor = false } = {}
 export function applyPlan(plan, opts = {}) {
   const now = opts.now || Date.now();
   const home = opts.home || os.homedir();
+  let lockLeft = null; // fire 122: set by the release in the transaction's finally when a lock file had to be left behind
+  let leftLocks = []; // N125-1: [path, note] for each lock left, so each is named by its own path
+  const binLockNotes = []; // 29k F452-B: bin-lock releases that could not remove the bin lock (the sweeps and the cut stashes), named on the result
   try {
     // ---- validate shape (fail loud, nothing touched) ----
     if (!plan || typeof plan !== 'object') return { ok: false, error: 'plan must be an object' };
@@ -963,12 +1131,12 @@ export function applyPlan(plan, opts = {}) {
     // agent's REAL working dir, which a forged PLAN.json cannot move. plan.projectRoot
     // is IGNORED; a forged one is then caught below because its declared roots will
     // not sit inside the real trusted set (the fail-closed the containment gate gives).
-    const projectRoot = opts.projectRoot || findProjectRoot(opts.cwd || process.cwd(), home);
+    const projectRoot = opts.projectRoot || projectRootFor(opts.cwd || process.cwd(), home, { platform: opts.platform });
     // THE ANCHOR GATE (see trustedRootsForAnchor above): the home-swallow guard,
     // the config-territory guard, and the trusted-root derivation — the SAME three
     // recoverDangling runs, from the same primitive, so they cannot drift apart.
     // A trusted opts.projectRoot skips only the home-swallow leg.
-    const anchorGate = trustedRootsForAnchor(projectRoot, home, { trustedAnchor: Boolean(opts.projectRoot) });
+    const anchorGate = trustedRootsForAnchor(projectRoot, home, { trustedAnchor: Boolean(opts.projectRoot), platform: opts.platform });
     if (!anchorGate.ok) return { ok: false, error: anchorGate.error };
     if (!Array.isArray(roots) || !roots.length) return { ok: false, error: 'plan needs non-empty roots[]' };
     if (!Array.isArray(actions) || !actions.length) return { ok: false, error: 'plan needs non-empty actions[]' };
@@ -1042,6 +1210,7 @@ export function applyPlan(plan, opts = {}) {
       }
       // CWK-137: bounded + kind-gated, and the ONE read that admits a plan target (the re-reads below see a file this
       // one admitted). Over MAX_DOC_BYTES is refused by name, exactly as discovery already refuses to measure it.
+      // E2-4: root null kept here and at the two re-reads below: a.phys is the realpath checked inside physRoots above.
       const staged = repoReadOutcome(a.phys, null, MAX_DOC_BYTES);
       if (!staged.buf) return { ok: false, error: `cannot read ${a.phys} to stage it (fail-closed${staged.why ? `: ${staged.why}` : ''})` };
       const origBuf = staged.buf;
@@ -1182,11 +1351,24 @@ export function applyPlan(plan, opts = {}) {
         if (pa === pb) return true;
         return (volumeCaseFolds(pa, true) || volumeCaseFolds(pb, true)) && pa.toLowerCase() === pb.toLowerCase();
       };
-      let keeps = [];
-      try {
-        keeps = [...loadKeepsAt(path.join(txDir, KEEPS_NAME)), ...loadKeepsAt(globalKeepsPath(home))]
-          .filter((k) => typeof k.anchor === 'string' && k.anchor && typeof k.anchorFile === 'string' && k.anchorFile);
-      } catch { keeps = []; } // an unreadable keeps ledger must never block an apply (it is the shield, not the gate's subject)
+      // 4b (main's ruling): either store (project or global) that exists but cannot be read, or cannot be parsed, STOPS the wash
+      // here, before the snapshot and the first write, with one named error: a protection that could not be read is never read as
+      // "nothing to protect". Absent (ENOENT) stays "no keeps". Every cut reaches this line: Quick, Full and the force run through
+      // applyPlan, RE-TIER through retier.mjs's applyPlan call, and the hooks run no cut of their own (Phoenix #5).
+      const storeReads = [keepsForGate(path.join(txDir, KEEPS_NAME), txDir), keepsForGate(globalKeepsPath(home), null)]; // E2-4: the project store contained to txDir
+      const unread = storeReads.filter((s) => s.error).map((s) => s.error);
+      if (unread.length) {
+        // L920-3: a store a newer CoalWash wrote is readable, so its advice is to update CoalWash (moving it aside drops its keeps); every
+        // other reason keeps the readability advice. A run that meets both kinds gives both.
+        const advice = [];
+        if (storeReads.some((s) => s.error && s.newer)) advice.push('update CoalWash to read a store a newer CoalWash wrote (moving it aside drops its keeps)');
+        // L931-2: an emptied store reads fine and holds nothing, so its advice is to write its keeps back or delete the file
+        if (storeReads.some((s) => s.error && s.empty)) advice.push('write its keeps back, or delete the file if you mean to have no keeps');
+        if (storeReads.some((s) => s.error && !s.newer && !s.empty)) advice.push('make the store readable (or move it aside if you mean to drop its keeps)');
+        return { ok: false, flagged, error: `keeps gate: ${unread.join('; ')} -- a keep there may protect what this plan cuts, so nothing was applied; ${advice.join('; ')}, then run again` };
+      }
+      let keeps = [...storeReads[0].keeps, ...storeReads[1].keeps]
+        .filter((k) => typeof k.anchor === 'string' && k.anchor && typeof k.anchorFile === 'string' && k.anchorFile);
       // Fixpoint: excluding one violating action can remove the very text that
       // satisfied ANOTHER keep (an anchor "migrated" into a now-excluded
       // rewrite) — re-check until stable. Each pass strictly shrinks
@@ -1290,24 +1472,73 @@ export function applyPlan(plan, opts = {}) {
       globalLock = acquireLock(globalLockPath(home), { sessionId: plan.sessionId, now });
       if (!globalLock.acquired) return { ok: false, deferred: true, error: `global scope: ${globalLock.reason}` };
     }
-    fs.mkdirSync(txDir, { recursive: true }); // txDir resolved once, above the KEEPS-GATE
-    ensureSelfIgnore(txDir);
-    const lock = acquireLock(path.join(txDir, LOCK_NAME), { sessionId: plan.sessionId, now });
-    if (!lock.acquired) {
-      if (globalLock) globalLock.release();
-      return { ok: false, deferred: true, error: lock.reason };
+    // 29k F462-2: every early refusal below releases the global lock this call took, exactly once. A release that cannot remove it is
+    // named on the refusal (lockLeft, joined onto the error as its own sentence), the way the transaction's finally reports its locks.
+    const refuseEarly = (result) => {
+      const note = globalLock ? lockLeftNote(globalLockPath(home), globalLock.release(), LOCK_STALE_MS) : null;
+      return note ? { ...result, lockLeft: note, error: withSentence(result.error, note) } : result;
+    };
+    const trackedWhy = trackedInOwnFolder(txDir); // fire 59 (L58-1): before ANY write in the folder, the .gitignore included
+    if (trackedWhy) return refuseEarly({ ok: false, error: `tracked: ${trackedWhy}` });
+    try { fs.mkdirSync(txDir, { recursive: true }); } catch (e) { // txDir resolved once, above the KEEPS-GATE
+      // fire 63 (CodeRabbit t114): a throw here used to leave the global lock held until its stale window
+      return refuseEarly({ ok: false, error: `apply: cannot create the transaction folder (${(e && e.code) || (e && e.message)})` });
     }
+    const ignoreWhy = ensureSelfIgnore(txDir); // fire 55: no catch-all, no journal and no snapshot (copies of memory content)
+    if (ignoreWhy) return refuseEarly({ ok: false, error: `self-ignore: ${ignoreWhy} — refusing before any journal or snapshot is written, so no copy of memory content lands where git can track it` });
+    const lock = acquireLock(path.join(txDir, LOCK_NAME), { sessionId: plan.sessionId, now, selfIgnore: true });
+    if (!lock.acquired) return refuseEarly({ ok: false, deferred: true, error: lock.reason });
 
     const journalPath = path.join(txDir, JOURNAL_NAME);
     const snapDir = path.join(txDir, `snap-${now}`);
     const writeJournal = (j) => { writeDurable(journalPath, JSON.stringify(j, null, 2)); };
+    // THE FENCE (fire 119, 18a). acquireLock lets a run that finds a lock older than LOCK_STALE_MS take it over, so a holder
+    // that stalled that long can be robbed and both then write. Before each write step this run re-reads both locks (one
+    // read of each lock file, never per byte or per line); a robbed run stops there and returns a refusal naming the theft.
+    // It does NOT roll back: the snapshot restore would overwrite whatever the new holder has written since. `landed` is the
+    // journal's steps once the journal exists, `committed` turns true once the commit record is written; the refusal uses
+    // both to say exactly what this run leaves on disk.
+    //
+    // fire 122 (INSPECT 121 M121-1): the fence reads THREE states. Only a FOREIGN token is a theft. A lock file that stays
+    // unreadable through the retries (readLockState) stops the run too, since this run can no longer prove it holds the
+    // store, but its refusal says what happened: no other run is known to hold the lock, the journal is still this run's,
+    // and the next gauge rolls the store back from the snapshot. Both refusals keep `robbed` (callers keep every copy on
+    // it) and add `lockLost: 'stolen' | 'unreadable'`.
+    let landed = null;
+    let committed = false;
+    const txLockPath = path.join(txDir, LOCK_NAME);
+    const trouble = () => {
+      const p = lock.state();
+      if (p.state !== 'own') return { who: 'project', file: txLockPath, ...p };
+      const g = globalLock ? globalLock.state() : { state: 'own' };
+      return g.state !== 'own' ? { who: 'global', file: globalLockPath(home), ...g } : null;
+    };
+    const fence = (where, stateOverride = null) => {
+      if (__testHooks.onFence) __testHooks.onFence(where);
+      const lost = trouble();
+      if (!lost) return;
+      const done = landed ? landed.filter((s) => s.status === 'done').length : 0;
+      const journalFate = lost.state === 'unreadable'
+        ? `the journal on disk is still this run's, so the next gauge (recoverDangling) rolls the store back from that snapshot once this lock is stale (about ${staleWait(LOCK_STALE_MS)}), or at once if it is removed by hand${done === landed?.length ? ', undoing steps that had all landed' : ''}`
+        : "the journal on disk is this run's until the new holder writes its own over it (while it is still this run's, the next recoverDangling rolls the store back from that snapshot; once it is replaced, compare the store against the snapshot by hand)";
+      const state = stateOverride
+        || (committed ? `every step landed and was committed; only the post-commit housekeeping that had not run yet (old-snapshot retention, the bin recovery copies, the Full-clean record) was skipped, and the snapshot ${snapDir} still holds every original`
+        : landed ? `${done} of ${landed.length} step(s) had landed and the rest never ran; the snapshot ${snapDir} holds every original, and ${journalFate}`
+        : 'nothing of this plan had been written to the store');
+      const head = lost.state === 'unreadable'
+        ? `lock unreadable: this transaction could not read its own ${lost.who} lock file ${lost.file} for about ${(LOCK_READ_RETRIES * LOCK_READ_WAIT_MS) / 1000} second(s) (${lost.code}); another program may be holding it open (an indexer, antivirus or sync client), and no other CoalWash run is known to hold it. It can no longer prove it holds the store, so it stopped before ${where}, with no rollback.`
+        : `lock stolen: another CoalWash run took over the ${lost.who} lock this transaction held, after it went stale (${LOCK_STALE_MS / 60000} minutes); stopped before ${where}, with no rollback (a rollback would overwrite what the new holder may have written since).`;
+      throw Object.assign(new Error(`${head} ${state}`), { robbed: lost.who, committed, lockLost: lost.state === 'unreadable' ? 'unreadable' : 'stolen' });
+    };
 
-    try {
+    let out;
+    try { out = (() => { // fire 122: the body's returns land in `out`, so the release below can be reported on every result
       // ---- own-artifact retention at preflight (ports the ReFS thin-pool
       // leak: maintenance that allocates but never releases). Aborted/deferred
       // runs leave snapshot dirs the commit-time sweep never reaches; reap
       // them here, inside the lock. Fail-silent housekeeping; sweepSnapshots
       // itself protects a dangling txn's snapshot (recovery owns it).
+      fence('the preflight snapshot retention');
       sweepSnapshots(txDir, opts.keepSnapshots == null ? KEEP_SNAPSHOTS : opts.keepSnapshots);
       // ---- bin retention (beta.12 item 4; 0i adds the size cap; P5/P8 fix
       // rebases the budget) — the SAME piggyback touchpoint: every real wash
@@ -1325,10 +1556,12 @@ export function applyPlan(plan, opts = {}) {
       // internally fail-silent (never throw) — no extra guard needed here.
       let storeBytes = 0;
       try { storeBytes = Number(loadState(projectRoot, home)?.lastVerdict?.storeTotalBytes) || 0; } catch { /* horizon-only */ }
+      fence('the preflight bin retention');
       const binSweeps = [
         [FAT_BIN_NAME, sweepFatBin(projectRoot, { storeBytes })],
         [STORE_OLD_NAME, sweepStoreOld(projectRoot, { storeBytes })],
       ];
+      for (const [, sweep] of binSweeps) if (sweep && sweep.lockLeft) binLockNotes.push(sweep.lockLeft); // 29k F452-B
       // Unsatisfiable-cap advisory lines for the receipt (the deadLinkLine
       // shape: program-built, caller-surfaced, never a block) — the one thing
       // no senior retention system says out loud: "your cap and your keep-all
@@ -1336,22 +1569,39 @@ export function applyPlan(plan, opts = {}) {
       const binConflicts = binSweeps
         .filter(([, r]) => r && r.capConflict)
         .map(([name, r]) => `retention: ${name} over budget (${r.capConflict.keptBytes}B kept > ${r.capConflict.budgetBytes}B budget) — the ${Math.round(TIER1_KEEP_ALL_MS / 3600000)}h keep-all floor holds and byte pressure may not break it; the bin exceeds its cap until items age past the floor`);
+      // 29ax: the index and the disk disagree on some rows (held, weighed from the disk), and some blobs have no row (aged by
+      // their name). Counts only, never an id: the ids are in the death log.
+      const binMismatches = binSweeps.flatMap(([name, r]) => {
+        const lines = [];
+        if (r && r.indexUnreadable) lines.push(`retention: ${name}: its index exists but could not be read, so it was left as it is and nothing in this bin was swept`); // T-RD-BININDEX
+        if (r && Array.isArray(r.mismatches) && r.mismatches.length) lines.push(`retention: ${name}: the index and the disk disagree on ${r.mismatches.length} rows (${r.heldBytes || 0}B real held); nothing deleted or edited, the bin is weighed from the disk; see the death log`);
+        if (r && Array.isArray(r.rowless) && r.rowless.length) lines.push(`retention: ${name}: ${r.rowless.length} blobs have no row and age by their name; see the death log`);
+        return lines;
+      });
 
       // ---- snapshot BEFORE the first mutation, then the completion marker ----
-      fs.mkdirSync(snapDir, { recursive: true });
+      // 15b fire 56 (census row 3): `snap-<now>` is a FRESH name, so it is created NON-recursively under the tx dir (made
+      // and proven link-free above): any entry already there (a junction or a directory a cloned repo committed) is EEXIST
+      // and refuses the run. A recursive mkdir accepted it and the copies below went through it.
+      fence('the snapshot');
+      try { fs.mkdirSync(snapDir); } catch (e) {
+        return { ok: false, flagged, error: `snapshot folder: ${snapDir} already exists or cannot be created (${e && e.code}) — refusing before the first snapshot byte; CoalWash writes a snapshot only into a folder it has just created` };
+      }
       const manifest = [];
+      const preCounts = {}; // 717: the pre-wash line counts of each washed file, read from its snapshot copy (caliper lineCounts)
       let n = 0;
       for (const a of actionable) {
         if (a.type === 'create') continue; // nothing to snapshot
         const snapName = `f${n++}`;
         // CWK-137 F-8: the one re-read of a plan target NOT routed through the bounded read, on purpose. It is a kernel-side copy
-        // (no JS buffer holds the bytes), and its result is judged by `verifySnapshot` a few lines below, which reads BOTH sides
+        // (the copy itself is kernel-side; the line counts read below are a second read of that same copy, 717), and its result is judged by `verifySnapshot` a few lines below, which reads BOTH sides
         // bounded at MAX_DOC_BYTES: a target that grew past the staging bound since staging is refused there
         // ("unverifiable: ... over-bound") before any mutation. Routing the copy through a buffered read would only add a second
         // bounded read and replace this copy's durability path. Named in the census as the one RESIDUAL_REREAD member.
         fs.copyFileSync(a.phys, path.join(snapDir, snapName));
         const fd = fs.openSync(path.join(snapDir, snapName), 'r+');
         try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+        preCounts[a.phys] = lineCounts(fs.readFileSync(path.join(snapDir, snapName)));
         manifest.push({ snap: snapName, original: a.phys });
       }
       writeDurable(path.join(snapDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
@@ -1386,17 +1636,30 @@ export function applyPlan(plan, opts = {}) {
         status: 'applying',
         steps: ordered.map((a, i) => ({ i, type: a.type, path: a.phys, status: 'pending' })),
       };
+      fence('the journal');
       writeJournal(journal);
+      landed = journal.steps;
 
       // ---- execute ----
       const createdPaths = [];
       // Returns the count of snapshot restores that FAILED — a non-zero count
       // means the rollback was PARTIAL (some originals could not be restored),
       // which the caller must surface honestly instead of claiming "wholesale".
-      const rollback = () => {
+      const rollback = (cause) => {
         let failed = 0;
+        let tried = 0;
+        // fire 119: a rollback that finds its lock stolen stops too; past the first restore the refusal says how far it got.
+        const midway = () => (tried ? `the rollback had tried ${tried} of ${manifest.length} restore(s) from ${snapDir} when it stopped; the journal on disk is this run's unless another run has since written its own over it` : null);
         for (const m of manifest) {
-          try { fs.copyFileSync(path.join(snapDir, m.snap), m.original); } catch { failed++; /* keep restoring the rest */ }
+          fence(`restoring ${m.original} (the rollback after: ${cause})`, midway());
+          tried++;
+          // R46-2: the copy is read contained to the tx dir and bounded, like verifySnapshot's read of the same file a moment
+          // earlier (so a legitimate run's copy always fits); a copy swapped for a link out is one failed restore, never copied.
+          try {
+            const o = repoReadOutcome(path.join(snapDir, m.snap), txDir, MAX_DOC_BYTES);
+            if (!o.buf) { failed++; continue; }
+            restoreFile(m.original, o.buf, path.join(snapDir, m.snap), trustedRoots); // replaces a link at the target, never writes through it
+          } catch { failed++; /* keep restoring the rest */ }
         }
         // A created file the rollback CANNOT remove LINGERS in the store = a mixed
         // state, exactly like a failed snapshot restore — count it (EPERM/EBUSY: AV
@@ -1416,10 +1679,12 @@ export function applyPlan(plan, opts = {}) {
         // (a restore that failed, a plan-created file still present). A leftover
         // temp is cosmetic litter beside an UNTOUCHED target, and a process crash
         // skipped the old sweep just as completely.
+        if (createdPaths.length) fence(`removing the created file(s) (the rollback after: ${cause})`, midway());
         for (const p of createdPaths) { try { fs.rmSync(p, { force: true }); } catch { if (fs.existsSync(p)) failed++; } }
         // A PARTIAL rollback must NOT be marked terminal-clean, or a cold-start
         // recoverDangling would clear the journal over a mixed on-disk state.
         journal.status = failed ? 'rollback-failed' : 'rolled-back';
+        fence(`the rollback's journal record (the rollback after: ${cause})`, `the rollback had tried every restore from ${snapDir} and every removal of a created file (${failed} failed), and its own journal record was not written; the journal on disk still says the run was applying unless another run has since written its own over it`);
         try { writeJournal(journal); } catch {}
         return failed;
       };
@@ -1448,8 +1713,10 @@ export function applyPlan(plan, opts = {}) {
             // create target appeared mid-txn: same foreign-writer class.
             throw new Error(`external writer detected: create target ${a.phys} appeared mid-transaction`);
           }
+          const stepLabel = `step ${step.i + 1} of ${journal.steps.length} (${a.type} ${a.phys})`;
+          fence(stepLabel); // after the external-writer guard's read, immediately before the write it guards
           if (a.type === 'rewrite' || a.type === 'create') {
-            writeDurable(a.phys, a.content); // U7: temp is O_EXCL + unpredictable; the destination is never opened for write
+            writeDurable(a.phys, a.content, fileModeOr600(a.phys)); // 29n F470-f: the rewritten file keeps its own mode (0600 if unreadable). U7: temp is O_EXCL + unpredictable; the destination is never opened for write
             if (a.type === 'create') createdPaths.push(a.phys);
             // verify: what landed is byte-for-byte what the plan said (blueprint step 3 "verify")
             // CWK-137 RESIDUAL_REREAD: bounded by what was just written, +1 byte so growth is seen as a mismatch, not read whole.
@@ -1463,18 +1730,27 @@ export function applyPlan(plan, opts = {}) {
             fsyncDirBestEffort(path.dirname(a.phys));
           }
           step.status = 'done';
+          fence(`the journal record of ${stepLabel}`);
           writeJournal(journal);
         }
       } catch (e) {
-        const failed = rollback();
+        if (e && e.robbed) throw e; // a robbed run never rolls back (the fence's comment says why)
+        const failed = rollback(e.message);
         if (failed) return { ok: false, rolledBack: 'partial', restoreFailures: failed, error: `apply failed AND rollback left ${failed} item(s) in a mixed state (an original that could not be restored, a created file that could not be removed, or a stranded tmp) — memory may be mixed; snapshot kept at ${snapDir}: ${e.message}` };
         return { ok: false, rolledBack: true, error: `apply failed at a step — snapshot restored: ${e.message}` };
       }
 
       // ---- commit: mark, clear the WAL, sweep old snapshots (keep the newest N) ----
+      fence('the commit record');
       journal.status = 'committed';
       writeJournal(journal);
+      committed = true;
+      // 29fd: the only place a wash records its post-wash reading (caliper
+      // recordPostWash). A rolled-back or torn run never reaches this line.
+      recordPostWash(home, projectRoot, preCounts);
+      fence('removing the committed journal', `every step landed and the commit record was written; the committed journal stays on disk unless another run has since written its own over it (the next recoverDangling clears a committed one), and the post-commit housekeeping (old-snapshot retention, the bin recovery copies, the Full-clean record) was skipped; the snapshot ${snapDir} still holds every original`);
       try { fs.rmSync(journalPath, { force: true }); } catch {}
+      fence('the post-commit snapshot retention');
       sweepSnapshots(txDir, opts.keepSnapshots == null ? KEEP_SNAPSHOTS : opts.keepSnapshots);
 
       // ---- bin population (0h "BIN POPULATION WIRING") — AFTER the commit,
@@ -1501,6 +1777,7 @@ export function applyPlan(plan, opts = {}) {
       // CWK-081 (b): the FILES those removals landed on — a Set, because one file
       // can carry several actions and the record is about coverage, not volume.
       const removedFrom = new Set();
+      fence('the bin recovery copies'); // once for the loop: each recordBinItem holds its own bin lock (fire 107)
       for (const a of actionable) {
         if (a.type === 'create') continue; // an addition cut nothing
         // A DELETE banks the BUFFER, never a decode of it (G3-3). `baseBuf` is
@@ -1515,11 +1792,11 @@ export function applyPlan(plan, opts = {}) {
         if (!cut.length) continue;
         removedCount++; // CWK-081 H1: this action removed something
         removedFrom.add(a.phys); // CWK-081 (b): and THIS is the file it removed it from
-        const binId = recordBinItem(projectRoot, binName, { content: cut, original: a.phys, origin: binOrigin, now });
+        const binId = recordBinItem(projectRoot, binName, { content: cut, original: a.phys, origin: binOrigin, now, trackedChecked: true, onLockLeft: (n) => binLockNotes.push(n) }); // the folder was checked once above (fire 59) · 29k F452-B
         if (binId === null) {
           flagged.push({
             path: a.phys,
-            reason: 'bin-stash failed (the file mutation already succeeded — only the RECOVERY COPY is missing): recordBinItem could not acquire its per-bin lock in time, so this cut has no entry in the bin and cannot be pulled back via cli.mjs restore',
+            reason: 'bin-stash failed (the file mutation already succeeded — only the RECOVERY COPY is missing): recordBinItem could not record it (its per-bin lock was busy, or the catch-all .gitignore of the bin, the bin folder, or the item or index write failed), so this cut has no entry in the bin and cannot be pulled back via cli.mjs restore',
           });
         }
       }
@@ -1602,14 +1879,19 @@ export function applyPlan(plan, opts = {}) {
       //   RECEIVED FROM THE PLAN (method.md's documented shape + approvedDrops) — 6:
       //     origin · sessionId · roots · actions · approvedDrops   READ by this code
       //     projectRoot                                            RECEIVED AND NEVER READ
-      //   RECEIVED FROM THE CALLER (opts) — 7, all read:
-      //     cwd · home · isPlaceholder · keepSnapshots · now · projectRoot · txDir
+      //   RECEIVED FROM THE CALLER (opts) — 8, all read (29h F415-1 added platform: it narrows the trusted outer gate to the project root):
+      //     cwd · home · isPlaceholder · keepSnapshots · now · platform · projectRoot · txDir
       //   AMBIENT — 3:  Date.now() · os.homedir() · process.cwd()
       //
-      // THE ONE-FIELD CORRECTION IS LOAD-BEARING, not bookkeeping. INSPECT counted
-      // 13 CODE-READ named inputs; the code reads 12. `plan.projectRoot` appears in
-      // this function ONLY inside comments — the trust anchor above deliberately
-      // ignores it and derives the root from `opts.projectRoot || findProjectRoot(...)`.
+      // THE ONE-FIELD CORRECTION IS LOAD-BEARING, not bookkeeping. INSPECT first
+      // counted 13 and the code read 12; the gap was `plan.projectRoot`, named in
+      // this function ONLY inside comments. 29h F415-1 then added opts.platform: on
+      // the AG route it narrows the trusted outer gate to the project root and moves
+      // the anchor to the .git root (findAgProjectRoot). The derived-anchor home-swallow
+      // guard holds on the moved anchor (INSPECT 432 H1). The count is 13 CODE-READ
+      // named inputs (5 plan + 8 opts, all read) plus plan.projectRoot, named and never
+      // read: the trust anchor above derives the root from `opts.projectRoot ||
+      // projectRootFor(...)`, and plan.projectRoot never reaches it.
       // It is still an INPUT (a forger puts it in PLAN.json), so it belongs in the
       // census; it simply cannot close A4 for a STRONGER reason than the others:
       // not merely "the forger types it" but "nothing here ever reads it".
@@ -1654,16 +1936,24 @@ export function applyPlan(plan, opts = {}) {
       // advisory above): a state-write failure must never un-commit a run that
       // already succeeded — it only costs the next crossing one ask.
       if (plan.origin === 'wizard-cut' && removedCount > 0) {
+        fence('the Full-clean record');
         try { markFullClean(home, projectRoot, now, plan.sessionId, [...removedFrom]); } catch { /* never un-commits */ }
       }
 
-      return { ok: true, applied: actionable.length, snapshotDir: snapDir, flagged, deadLinks, deadLinkLine: deadLinkLine(deadLinks), binConflicts };
-    } finally {
-      lock.release();
-      if (globalLock) globalLock.release();
+      return { ok: true, applied: actionable.length, snapshotDir: snapDir, flagged, deadLinks, deadLinkLine: deadLinkLine(deadLinks), binConflicts, binMismatches };
+    })(); } finally {
+      leftLocks = [[txLockPath, lockLeftNote(txLockPath, lock.release(), LOCK_STALE_MS)], ...(globalLock ? [[globalLockPath(home), lockLeftNote(globalLockPath(home), globalLock.release(), LOCK_STALE_MS)]] : []), ...binLockNotes.map((note) => [path.join(projectRoot, '.claude', 'coalwash'), note])].filter(([, note]) => note); // 29k F452-B: a bin-lock note is named by the bin folder that holds the lock; its own text names the lock file
+      lockLeft = leftLocks.map(([, note]) => note).join(' ') || null;
     }
+    if (!lockLeft) return out;
+    // a lock that could not be released is named on the result: a later run defers on it (fire 122)
+    return out.ok
+      ? { ...out, lockLeft, flagged: [...(out.flagged || []), ...leftLocks.map(([p, note]) => ({ path: p, reason: note }))] }
+      : { ...out, lockLeft, error: withSentence(out.error, lockLeft) };
   } catch (e) {
-    return { ok: false, error: `apply: ${e.message}` };
+    if (e && e.robbed) return { ok: false, robbed: e.robbed, committed: e.committed, lockLost: e.lockLost, ...(lockLeft ? { lockLeft } : {}), error: lockLeft ? withSentence(e.message, lockLeft) : e.message };
+    // fire 123: an unexpected error inside the transaction names a lock the release had to leave, like every other result
+    return { ok: false, ...(lockLeft ? { lockLeft } : {}), error: lockLeft ? withSentence(`apply: ${e.message}`, lockLeft) : `apply: ${e.message}` };
   }
 }
 
@@ -1674,11 +1964,13 @@ export function applyPlan(plan, opts = {}) {
 // Returns [] when every copy restores faithfully, else the failures.
 export function verifySnapshot(snapDir, manifest) {
   const bad = [];
+  const txDir = path.dirname(snapDir); // snap-<n> sits directly in the tx dir its caller derived through ownSandboxDir
   for (const m of manifest) {
     try {
       // CWK-137 RESIDUAL_REREAD: both sides through the bounded, kind-gated read. Over the bound is UNVERIFIABLE by name (the
       // staging read never admits such a target, so this is only reachable if one grew since), never read whole.
-      const snap = repoReadOutcome(path.join(snapDir, m.snap), null, MAX_DOC_BYTES);
+      // E2-4: the copy is contained to the tx dir ITSELF; the source keeps root null (the run's own a.phys, a checked realpath).
+      const snap = repoReadOutcome(path.join(snapDir, m.snap), txDir, MAX_DOC_BYTES);
       const src = repoReadOutcome(m.original, null, MAX_DOC_BYTES);
       if (!snap.buf || !src.buf) {
         bad.push(`${m.original} (unverifiable: ${!snap.buf ? `copy ${snap.why || 'unreadable'}` : `source ${src.why || 'unreadable'}`})`);
@@ -1704,7 +1996,8 @@ export function sweepSnapshots(txDir, keep = KEEP_SNAPSHOTS) {
     const jp = path.join(txDir, JOURNAL_NAME);
     // CWK-137: the journal lives in the directory a cloned repo can commit, so it is read bounded + kind-gated. Absent
     // means no journal; ANY other refusal (a link, a special file, over the bound) is "cannot know" and freezes the sweep.
-    const jo = repoReadOutcome(jp, null, MAX_DOC_BYTES);
+    // E2-4: contained to txDir ITSELF -- a journal that resolves anywhere else is that refusal.
+    const jo = repoReadOutcome(jp, txDir, MAX_DOC_BYTES);
     if (jo.why && jo.why !== 'absent') return;
     if (jo.buf) {
       let j = null;
@@ -1744,7 +2037,22 @@ export function sweepSnapshots(txDir, keep = KEEP_SNAPSHOTS) {
 //                    no journal at all. A caller that treats those two alike is
 //                    the gaugeLine defect (see cli.mjs).
 // `restored` accompanies 'rolled-back' and 'partial'.
+// 29k F452-R: the lock this call takes is released HERE, after the body returns, so its release result rides on the return as
+// `lockLeft` (a release that could not remove the lock is named, never dropped). The body records what it holds in `held`.
 export function recoverDangling(projectRoot, opts = {}) {
+  const held = { lock: null, lockPath: null, binNotes: [] }; // 29j F450-1 · 29k F452-R (the lock) · F452-B (bin-lock notes)
+  const staleMs = opts.staleMs ?? LOCK_STALE_MS; // 29k F452-D: the window the lock is judged by, and the deferral names
+  let out;
+  let leftNote = null;
+  try { out = recoverDanglingHeld(projectRoot, opts, held); } finally {
+    leftNote = held.lock && held.lock.acquired ? lockLeftNote(held.lockPath, held.lock.release(), staleMs) : null; // 29j F450-1: released on every path
+  }
+  const notes = [...held.binNotes, ...(leftNote ? [leftNote] : [])];
+  if (!notes.length) return out;
+  const lockLeft = notes.join(' ');
+  return out.error ? { ...out, lockLeft, error: withSentence(out.error, lockLeft) } : { ...out, lockLeft };
+}
+function recoverDanglingHeld(projectRoot, opts, held) {
   try {
     const home = opts.home || os.homedir();
     // ONE clock reading for the whole recovery, exactly as applyPlan takes one
@@ -1762,13 +2070,31 @@ export function recoverDangling(projectRoot, opts = {}) {
     // copy — see its comment for why a paste was the wrong fix. No trustedAnchor:
     // the caller derived this root from cwd (cli.mjs gauge), so it takes the
     // fail-closed reading of both legs.
-    const anchorGate = trustedRootsForAnchor(projectRoot, home);
+    // 29i F435-1: the platform narrows the trusted outer gate exactly as it does for applyPlan (the AG route trusts the project root only).
+    const anchorGate = trustedRootsForAnchor(projectRoot, home, { platform: opts.platform });
     if (!anchorGate.ok) return { recovered: 'none', error: anchorGate.error };
+    const trustedRoots = anchorGate.roots; // named here so the AG pre-checks below and the copy/create loops read the same trusted gate
     const txDir = opts.txDir || ownSandboxDir(projectRoot, '.claude', 'coalwash'); // CWK-137, as in applyPlan
     const journalPath = path.join(txDir, JOURNAL_NAME);
     if (!fs.existsSync(journalPath)) return { recovered: 'none' };
+    // 29j F450-1 (ruling 1): the SAME project transaction lock applyPlan holds, taken before the journal is read or acted on. A live owner
+    // defers, named, touching nothing (it never waits: a gauge is a hook-side read). A stale lock is taken over by acquireLock's own rule,
+    // which is the crash case recovery exists for. selfIgnore is off: the journal's folder already exists, so the only new write is the lock.
+    const staleMs = opts.staleMs ?? LOCK_STALE_MS; // 29k F452-D: the window the lock is judged by, and the deferral names
+    const txLock = acquireLock(path.join(txDir, LOCK_NAME), { now, selfIgnore: false, staleMs });
+    held.lock = txLock;
+    held.lockPath = path.join(txDir, LOCK_NAME);
+    // 29j fire 453 (F452-1): the deferral names the remedy in plain words. acquireLock's shared reason is unchanged (applyPlan keeps its own text).
+    // 29k F452-D: the wait is the lock's own window, never a typed number.
+    if (!txLock.acquired) return { recovered: 'none', deferred: true, error: `${txLock.reason} — nothing touched. If no CoalWash run is active, an interrupted run left this lock: recovery runs once the lock is stale (about ${staleWait(staleMs)}), or remove the lock file by hand (${path.join(txDir, LOCK_NAME)}).` };
     let journal;
-    try { journal = JSON.parse(readRepoFileBounded(journalPath, null, MAX_DOC_BYTES)); } catch { // CWK-137: bounded
+    // CWK-137: bounded. E2-4: contained to txDir ITSELF, and a refused read is unreadable (`?? ''` makes JSON.parse throw;
+    // JSON.parse(null) would have answered null and slipped past this catch).
+    // 29k N2: a journal that existed at the check above and is gone now was removed by a live run while this call waited for the lock.
+    // Nothing is left to recover, and it is not "unreadable". A refused or unreadable journal still exists, so it keeps the path below.
+    const journalText = readRepoFileBounded(journalPath, txDir, MAX_DOC_BYTES);
+    if (journalText === null && !fs.existsSync(journalPath)) return { recovered: 'none' };
+    try { journal = JSON.parse(journalText ?? ''); } catch {
       // an unreadable journal with NO readable snapDir cannot be replayed —
       // fail-closed: leave it for a human (never guess at memory state).
       return { recovered: 'none', error: 'journal unreadable — left in place for inspection' };
@@ -1816,6 +2142,17 @@ export function recoverDangling(projectRoot, opts = {}) {
     if (snapDir && (!txPhys || !snapPhys || !containedIn(snapPhys, [txPhys]))) {
       return { recovered: 'none', error: 'journal snapDir is outside the transaction directory — refusing to replay (left for inspection)' };
     }
+    // 29i F435-1 (ruling 1): on the AG route the WHOLE journal is checked against the AG trusted roots before the first touch. A journal that
+    // names a root, or a create path, outside them is left exactly as it is. A half rollback (the project rows restored, the CC rows refused)
+    // is worse than either whole, so no row is restored and the Claude Code session that owns the journal recovers it whole.
+    if (opts.platform === 'antigravity') {
+      const outside = (p) => typeof p !== 'string' || !physicalForCreate(p) || !containedIn(physicalForCreate(p), trustedRoots);
+      const declared = Array.isArray(journal.roots) ? journal.roots : [];
+      const creates = (journal.steps || []).filter((s) => s && s.type === 'create').map((s) => s.path);
+      if (declared.some(outside) || creates.some(outside)) {
+        return { recovered: 'none', error: 'the journal reaches outside this platform\'s trusted roots (the Antigravity project root); left for a Claude Code session to recover' };
+      }
+    }
     const marker = snapPhys && fs.existsSync(path.join(snapPhys, SNAP_MARKER));
     if (!marker) {
       // no complete snapshot => the first mutation never happened
@@ -1830,16 +2167,27 @@ export function recoverDangling(projectRoot, opts = {}) {
     if (!jroots.length) {
       return { recovered: 'none', error: 'journal has no verifiable roots — refusing to replay (left for inspection)' };
     }
-    // The trusted outer gate, resolved by the anchor gate at the top of this
+    // The trusted outer gate is `trustedRoots`, declared next to the anchor gate at the top of this
     // function (its comment carries the full rationale). jroots below is the
     // SECONDARY narrowing — ANDed with these on every use, never standing alone,
     // which is the circularity a poisoned journal would otherwise exploit.
-    const trustedRoots = anchorGate.roots;
     // snapPhys is the tx-dir-BOUND canonical form resolved above — not a fresh
     // canonicalization of the raw journal string. Every read below goes through it,
     // so the manifest is loaded from the bound location, never the raw one.
     const inSnap = (p) => { const q = physicalOrNull(p); return q && snapPhys && containedIn(q, [snapPhys]); };
-    const manifest = JSON.parse(readRepoFileBounded(path.join(snapPhys, 'manifest.json'), null, MAX_DOC_BYTES)); // CWK-137: bounded
+    // CWK-137: bounded. E2-4: contained to txDir ITSELF; a refused or non-list manifest replays nothing and keeps the journal.
+    const manifest = JSON.parse(readRepoFileBounded(path.join(snapPhys, 'manifest.json'), txDir, MAX_DOC_BYTES) ?? 'null');
+    if (!Array.isArray(manifest)) return { recovered: 'none', error: 'snapshot manifest unreadable — refusing to replay (left for inspection)' };
+    // 29j F442-3 (ruling 3): ONE shape pre-check for BOTH routes. Every row must name a string original and a string snapshot name, or the whole
+    // recovery is refused before the first copy. Without it the CC loop restores the earlier valid rows and then throws on this one.
+    if (manifest.some((m) => !m || typeof m.original !== 'string' || typeof m.snap !== 'string')) {
+      return { recovered: 'none', error: 'a snapshot manifest row is malformed (no string original or snapshot name) — refusing to replay; nothing was restored (left for inspection)' };
+    }
+    // 29i F435-1: on the AG route every manifest row (a restore target) is checked against the AG trusted roots BEFORE the first copy.
+    if (opts.platform === 'antigravity') {
+      const rowOutside = (m) => !m || typeof m.original !== 'string' || !physicalForCreate(m.original) || !containedIn(physicalForCreate(m.original), trustedRoots);
+      if (manifest.some(rowOutside)) return { recovered: 'none', error: 'the journal reaches outside this platform\'s trusted roots (the Antigravity project root); left for a Claude Code session to recover' };
+    }
     let restored = 0, failed = 0, refused = 0, refusedPinned = 0, refusedGit = 0;
     const replayed = new Set(); // CWK-162 B8: each distinct target is replayed once, however many manifest rows name it
     for (const m of manifest) {
@@ -1854,7 +2202,12 @@ export function recoverDangling(projectRoot, opts = {}) {
       // an existing-but-unresolvable segment (the TP-2 hole, fixed in this commit).
       // Containment is unchanged: the resolved path must still sit inside BOTH the
       // caller-trusted roots and the journal's own declared roots.
-      const origPhys = physicalForCreate(m.original);
+      // the folder is resolved, the last name is not. `lit` is the literal target the restore writes to,
+      // so its folder check can refuse a folder that resolves elsewhere. `origPhys` is rebuilt from the resolved folder and drives
+      // containment, the pin and the replay key.
+      const lit = path.resolve(m.original);
+      const litFolder = physicalForCreate(path.dirname(lit));
+      const origPhys = litFolder && path.join(litFolder, path.basename(lit));
       // src must sit inside the snapshot dir; target must sit inside a
       // CALLER-TRUSTED root (the outer gate a poisoned journal can't widen) AND
       // the journal's own declared roots (secondary narrowing).
@@ -1880,12 +2233,16 @@ export function recoverDangling(projectRoot, opts = {}) {
       // partial + journal kept, a human resolves; over-refusal is the safe
       // direction on a destroying door.
       if (fs.existsSync(origPhys) && isPinned(origPhys)) { refusedPinned++; continue; }
-      // Write to origPhys, the form that was VALIDATED — not the raw `m.original`
-      // string. Checking one spelling and acting on another lets the OS re-resolve
-      // the path a second time, so any divergence between them (a symlink, a case
-      // or short-name alias, a race between the check and the write) lands the
-      // write somewhere containment never approved.
-      try { fs.copyFileSync(src, origPhys); restored++; } catch { failed++; /* restore the rest */ }
+      // The write goes to the literal target `lit`, not to `origPhys`. restoreFile proves the literal folder equals its own
+      // resolution, so `lit` and the checked folder are one spelling, or the write is refused. Passing the resolved path back in
+      // would follow a link at the file: the rename would land where the link points. Do not change this to origPhys.
+      try {
+        // the snapshot is read contained and bounded, then restored the forward path's way (a link at the target is replaced).
+        const snapBuf = repoReadOutcome(src, snapPhys, MAX_DOC_BYTES);
+        if (!snapBuf.buf) { failed++; continue; }
+        restoreFile(lit, snapBuf.buf, src, trustedRoots);
+        restored++;
+      } catch { failed++; /* restore the rest */ }
     }
     // creates the interrupted run added are removed — REGARDLESS of the journal's
     // step.status. A crash BETWEEN atomicWrite and the writeJournal that would
@@ -1936,10 +2293,10 @@ export function recoverDangling(projectRoot, opts = {}) {
         // a file it is about to remove, so it goes into the bin exactly as it
         // sits on disk. A directory here still throws EISDIR -> null -> refuse.
         let body = null;
-        try { body = fs.readFileSync(p); } catch { body = null; }
+        body = repoReadOutcome(p, null, Number.MAX_SAFE_INTEGER).buf || null; // a FIFO or device is refused by the kind gate, a directory as before
         // `now` is the run's single reading, never recordBinItem's per-call
         // Date.now() default — see the const at the top of this function.
-        if (body === null || !recordBinItem(projectRoot, FAT_BIN_NAME, { content: body, original: p, origin: 'program-cut', now })) { refused++; continue; }
+        if (body === null || !recordBinItem(projectRoot, FAT_BIN_NAME, { content: body, original: p, origin: 'program-cut', now, onLockLeft: (n) => held.binNotes.push(n) })) { refused++; continue; }
         // Remove p, the spelling that was VALIDATED — not the raw `step.path`.
         // Checking one spelling and acting on another lets the OS re-resolve the
         // path a second time (THE PROVENANCE RULE's fourth clause); the restore
@@ -1950,7 +2307,7 @@ export function recoverDangling(projectRoot, opts = {}) {
     // Only clear the WAL when the recovery was CLEAN. A partial/refused replay keeps
     // the journal + snapshot for a human (never report a mixed state as done).
     if (failed || refused || refusedPinned || refusedGit) {
-      return { recovered: 'partial', restored, restoreFailures: failed, refusedOutOfRoot: refused, refusedPinned, refusedGit, error: `recovery incomplete — ${failed} restore failure(s), ${refused} target(s) refused as out-of-root, ${refusedPinned} refused as pinned, ${refusedGit} refused as inside a .git directory; journal + snapshot kept at ${snapDir}` };
+      return { recovered: 'partial', restored, restoreFailures: failed, refusedOutOfRoot: refused, refusedPinned, refusedGit, error: `recovery incomplete — ${failed} restore failure(s), ${refused} target(s) refused as out-of-root or as a create whose copy could not be binned, ${refusedPinned} refused as pinned, ${refusedGit} refused as inside a .git directory; journal + snapshot kept at ${snapDir}` };
     }
     fs.rmSync(journalPath, { force: true });
     return { recovered: 'rolled-back', restored };

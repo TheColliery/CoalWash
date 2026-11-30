@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// ponytail: 883 lines at declaration — one dispatcher over 16 subcommands that share the argument helpers, the escape and the exit-code
+// discipline; each branch is short and calls into the engine, so a split would scatter one front door across files without a seam in it.
 // cli.mjs — the ONE front door to the engine's measurement pipeline.
 //
 // Born of the DEMO HARVEST (MEMORY.md, 2026-07-10): a room agent AND the
@@ -8,14 +10,14 @@
 // ride this instead of hand-assembled inline snippets.
 //
 //   node scripts/lib/cli.mjs gauge [--json]
-//   node scripts/lib/cli.mjs restore <id>
+//   node scripts/lib/cli.mjs restore <id> | restore --from <file>
 //   node scripts/lib/cli.mjs writeguard-list
-//   node scripts/lib/cli.mjs writeguard-restore <snapName>
-//   node scripts/lib/cli.mjs anchor-diff <path> [--json]
+//   node scripts/lib/cli.mjs writeguard-restore <snapName> | writeguard-restore --from <file> [--out <file>]
+//   node scripts/lib/cli.mjs anchor-diff <path> | anchor-diff --from <file> [--json]
 //   node scripts/lib/cli.mjs estate [--json]
-//   node scripts/lib/cli.mjs dig-gauge <path...> [--json] [--session <id>]
+//   node scripts/lib/cli.mjs dig-gauge <path...> | dig-gauge --from <file> [--json] [--session <id>]
 //
-// dig-gauge <path...> (ULTRA trigger #2 — dig-gauge.mjs, the PRE-READ
+// dig-gauge <path...> or dig-gauge --from <file> (ULTRA trigger #2 — dig-gauge.mjs, the PRE-READ
 // tollgate): an agent about to DIG old history passes the candidate paths a
 // search already found; dig-gauge stats them (fs.stat BYTES, NEVER a content
 // read → ~est tok at 4 chars/tok) and verdicts CLEAR/CRUSHING against the
@@ -31,7 +33,7 @@
 // slug dirs (best-effort), and prints a heuristic ~est reclaimable figure.
 // Never deletes/archives/edits anything — P2/P3 are future, separate work.
 //
-// anchor-diff <path> (loss class #54 — generational-compounding, ADVISORY
+// anchor-diff <path> or anchor-diff --from <file> (loss class #54 — generational-compounding, ADVISORY
 // ONLY): diffs the file's OLDEST verified CoalWash snapshot against its
 // current content + every recorded bin drop since, and reports structured-
 // token CANDIDATES missing from both — see anchor-diff.mjs's own doc comment.
@@ -43,20 +45,22 @@
 // breakEven. Output: the terse one-line gauge (default) or the full JSON
 // (--json).
 //
-// restore <id> (0h — the 0-token human recovery door, pull-only): looks the
+// restore <id> or restore --from <file> (0h — the 0-token human recovery door, pull-only): looks the
 // id up in BOTH bins (fat first, then the wizard bin store.old), prints the
-// item's CONTENT to stdout (pipeable: `... restore <id> > recovered.md`)
+// item's CONTENT to stdout (pipeable: `... restore --from <file> > recovered.md`, the id in the one-line file)
 // and ONE summary line (id · bin · bytes · source file) to stderr — the
 // classic data/diagnostics split, so redirection captures pure content. It
 // NEVER writes to the store: re-inserting recovered content is the human's
 // (or a gated plan's) decision, never this command's — a write here would
 // be a mutation outside applyPlan's gates.
 //
-// writeguard-list / writeguard-restore <snapName> (0p — the airbag undo door,
+// writeguard-list / writeguard-restore <snapName> or writeguard-restore --from <file> (0p — the airbag undo door,
 // same restore-by-reference law as the bins): list = metadata only (name ·
 // session · bytes · path), the agent POINTS at a snapshot, never reproduces
-// bytes; restore = CODE prints the byte-exact ORIGINAL to stdout (pipeable:
-// `... writeguard-restore <snapName> > MEMORY.md`). An AI re-authoring a
+// bytes; restore = CODE prints the byte-exact ORIGINAL to stdout, or with --out
+// <file> creates that file and writes the verified original into it (wx: an
+// existing name, a dangling link included, refuses and nothing is written).
+// An AI re-authoring a
 // "recovery" from memory is the ADD-01 hallucination-twin; undo is trustworthy
 // only because the bytes are the REAL bytes, model-untouched.
 //
@@ -72,25 +76,28 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { recoverDangling } from './apply.mjs';
-import { discoverClassB } from './class-b.mjs';
+import { discoverClassB, ccProjectSlug } from './class-b.mjs';
 import {
   measureEntries, readBudgetFor, gaugeVerdict,
-  loadState, armDigGauge, discoverCapacity,
+  loadState, armDigGauge, discoverCapacity, setStateNamespace, acknowledgeRestore, answerReturnLeave,
 } from './caliper.mjs';
 import { envelopeFor } from './retier.mjs';
+import { openPlainFile } from './repo-fs.mjs';
 import { digGauge, digGaugeLine } from './dig-gauge.mjs';
 import { digGaugeOffer } from './ask.mjs';
-import { FAT_BIN_NAME, STORE_OLD_NAME, listBin, binItemOutcome } from './tailings.mjs';
-import { listWriteguard, readWriteguardSnapshot } from './writeguard.mjs';
-import { loadMergedConfig, loadMergedConfigReport, globalConfigPath, findProjectRoot, projectConfigResolution, discoverIgnoredConfigs, PROJECT_BOUNDED_KEYS } from './config-load.mjs';
+import { runLookup, renderFrame, billLine } from './estate-evidence.mjs';
+import { FAT_BIN_NAME, STORE_OLD_NAME, listBin, binItemOutcome, BIN_ID_SHAPE } from './tailings.mjs';
+import { listWriteguard, readWriteguardSnapshot, SNAP_NAME_SHAPE } from './writeguard.mjs';
+import { loadMergedConfig, loadMergedConfigReport, globalConfigPath, findProjectRoot, projectRootFor, projectConfigResolution, discoverIgnoredConfigs, PROJECT_BOUNDED_KEYS } from './config-load.mjs';
 import { clampedRead } from './config-schema.mjs';
 import { anchorDiff, anchorDiffLine } from './anchor-diff.mjs';
 import { estateReport } from './estate.mjs';
 import {
   estateUltraScan, ultraBillLine, runEstate, runEstateReport,
   searchIndex, searchLines, restoreSession, resolveArchiveDir, collectTombstones,
-  readEstateKeyResolvedState, writeEstateKeyResolvedState,
+  readEstateKeyResolvedState, writeEstateKeyResolvedState, namedKeeps, readGenerationRefusals,
 } from './estate-archive.mjs';
+import { escapeRawControls } from './receipt.mjs'; // 29n F472-1: the printed-line escape for every bin- or archive-derived string
 import { retierScan, retierScanLines, runRetier, runRetierReport } from './retier.mjs';
 
 // RECOVERY-FREE measurement — the same gauge composition with the write-capable
@@ -107,17 +114,17 @@ import { retierScan, retierScanLines, runRetier, runRetierReport } from './retie
 // wants to hear about both. Measuring silently past it would be a silent-refusal
 // defect arriving through a path we built on purpose. A guard whose reason has
 // been forgotten is the one that gets deleted, so the reason lives here.
-export function measureOnly({ cwd = process.cwd(), home = os.homedir() } = {}) {
-  const projectRoot = findProjectRoot(cwd, home);
-  const cfg = loadMergedConfig({ cwd, home });
+export function measureOnly({ cwd = process.cwd(), home = os.homedir(), platform } = {}) {
+  const projectRoot = projectRootFor(cwd, home, { platform });
+  const cfg = loadMergedConfig({ cwd, home, platform });
   const managedPaths = clampedRead(cfg, 'managedPaths');
 
-  const disc = discoverClassB({ projectRoot, home, managedPaths });
+  const disc = discoverClassB({ projectRoot, home, managedPaths, platform, cwd });
   // CWK-057: read through the SAME clamped cascade as every other key -- never a
   // second read path (hooks-safety §9's SCOPE test).
   const readBudgetBytes = readBudgetFor(clampedRead(cfg, 'scanEverything'));
   const m = measureEntries(disc.entries, { withGzip: true, readBudgetBytes });
-  const proj = loadState(projectRoot, home);
+  const proj = withStateNamespace(platform, () => loadState(projectRoot, home));
   // Read-only hysteresis + latch state — the gauge CONSUMES these and never
   // stamps or records them (the conductor's SessionStart/Stop are the stamping
   // site). That is a claim about THIS composition only: the recovery preflight
@@ -136,7 +143,7 @@ export function measureOnly({ cwd = process.cwd(), home = os.homedir() } = {}) {
   // gauge sites, so the CLI gauge and the hook can never disagree about the
   // ceiling they judged against (the "a second call site re-derived it by hand"
   // bug this file's own header names).
-  const capacity = discoverCapacity({ home });
+  const capacity = discoverCapacity({ home, platform });
   const gv = gaugeVerdict({
     measure: m,
     wasOver,
@@ -197,8 +204,8 @@ export function gauge(opts = {}) {
   // against the REAL ~/.claude, so a config-territory case could never fire
   // through this front door and the gate would pass vacuously.
   const home = opts.home || os.homedir();
-  const projectRoot = findProjectRoot(opts.cwd || process.cwd(), home);
-  const recover = recoverDangling(projectRoot, { home });
+  const projectRoot = projectRootFor(opts.cwd || process.cwd(), home, { platform: opts.platform });
+  const recover = recoverDangling(projectRoot, { home, platform: opts.platform }); // 29i F435-1: the AG route recovers only inside its own roots
   return { ...measureOnly(opts), recover };
 }
 
@@ -254,6 +261,9 @@ export function gaugeLine(g) {
     : (rec.recovered && rec.recovered !== 'none'
         ? ` · recovered dangling run: ${rec.recovered}`
         : (rec.error ? ' · dangling run REFUSED, left for inspection (--json for the reason)' : ''));
+  // 29k F462-1: a recovery whose own lock release could not remove the lock names it here, with the note the recovery already built (never
+  // a second message). A refusal already carries the note inside rec.error, so it is not repeated.
+  const leftLock = rec.lockLeft && !rec.error ? ` · ${rec.lockLeft}` : '';
   // CWK-081 — THE ADAPTER'S FLAG, on the one line a reader actually sees. The
   // blueprint's capacity contract ends in "unknown -> conservative estimate +
   // FLAG", and a flag that never reaches a surface is not a flag. Shown only
@@ -266,10 +276,11 @@ export function gaugeLine(g) {
     : cap.discovered
       ? ` · capacity ~${cap.capacityTokens} tok (discovered: ${cap.source})`
       : (g.verdict.band === 'FULL' ? ` · capacity ~${cap.capacityTokens} tok (CONSERVATIVE DEFAULT — no platform figure discovered)` : '');
-  return `[CoalWash] ${g.verdict.band} — always-loaded ~${Math.round(g.measure.alwaysLoaded.tokensEst)} tok/session (~est) · ${bmi}${capBit}${recovered}`;
+  return `[CoalWash] ${g.verdict.band} — always-loaded ~${Math.round(g.measure.alwaysLoaded.tokensEst)} tok/session (~est) · ${bmi}${capBit}${recovered}${leftLock}`;
 }
 
-// The 0-token human recovery lookup (importable, pure read): searches BOTH
+// The 0-token human recovery lookup (importable; reads the bins, and on a find
+// acknowledges the restored bytes in the state file, 29fd): searches BOTH
 // bins — fat first (the high-churn producer), then the wizard bin
 // (store.old) — and returns the item's content + metadata, or found:false.
 // restoreFromBin's own null-vs-empty distinction carries through: a genuinely
@@ -285,7 +296,12 @@ export function restore({ id, cwd = process.cwd(), home = os.homedir() } = {}) {
     const r = binItemOutcome(projectRoot, bin, id);
     if (r.buf) {
       const item = listBin(projectRoot, bin).find((i) => i && i.id === id) || {};
-      return { found: true, bin, id, original: item.original || null, bytes: r.buf.length, content: r.buf };
+      // 29fd: the handed-back bytes are the wash's own removed text coming home,
+      // so the OBESE watermark rises by them (caliper acknowledgeRestore). This
+      // makes the lookup write the state file: its "pure read" wording is gone.
+      const rep = {}; // lab F1 (b): whether the watermark rise was applied, and which fields another writer kept
+      const acknowledged = acknowledgeRestore(home, projectRoot, r.buf.length, item.original || null, rep);
+      return { found: true, bin, id, original: item.original || null, bytes: r.buf.length, content: r.buf, acknowledged, notApplied: rep.notApplied || [], saved: rep.saved, reconciled: rep.reconciled !== false };
     }
     // CWK-137: an item that is THERE but refused (over the read bound, not a regular
     // file) is not "not found" -- say which, so the user knows to copy it by hand.
@@ -294,7 +310,42 @@ export function restore({ id, cwd = process.cwd(), home = os.homedir() } = {}) {
   return refused ? { found: false, id, refused } : { found: false, id };
 }
 
-const USAGE = 'usage: node scripts/lib/cli.mjs gauge [--json] | restore <id> | writeguard-list | writeguard-restore <snapName> | anchor-diff <path> [--json] | estate [--json] | estate-scan [--session <id>] | estate-run [--session <id>] | estate-search <query> | estate-restore <sessionId> [--to <dir>] | retier-scan [--json] | retier-run | dig-gauge <path...> [--json] [--session <id>] | config-status [--json]';
+// 653: the restore doors and the path lists take their values from a file the agent wrote with its own file tool, never from
+// a shell line: the shell expands a command substitution in a name before node starts, so a value that reaches the line can run.
+// A file is read only when it is a regular file under its bound (a link is refused by lstat), holds one line of printable
+// text, and, for a name, holds the shape the engine writes. A list (dig-gauge) holds one path per line under its own bound.
+const FROM_FILE_MAX = 512;
+const FROM_LIST_MAX = 64 * 1024;
+function fromFileRead(file, max) {
+  if (!file) throw new Error('--from needs a file');
+  // Open first, then check the handle, and read through it: a link or a name swapped in after a path-only check cannot send the read elsewhere (F656-8).
+  const opened = openPlainFile(file, 'r');
+  if (opened.why) throw new Error(`${file} is not a plain file (${opened.why}); nothing was read`);
+  try {
+    const st = fs.fstatSync(opened.fd);
+    if (!st.isFile() || st.size > max) throw new Error(`${file} is not a plain file of at most ${max} bytes; nothing was read`);
+    const buf = Buffer.alloc(max + 1);
+    const n = fs.readSync(opened.fd, buf, 0, max + 1, 0);
+    if (n > max) throw new Error(`${file} is not a plain file of at most ${max} bytes; nothing was read`);
+    const text = buf.subarray(0, n).toString('utf8');
+    return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text; // node/runtime.md §8: a file another tool wrote may open with a byte order mark
+  } finally {
+    fs.closeSync(opened.fd);
+  }
+}
+export function lineFromFile(file, shape) {
+  const text = fromFileRead(file, FROM_FILE_MAX).replace(/\r?\n$/, '');
+  if (!text || /[\r\n\x00-\x1f\x7f]/.test(text)) throw new Error(`${file} must hold one line of printable text; nothing was read`);
+  if (shape && !shape.test(text)) throw new Error(`${file} does not hold a name in the shape CoalWash writes; nothing was read`);
+  return text;
+}
+export function linesFromFile(file) {
+  const out = fromFileRead(file, FROM_LIST_MAX).split(/\r?\n/).filter((l) => l.length > 0);
+  if (out.some((l) => /[\x00-\x1f\x7f]/.test(l))) throw new Error(`${file} holds a line with a control character; nothing was read`);
+  return out;
+}
+
+const USAGE = 'usage: node scripts/lib/cli.mjs gauge [--json] | restore <id> | restore --from <file> | return-leave | writeguard-list [--platform antigravity] | writeguard-restore <snapName> | writeguard-restore --from <file> [--platform antigravity] [--out <file>] | anchor-diff <path> | anchor-diff --from <file> [--json] | estate [--json] | estate-scan [--session <id>] | estate-run [--session <id>] | estate-search <query> | estate-restore <sessionId> [--generation <N>] [--to <dir> | --to-file <file>] | retier-scan [--json] | retier-run | dig-gauge <path...> | dig-gauge --from <file> [--json] [--session <id>] | estate-evidence --flags <file> | estate-evidence --bill | config-status [--json]';
 
 // UMB-133 — the READ-ONLY report for BOTH holes: was the config actually read
 // from a LEGACY path, and is there a `.coalwash.json` sitting somewhere this
@@ -329,6 +380,53 @@ function configStatusLines({ resolution, ignored }) {
 function argAfter(args, flag) {
   const i = args.indexOf(flag);
   return i !== -1 && args[i + 1] ? args[i + 1] : null;
+}
+// 29g fire 412/417: the writeguard commands take --platform antigravity, which resolves the AG project root to the repository root (projectRootFor).
+// No flag or claude-code is the Claude Code walk it was; any other value is refused (null).
+// 29h F422-2: an absent flag is the Claude Code walk. A flag with no value, or with a value it does not take, is refused (null) with a
+// named message; it is never silently read as Claude Code.
+const PLATFORM_USAGE = '[CoalWash] --platform takes antigravity or claude-code (omit it for Claude Code)';
+// 29i F432-2: one parser for both forms. `--platform=<value>` and `--platform <value>` carry the same value; an absent flag is undefined.
+function platformValue(args) {
+  const eq = args.find((a) => a.startsWith('--platform='));
+  if (eq !== undefined) return eq.slice('--platform='.length);
+  if (!args.includes('--platform')) return undefined;
+  return argAfter(args, '--platform') ?? '';
+}
+function rootOptsFor(args) {
+  const p = platformValue(args);
+  if (p === undefined || p === 'claude-code') return {};
+  if (p === 'antigravity') return { platform: 'antigravity' };
+  return null;
+}
+// 29i (ruling 2): RE-TIER and ULTRA act on Claude Code's store and do not run on Antigravity. Given the flag they are refused by name
+// (exit 1) and never run; an invalid value is the usage error of rootOptsFor. Returns true when the command must stop.
+// T-DREAM-1 (ORDER 29dm): the flags file the wizard's door reads, a bounded JSON array of { file, range, text }. The text is data.
+const EVIDENCE_FLAGS_MAX = 256 * 1024;
+function parseEvidenceFlags(text) {
+  let parsed;
+  try { parsed = JSON.parse(text); } catch { throw new Error('the flags file is not JSON'); }
+  if (!Array.isArray(parsed)) throw new Error('the flags file must hold a JSON array of { file, range, text }');
+  return parsed.map((f) => {
+    if (!f || typeof f.file !== 'string' || typeof f.range !== 'string' || typeof f.text !== 'string') throw new Error('each flag needs string file, range and text');
+    return { file: f.file, range: f.range, text: f.text };
+  });
+}
+function refusedOnAg(args, cmd) {
+  const rootOpts = rootOptsFor(args);
+  if (rootOpts === null) { console.error(PLATFORM_USAGE); process.exitCode = 1; return true; }
+  if (rootOpts.platform === 'antigravity') {
+    console.error(`[CoalWash] ${cmd} acts on Claude Code's store and does not run on Antigravity (--platform antigravity refused)`);
+    process.exitCode = 1;
+    return true;
+  }
+  return false;
+}
+// 29h F415-1: the AG route's state lives in the AG namespace, so a CLI read of it goes through that namespace, and the namespace is reset after.
+function withStateNamespace(platform, fn) {
+  if (platform !== 'antigravity') return fn();
+  setStateNamespace('ag');
+  try { return fn(); } finally { setStateNamespace(null); }
 }
 function estateOpts(args) {
   const home = os.homedir();
@@ -372,34 +470,51 @@ function projectBoundHints({ ignored, estate, home }) {
     if (hit.key !== 'estate.runBudget' && !PROJECT_BOUNDED_KEYS.includes(hit.key)) continue;
     const isPurge = hit.key === 'estate.purgeAfterDays';
     const isCompress = hit.key === 'estate.compressAfterDays';
-    const used = isPurge ? estate.purgeAfterDays : isCompress ? estate.compressAfterDays : hit.key === 'estate.runBudget' ? estate.runBudget : estate.runBudget[hit.key.slice('estate.runBudget.'.length)];
+    const isMaxGen = hit.key === 'estate.maxGenerations';
+    const used = isPurge ? estate.purgeAfterDays : isCompress ? estate.compressAfterDays : isMaxGen ? estate.maxGenerations : hit.key === 'estate.runBudget' ? estate.runBudget : estate.runBudget[hit.key.slice('estate.runBudget.'.length)];
     const rule = isPurge
       ? 'a project value may only bring the cold boundary earlier (at or below your own purgeAfterDays, with 0, "never cold", counted as the highest), whether or not estate.deleteCold is true in your own config'
       : isCompress
         ? 'a project value may only keep sessions active LONGER (at or above your own compressAfterDays), whether or not estate.deleteCold is true in your own config'
-        : 'a project value may only LOWER this work limit, and only with a number the schema accepts';
+        : isMaxGen
+          ? 'a project value may only LOWER how many earlier copies a session keeps (at or below your own estate.maxGenerations), so that it refuses sooner'
+          : 'a project value may only LOWER this work limit, and only with a number the schema accepts';
     out.push(`[CoalWash] ${hit.key}: the project config (${oneLine(hit.path)}) asks for ${oneLine(JSON.stringify(hit.value))}, and that was ignored. A cloned repo ships a project config, and it must not be able to widen what an estate run archives and removes, so ${rule}. This run used ${oneLine(JSON.stringify(used))}. If you want that value, set ${hit.key} in ${oneLine(globalConfigPath(home))}.`);
   }
   return out;
 }
 
+// 29j F442-2 (ruling 4): the query is the words only. A --platform flag and its value are not part of it (a --platform=X token starts with --).
+function estateQueryWords(args) {
+  const words = [];
+  for (let i = 1; i < args.length; i++) {
+    if (args[i] === '--platform') { i++; continue; }
+    if (!args[i].startsWith('--')) words.push(args[i]);
+  }
+  return words;
+}
 function main() {
   const args = process.argv.slice(2);
   const cmd = args[0];
   if (cmd === 'gauge') {
+    const gaugeRoot = rootOptsFor(args);
+    if (!gaugeRoot) { console.error(PLATFORM_USAGE); process.exitCode = 1; return; }
     try {
-      const g = gauge();
+      const g = gauge(gaugeRoot);
       console.log(args.includes('--json') ? JSON.stringify(g, null, 1) : gaugeLine(g));
     } catch (e) {
-      console.error(`gauge failed: ${e.message}`);
+      console.error(`gauge failed: ${escapeRawControls(String(e.message))}`);
       process.exitCode = 1;
     }
   } else if (cmd === 'config-status') {
+    // 29j (ruling 5): --platform antigravity reads the config from the repository root the AG route measures; without it, the CC walk.
+    const statusRoot = rootOptsFor(args);
+    if (statusRoot === null) { console.error(PLATFORM_USAGE); process.exitCode = 1; return; }
     try {
       const home = os.homedir();
       const cwd = process.cwd();
-      const resolution = projectConfigResolution(cwd, home);
-      const ignored = discoverIgnoredConfigs(cwd, home);
+      const resolution = projectConfigResolution(cwd, home, statusRoot);
+      const ignored = discoverIgnoredConfigs(cwd, home, projectRootFor(cwd, home, statusRoot));
       if (args.includes('--json')) {
         console.log(JSON.stringify({ resolution, ignored }, null, 1));
       } else {
@@ -422,11 +537,28 @@ function main() {
         console.log(lines.length ? lines.join('\n') : '[CoalWash] config: canonical, nothing to report.');
       }
     } catch (e) {
-      console.error(`config-status failed: ${e.message}`);
+      console.error(`config-status failed: ${escapeRawControls(String(e.message))}`);
       process.exitCode = 1;
     }
+  } else if (cmd === 'return-leave') {
+    // 701 (BB-469): "leave it" for a pending return ask, answered in the project folder. With no return pending nothing changes.
+    const home = os.homedir();
+    const projectRoot = findProjectRoot(process.cwd(), home);
+    if (!loadState(projectRoot, home).returnAsk) { console.error('[CoalWash] no return is pending in this project; nothing changed'); return; }
+    const rep = {};
+    if (answerReturnLeave(home, projectRoot, rep)) {
+      console.error('[CoalWash] return left as it is: this store is not asked about again until it grows');
+      if (rep.reconciled === false) console.error("[CoalWash] saved; a state record beside it changed during the save and was kept unread; the next load keeps the record with the higher save counter (this save's on a tie) and drops the other record's changes"); // M3a, E1 t401 #2
+    }
+    // L887-1: "(the rest was applied)" only when the save landed; a failed save applied nothing, whatever another writer did
+    else if (rep.saved === false) { console.error('return-leave: NOT applied: the state file could not be saved; re-run it'); process.exitCode = 1; }
+    else if (rep.notApplied && rep.notApplied.length) { console.error(`return-leave: not fully applied: another writer changed ${rep.notApplied.join(', ')} while it ran, and their values were kept (the rest was applied); re-run it`); process.exitCode = 1; } // lab F1 (b), N880-6
+    else { console.error('return-leave: not answered (the current fat reading is not finite), so nothing was changed'); process.exitCode = 1; }
   } else if (cmd === 'restore') {
-    const id = args[1];
+    let id = args[1];
+    if (args.includes('--from')) { // 653: the id comes from a file the agent wrote, never from the shell line
+      try { id = lineFromFile(argAfter(args, '--from'), BIN_ID_SHAPE); } catch (e) { console.error(`restore: ${escapeRawControls(String(e.message))}`); process.exitCode = 1; return; }
+    }
     if (!id) {
       console.error(USAGE);
       process.exitCode = 1;
@@ -435,32 +567,60 @@ function main() {
     try {
       const r = restore({ id });
       if (!r.found) {
-        if (r.refused) console.error(`restore: '${id}' is in ${r.refused.bin} but was NOT read (${r.refused.why}${r.refused.why === 'over-bound' ? ': larger than the read bound' : ''}) -- nothing was written; copy it by hand from .claude/coalwash/${r.refused.bin}/${id}`);
+        // E2-4: an item that resolves outside the bin is a link CoalWash never made (a cloned repo can plant one): it is
+        // refused, and the line never suggests copying it, since that would copy whatever file the link names.
+        if (r.refused && r.refused.why === 'outside-root') console.error(`restore: '${id}' in ${r.refused.bin} is a link that resolves outside the bin -- NOT read, nothing was written; CoalWash never makes such a link, so do not copy it`);
+        else if (r.refused && r.refused.why === 'refused-folder') console.error(`restore: .claude/coalwash/${r.refused.bin} is a link or not a plain directory -- NOT read, nothing was written; CoalWash never makes such a folder, so do not copy anything from it`);
+        else if (r.refused) console.error(`restore: '${id}' is in ${r.refused.bin} but was NOT read (${r.refused.why}${r.refused.why === 'over-bound' ? ': larger than the read bound' : ''}) -- nothing was written; copy it by hand from .claude/coalwash/${r.refused.bin}/${id}`);
         else console.error(`restore: id '${id}' not found in ${FAT_BIN_NAME} or ${STORE_OLD_NAME}`);
         process.exitCode = 1;
         return;
       }
       process.stdout.write(r.content); // the payload — pipeable, verbatim
-      console.error(`[CoalWash] restored ${r.id} from ${r.bin} (${r.bytes} bytes${r.original ? `, cut from ${r.original}` : ''}) — content on stdout; nothing was written to the store`);
+      console.error(`[CoalWash] restored ${r.id} from ${r.bin} (${r.bytes} bytes${r.original ? `, cut from ${escapeRawControls(String(r.original))}` : ''}) — content on stdout; nothing was written to the store`);
+      // L887-1: the restored bytes are on stdout whatever the state save did, so restore exits 0; a re-run would raise the
+      // watermark a second time. A failed save is named, and "(the rest was applied)" is said only when the save landed.
+      if (r.saved === false) console.error("[CoalWash] the restore's state record was NOT updated (the state file could not be saved); the restored bytes above are complete");
+      else if (r.notApplied && r.notApplied.length) console.error(`[CoalWash] the restore's state record was not fully updated: another writer changed ${r.notApplied.join(', ')} while it ran, and their values were kept (the rest was applied)`);
+      else if (r.reconciled === false) console.error("[CoalWash] the restore's state record was saved; a state record beside it changed during the save and was kept unread; the next load keeps the record with the higher save counter (this save's on a tie) and drops the other record's changes"); // M3a, E1 t401 #2
     } catch (e) {
-      console.error(`restore failed: ${e.message}`);
+      console.error(`restore failed: ${escapeRawControls(String(e.message))}`);
       process.exitCode = 1;
     }
   } else if (cmd === 'writeguard-list') {
+    const rootOpts = rootOptsFor(args);
+    if (!rootOpts) { console.error(PLATFORM_USAGE); process.exitCode = 1; return; }
     try {
-      const rows = listWriteguard(findProjectRoot(process.cwd(), os.homedir()), { home: os.homedir() });
+      const rows = listWriteguard(projectRootFor(process.cwd(), os.homedir(), rootOpts), { home: os.homedir() });
       if (!rows.length) { console.log('[CoalWash] no write-guard snapshots this session.'); return; }
       // Metadata ONLY — the agent points at a snapshot, never reproduces bytes.
-      for (const r of rows) console.log(`${r.name}\t${r.bytes} bytes\tsession ${r.session}\t${r.snapshotPath}`);
+      for (const r of rows) console.log(`${escapeRawControls(String(r.name))}\t${r.bytes} bytes\tsession ${escapeRawControls(String(r.session))}\t${escapeRawControls(String(r.snapshotPath))}`);
     } catch (e) {
-      console.error(`writeguard-list failed: ${e.message}`);
+      console.error(`writeguard-list failed: ${escapeRawControls(String(e.message))}`);
       process.exitCode = 1;
     }
   } else if (cmd === 'writeguard-restore') {
-    const name = args[1];
+    // The known flags and their values come out first; the first argument left is the snapshot name, so a name beginning -- still restores.
+    const restArgs = args.slice(1);
+    const leftover = [];
+    for (let i = 0; i < restArgs.length; i++) {
+      if (restArgs[i] === '--platform' || restArgs[i] === '--out' || restArgs[i] === '--from') { i++; continue; }
+      if (restArgs[i].startsWith('--platform=')) continue;
+      leftover.push(restArgs[i]);
+    }
+    let name = leftover[0];
+    if (args.includes('--from')) { // 653: the name comes from a file the agent wrote, never from the shell line
+      try { name = lineFromFile(argAfter(args, '--from'), SNAP_NAME_SHAPE); } catch (e) { console.error(`writeguard-restore: ${escapeRawControls(String(e.message))}`); process.exitCode = 1; return; }
+    }
+    const rootOpts = rootOptsFor(args);
+    if (!rootOpts) { console.error(PLATFORM_USAGE); process.exitCode = 1; return; }
+    // --out <file>: the file this command CREATES, after the bytes verify. A missing value, or another flag in its place, is a usage error.
+    const outGiven = args.includes('--out');
+    const outPath = outGiven ? argAfter(args, '--out') : null;
+    if (outGiven && (!outPath || outPath.startsWith('--'))) { console.error(USAGE); process.exitCode = 1; return; }
     if (!name) { console.error(USAGE); process.exitCode = 1; return; }
     try {
-      const projectRoot = findProjectRoot(process.cwd(), os.homedir());
+      const projectRoot = projectRootFor(process.cwd(), os.homedir(), rootOpts);
       const r = readWriteguardSnapshot(projectRoot, name, { home: os.homedir() });
       if (!r) {
         // grad10-round-2 MED-5: readWriteguardSnapshot returns null for TWO
@@ -471,20 +631,69 @@ function main() {
         // listWriteguard (the same source writeguard-list itself reads) to
         // tell the two apart before choosing the message.
         const existed = listWriteguard(projectRoot, { home: os.homedir() }).some((row) => row.name === name);
+        // A flag-shaped argument that names no snapshot is an unknown flag, not a name: usage, not not-found.
+        if (!existed && name.startsWith('--')) { console.error(USAGE); process.exitCode = 1; return; }
         console.error(existed
-          ? `writeguard-restore: snapshot '${name}' exists but FAILED integrity verification (tampered, or unreadable) — refusing to serve unverified bytes`
-          : `writeguard-restore: snapshot '${name}' not found`);
+          ? `writeguard-restore: snapshot '${escapeRawControls(String(name))}' exists but FAILED integrity verification (tampered, or unreadable) — refusing to serve unverified bytes`
+          : `writeguard-restore: snapshot '${escapeRawControls(String(name))}' not found`);
         process.exitCode = 1;
         return;
       }
-      process.stdout.write(r.content); // the byte-exact ORIGINAL — code-moved, model-untouched
-      console.error(`[CoalWash] restored write-guard snapshot ${r.name} (${r.bytes} bytes, session ${r.session}) — byte-exact original on stdout; redirect it to the file, never re-type it`);
+      if (outPath) {
+        // wx creates only, but Windows follows a dangling reparse point through it, so the name is looked at first: anything there refuses.
+        let free = false;
+        try { fs.lstatSync(outPath); } catch (e) { free = Boolean(e && e.code === 'ENOENT'); }
+        try {
+          if (!free) throw Object.assign(new Error('name taken'), { code: 'EEXIST' });
+          // T-29LD-3: create through ONE handle, prove the name still names that plain single-link file, then write through the
+          // handle. A name swapped or linked after the create is refused before a byte is written; nothing at the name is removed,
+          // because the refusal means the handle did not prove the name to be ours.
+          const o = openPlainFile(outPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0), null, 0o600);
+          if (o.fd === undefined) {
+            // L880-2: a volume that reports no file id cannot prove the name is the file just created: say that, not a swap.
+            throw Object.assign(new Error(o.why === 'unopenable' ? (o.code || 'unopenable') : `the name changed under the create (${o.why})`), { code: o.why === 'unopenable' ? o.code : o.why === 'unverifiable' ? 'EUNVERIFIABLE' : 'ECHANGED' });
+          }
+          try {
+            fs.writeFileSync(o.fd, r.content);
+          } catch (we) {
+            // N880-5: a failed write leaves a partial file the handle proved to be ours. It is never unlinked by name (a name checked
+            // then unlinked is two steps, and a swap between them removes a stranger's file); it is emptied through its own handle,
+            // which reaches only that file wherever the name now points, and left in place, and the refusal names it.
+            let emptied = false;
+            try { fs.ftruncateSync(o.fd, 0); emptied = true; } catch { /* the refusal says a partial file may remain */ }
+            try { we.cwOutLeft = emptied ? 'emptied' : 'partial'; } catch { /* a frozen error: the generic refusal stands */ }
+            throw we;
+          } finally { fs.closeSync(o.fd); }
+        } catch (e) {
+          const shown = escapeRawControls(String(outPath));
+          console.error(e && e.code === 'EEXIST'
+            ? `writeguard-restore: ${shown} already exists — refusing to overwrite it; nothing was written`
+            : e && e.code === 'ECHANGED'
+              // L884-1: ECHANGED is every `openPlainFile` refusal after the create (not-plain, changed): a link, another file or a second
+              // name took the name, or it was removed. Whatever is there now was not proven ours, so nothing at the name is touched.
+              ? `writeguard-restore: ${shown} changed while it was created (a link, another file or a second name took the name, or it was removed) — refusing; nothing was written; what is at that name now is not CoalWash's to touch and was left as it was`
+              : e && e.code === 'EUNVERIFIABLE'
+                ? `writeguard-restore: this volume cannot prove that ${shown} is the file just created (it reports no file id) — refusing; nothing was written into it; an empty file may remain at that name`
+                : e && e.cwOutLeft
+                  ? `writeguard-restore: could not write ${shown}: ${escapeRawControls(String(e.code ? e.code : e.message))} — refusing; the file it created was ${e.cwOutLeft === 'emptied' ? 'emptied and left in place' : 'left in place and may hold part of the snapshot'} (it is not removed by name: another file could take the name in between); remove it by hand if it is still the file you asked for`
+                  : `writeguard-restore: could not write ${shown}: ${escapeRawControls(String(e && e.code ? e.code : e.message))}`);
+          process.exitCode = 1;
+          return;
+        }
+        console.error(`[CoalWash] restored write-guard snapshot ${escapeRawControls(String(r.name))} (${r.bytes} bytes, session ${escapeRawControls(String(r.session))}) — byte-exact original written to ${escapeRawControls(String(outPath))}`);
+      } else {
+        process.stdout.write(r.content); // the byte-exact ORIGINAL — code-moved, model-untouched
+        console.error(`[CoalWash] restored write-guard snapshot ${escapeRawControls(String(r.name))} (${r.bytes} bytes, session ${escapeRawControls(String(r.session))}) — byte-exact original on stdout; use --out <file>.restored, then replace the file with it; never re-type it`);
+      }
     } catch (e) {
-      console.error(`writeguard-restore failed: ${e.message}`);
+      console.error(`writeguard-restore failed: ${escapeRawControls(String(e.message))}`);
       process.exitCode = 1;
     }
   } else if (cmd === 'anchor-diff') {
-    const target = args[1];
+    let target = args[1];
+    if (args.includes('--from')) { // 653: the path comes from a file the agent wrote, never from the shell line
+      try { target = lineFromFile(argAfter(args, '--from'), null); } catch (e) { console.error(`anchor-diff: ${escapeRawControls(String(e.message))}`); process.exitCode = 1; return; }
+    }
     if (!target) { console.error(USAGE); process.exitCode = 1; return; }
     try {
       const projectRoot = findProjectRoot(process.cwd(), os.homedir());
@@ -493,10 +702,11 @@ function main() {
       console.log(report ? (anchorDiffLine(report) || `[CoalWash] ${target}: clean lineage since its oldest snapshot — 0 candidates.`)
         : `[CoalWash] ${target}: no verified CoalWash snapshot on disk for this file yet — nothing to compare.`);
     } catch (e) {
-      console.error(`anchor-diff failed: ${e.message}`);
+      console.error(`anchor-diff failed: ${escapeRawControls(String(e.message))}`);
       process.exitCode = 1;
     }
   } else if (cmd === 'estate') {
+    if (refusedOnAg(args, 'estate')) return;
     try {
       const home = os.homedir();
       const projectRoot = findProjectRoot(process.cwd(), home);
@@ -506,34 +716,43 @@ function main() {
       const priorKeyResolved = readEstateKeyResolvedState(home);
       const r = estateReport({ projectRoot, home, priorKeyResolved });
       writeEstateKeyResolvedState(r.horizon.keyResolvedNow, home);
+      // 29gx fire 756: the generation-bound refusals this project's estate runs recorded (for /coalwash:stats STATE).
+      const archiveDir = resolveArchiveDir(clampedRead(loadMergedConfig({ cwd: process.cwd(), home }), 'estate'), home);
+      r.generationRefusals = readGenerationRefusals(archiveDir, ccProjectSlug(projectRoot));
+      if (r.generationRefusals.count) r.text += `\n  generation-bound refusals (this project): ${r.generationRefusals.count} since ${r.generationRefusals.since} — times an estate run refused a session (one per session per run) because estate.maxGenerations was reached (cli.mjs estate-run names each)`;
+      if (r.generationRefusals.unreadable) r.text += `\n  generation-bound refusals: the record in ${oneLine(archiveDir)} could not be read (${r.generationRefusals.unreadable})`;
       console.log(args.includes('--json') ? JSON.stringify(r, null, 1) : r.text);
     } catch (e) {
-      console.error(`estate failed: ${e.message}`);
+      console.error(`estate failed: ${escapeRawControls(String(e.message))}`);
       process.exitCode = 1;
     }
   } else if (cmd === 'estate-scan') {
+    if (refusedOnAg(args, 'estate-scan')) return;
     try {
       const opts = estateOpts(args);
       for (const line of projectBoundHints(opts)) console.error(line);
       const scan = estateUltraScan(opts);
       console.log(args.includes('--json') ? JSON.stringify(scan, null, 1) : ultraBillLine(scan));
     } catch (e) {
-      console.error(`estate-scan failed: ${e.message}`);
+      console.error(`estate-scan failed: ${escapeRawControls(String(e.message))}`);
       process.exitCode = 1;
     }
   } else if (cmd === 'estate-run') {
+    if (refusedOnAg(args, 'estate-run')) return;
     try {
       const opts = estateOpts(args);
       for (const line of projectBoundHints(opts)) console.error(line);
       const res = runEstate(opts);
       console.log(runEstateReport(res));
       if (!res.ok) process.exitCode = 1; // deferred/lock-held = loud, nothing touched
+      if (res.indexRepairFailed) process.exitCode = 1; // fire 784 (t338 F1): an archived copy the index repair could not read is named above
     } catch (e) {
-      console.error(`estate-run failed: ${e.message}`);
+      console.error(`estate-run failed: ${escapeRawControls(String(e.message))}`);
       process.exitCode = 1;
     }
   } else if (cmd === 'estate-search') {
-    const query = args.slice(1).filter((a) => !a.startsWith('--')).join(' ');
+    if (refusedOnAg(args, 'estate-search')) return;
+    const query = estateQueryWords(args).join(' ');
     if (!query) { console.error(USAGE); process.exitCode = 1; return; }
     try {
       const opts = estateOpts(args);
@@ -546,10 +765,30 @@ function main() {
       const rows = searchIndex(query, { archiveDir: resolveArchiveDir(estate, home), tombstones });
       console.log(searchLines(rows, { hasDeathLog: tombstones.hasDeathLog }));
     } catch (e) {
-      console.error(`estate-search failed: ${e.message}`);
+      console.error(`estate-search failed: ${escapeRawControls(String(e.message))}`);
+      process.exitCode = 1;
+    }
+  } else if (cmd === 'estate-evidence') {
+    // T-DREAM-1 (ORDER 29dm): the flagged claims' transcript evidence, read-only, this project's archived sessions only. --bill reads the index, never a transcript.
+    if (refusedOnAg(args, 'estate-evidence')) return;
+    try {
+      const { projectRoot, home, estate } = estateOpts(args);
+      const archiveDir = resolveArchiveDir(estate, home);
+      const slug = ccProjectSlug(projectRoot);
+      if (args.includes('--bill')) { console.log(billLine({ archiveDir, slug })); return; } // no flags needed: the bill is for the Full run's start
+      const flagsPath = argAfter(args, '--flags');
+      if (!flagsPath) { console.error(USAGE); process.exitCode = 1; return; }
+      const flags = parseEvidenceFlags(fromFileRead(flagsPath, EVIDENCE_FLAGS_MAX));
+      runLookup({ archiveDir, slug, flags }).then((r) => console.log(renderFrame(r))).catch((e) => {
+        console.error(`estate-evidence failed: ${escapeRawControls(String(e.message))}`);
+        process.exitCode = 1;
+      });
+    } catch (e) {
+      console.error(`estate-evidence failed: ${escapeRawControls(String(e.message))}`);
       process.exitCode = 1;
     }
   } else if (cmd === 'retier-scan') {
+    if (refusedOnAg(args, 'retier-scan')) return;
     // RE-TIER (wizard's FOURTH choice) — the bill AFTER the choice: envelope
     // state (band now vs target/arm/disarm), planned placement per item, #55
     // contradiction flags. REPORT-ONLY: no lock, no state, no writes.
@@ -559,10 +798,11 @@ function main() {
       const scan = retierScan({ projectRoot: findProjectRoot(process.cwd(), home), home, retier: clampedRead(cfg, 'retier') });
       console.log(args.includes('--json') ? JSON.stringify(scan, null, 1) : retierScanLines(scan));
     } catch (e) {
-      console.error(`retier-scan failed: ${e.message}`);
+      console.error(`retier-scan failed: ${escapeRawControls(String(e.message))}`);
       process.exitCode = 1;
     }
   } else if (cmd === 'retier-run') {
+    if (refusedOnAg(args, 'retier-run')) return;
     // The transactional pass (RUN-GATED BY CONTRACT: the SKILL invokes it only
     // after the wizard's RE-TIER choice — never wired to a hook). Refuses in
     // the dead zone (LEAN-stop); lock held elsewhere -> deferred, untouched.
@@ -576,30 +816,53 @@ function main() {
       console.log(runRetierReport(res));
       if (!res.ok) process.exitCode = 1; // refused/deferred/failed = loud
     } catch (e) {
-      console.error(`retier-run failed: ${e.message}`);
+      console.error(`retier-run failed: ${escapeRawControls(String(e.message))}`);
       process.exitCode = 1;
     }
   } else if (cmd === 'estate-restore') {
+    if (refusedOnAg(args, 'estate-restore')) return;
     const sessionId = args[1];
     if (!sessionId || sessionId.startsWith('--')) { console.error(USAGE); process.exitCode = 1; return; }
     try {
       const opts = estateOpts(args);
       const { projectRoot, home, estate } = opts;
       const hint = archiveDirHint(opts);
-      if (hint) console.error(hint);
+      if (hint) console.error(escapeRawControls(String(hint))); // 29he fire 772 (t336 F7): every print in this block is escaped
       const tombstones = collectTombstones({ projectRoot, home });
-      const r = restoreSession(sessionId, { archiveDir: resolveArchiveDir(estate, home), to: argAfter(args, '--to'), tombstones });
-      if (!r.ok) { console.error(`estate-restore: ${r.error}`); process.exitCode = 1; return; }
-      console.log(`[CoalWash] restored ${r.files.length} file(s) of session ${sessionId} to ${r.dir} — byte-exact originals; nothing written into the live CC tree${argAfter(args, '--to') ? ' beyond your --to choice' : ''}`);
-      for (const f of r.files) console.log(`  ${f.rel} (${f.bytes} bytes)`);
+      let toValue = argAfter(args, '--to');
+      if (args.includes('--to-file')) toValue = lineFromFile(argAfter(args, '--to-file'), null); // 653: the folder comes from a file the agent wrote
+      // 29gt fire 750: --generation N restores an earlier copy a re-archive kept; without it, the newest copy.
+      let generation = null;
+      if (args.includes('--generation')) {
+        const g = argAfter(args, '--generation');
+        if (!g || !/^[1-9][0-9]{0,5}$/.test(g)) { console.error(`estate-restore: --generation takes a whole number from 1 up\n${USAGE}`); process.exitCode = 1; return; }
+        generation = Number(g);
+      }
+      const r = restoreSession(sessionId, { archiveDir: resolveArchiveDir(estate, home), to: toValue, generation, tombstones });
+      if (!r.ok) {
+        console.error(`estate-restore: ${escapeRawControls(String(r.error))}`);
+        // 29gz fire 762 (lab O-4, F-1): a refused or incomplete restore names every file it did write, and where.
+        if (Array.isArray(r.files) && r.files.length) {
+          console.error(`estate-restore: ${r.files.length} file(s) were written to ${escapeRawControls(String(r.dir))} before it stopped:`);
+          for (const f of r.files) console.error(`  ${escapeRawControls(String(f.rel))} (${f.bytes} bytes)`);
+        }
+        process.exitCode = 1;
+        return;
+      }
+      const which = r.generation ? `generation ${r.generation} (an earlier copy, kept when a later archive of this session was not a superset of it)` : 'the newest archived copy';
+      console.log(`[CoalWash] restored ${which} of session ${escapeRawControls(String(sessionId))}: ${r.files.length} file(s) to ${escapeRawControls(String(r.dir))} — byte-exact copies of what was archived; nothing written into the live CC tree${toValue ? ' beyond your --to choice' : ''}`);
+      const others = (r.generations || []).filter((n) => n !== r.generation);
+      if (others.length) console.log(`  other copies kept: ${r.generation ? 'the newest (no --generation), ' : ''}generation ${others.join(', ')} — restore one with: cli.mjs estate-restore ${escapeRawControls(String(sessionId))} --generation <N>`);
+      else if (r.generation) console.log(`  other copies kept: the newest (restore it without --generation)`);
+      for (const f of r.files) console.log(`  ${escapeRawControls(String(f.rel))} (${f.bytes} bytes)`); // 29n F472-1: the archive manifest's path is data
       // #58 deletion-unaware time-travel restore: label recovered content that
       // overlaps an adjudicated/cut tombstone — advisory, the restore stands.
       if (Array.isArray(r.laterRemoved) && r.laterRemoved.length) {
-        const named = r.laterRemoved.slice(0, 2).map((h) => `"${h.anchor}"${h.date ? ` (${h.date})` : ''}`).join('; ');
+        const named = namedKeeps(r.laterRemoved); // 29n F472-1: the shared, escaped renderer (estate-search's line, byte for byte)
         console.log(`  ⚠ later-removed? this recovered session matches ${r.laterRemoved.length} gate-adjudicated keep(s): ${named} — VERIFY against the CURRENT live store before treating it as current fact; it may have been deliberately removed/changed (keeps.json${tombstones.hasDeathLog ? ' + the bin death-log' : ''}).`);
       }
     } catch (e) {
-      console.error(`estate-restore failed: ${e.message}`);
+      console.error(`estate-restore failed: ${escapeRawControls(String(e.message))}`);
       process.exitCode = 1;
     }
   } else if (cmd === 'dig-gauge') {
@@ -612,11 +875,15 @@ function main() {
     // own dedup flag only, and only on a CRUSHING+armed surface — a CLEAR dig
     // writes nothing); every other subcommand's gauge/read stays state-clean.
     const session = argAfter(args, '--session');
-    const paths = [];
-    for (let i = 1; i < args.length; i++) {
-      if (args[i] === '--json') continue;
-      if (args[i] === '--session') { i++; continue; } // skip the flag AND its value
-      paths.push(args[i]);
+    let paths = [];
+    if (args.includes('--from')) { // 653: the candidate paths come from a file the agent wrote, one per line, never from the shell line
+      try { paths = linesFromFile(argAfter(args, '--from')); } catch (e) { console.error(`dig-gauge: ${escapeRawControls(String(e.message))}`); process.exitCode = 1; return; }
+    } else {
+      for (let i = 1; i < args.length; i++) {
+        if (args[i] === '--json') continue;
+        if (args[i] === '--session') { i++; continue; } // skip the flag AND its value
+        paths.push(args[i]);
+      }
     }
     if (!paths.length) { console.error(USAGE); process.exitCode = 1; return; }
     try {
@@ -624,7 +891,11 @@ function main() {
       const projectRoot = findProjectRoot(process.cwd(), home);
       const thresholds = clampedRead(loadMergedConfig({ cwd: process.cwd(), home }), 'estate').digCrush;
       const verdict = digGauge(paths, thresholds);
-      const surface = verdict.band === 'CRUSHING' ? armDigGauge(home, projectRoot, session).surface : false;
+      const arm = verdict.band === 'CRUSHING' ? armDigGauge(home, projectRoot, session) : { surface: false };
+      const surface = arm.surface;
+      // lab F1 (b): an arm whose once-per-session mark was not saved says so; the offer can then show again this session.
+      if (arm.applied === false) console.error('[CoalWash] the once-per-session mark for this offer was NOT saved, so it may show again this session');
+      else if (arm.reconciled === false) console.error("[CoalWash] the once-per-session mark for this offer was saved; a state record beside it changed during the save and was kept unread; the next load keeps the record with the higher save counter (this save's on a tie) and drops the other record's changes"); // M3a, E1 t401 #2
       if (args.includes('--json')) {
         console.log(JSON.stringify({ ...verdict, surface, offer: surface ? digGaugeOffer(verdict) : null }, null, 1));
       } else {
@@ -632,7 +903,7 @@ function main() {
         if (surface) console.log(digGaugeOffer(verdict));
       }
     } catch (e) {
-      console.error(`dig-gauge failed: ${e.message}`);
+      console.error(`dig-gauge failed: ${escapeRawControls(String(e.message))}`);
       process.exitCode = 1;
     }
   } else {
