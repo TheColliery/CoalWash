@@ -165,7 +165,7 @@ Whichever candidate is found is where an edit takes effect; nothing is auto-move
 
 | Key | Default | What it does |
 |---|---|---|
-| `coalwashMode` | `auto` | The power switch: `auto` = session-start gauge + band nudges · `manual` = gauge silent, `/coalwash` only · `off` = never runs. (The self-update nudge has its own switch, `updateMode`, so `manual` silences the *gauge*, not the update check.) |
+| `coalwashMode` | `auto` | The power switch: `auto` = session-start gauge + band nudges · `manual` = gauge silent, `/coalwash` only · `off` = no run at all, by hand or ambient, and no hooks (the write guard included); `/coalwash:stats` is the one exception. (The self-update nudge has its own switch, `updateMode`, so `manual` silences the *gauge*, not the update check.) |
 | `quickVsFull` | `quick` | Default run tier: `quick` = free mechanical pass · `full` = paid semantic pass (always a separate consent) |
 | `scanEverything` | `false` | Bypass every SCAN-scope cut for the run: the always-loaded read budget (262144 B) is lifted so no always-loaded entry is skipped for budget and its certain fat is measured instead of counting as muscle by default (an entry whose read *fails* still contributes nothing — that path is unchanged), and the 200-path cap on the Stop hook's re-stat baseline is not applied. Widens what is **seen**, never what is deleted — keeps, the delete gates, `localOnly` and every consent gate are untouched. Costs more than a normal gauge; discloses itself on SessionStart while on. Can't be turned ON by a project config |
 | `localOnly` | `false` | Trade-secret mode: the SKILL contract runs Quick-only and skips the semantic tier — agent-honored, not a code-enforced transmission block; the flag itself can't be weakened by a project config |

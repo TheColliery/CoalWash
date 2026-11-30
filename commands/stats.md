@@ -2,7 +2,7 @@
 description: CoalWash stats — current band, certain-fat reading, both break-evens, Memory-BMI (informational), pending-ask state, and the last run's trace for this project
 ---
 
-Produce the CoalWash stats report for this project, in the user's language. Tables only, minimal prose. Read-only measurement — the ONE exception is named below, and it is always observed BEFORE it can happen.
+Produce the CoalWash stats report for this project, in the user's language. Tables only, minimal prose. Read-only measurement — the ONE exception is named below, and it is always observed BEFORE it can happen. Runs under `coalwashMode: "off"` too, its recovery included; under `off` the estate section reports and writes no marker.
 
 **First**, look at the transaction dir `[project]/.claude/coalwash/` directly (a plain listing) for a `journal.json` — a dangling prior run, and it must be OBSERVED here before the next step can resolve it. **Then** run the gauge — the one-shot CLI from the engine `scripts/lib/`: `node "[LIB]/cli.mjs" gauge --json` (discover + measure + verdict + break-even, PLUS a recovery preflight that writes ONLY if the journal you just checked was there — never hand-compose the lib calls) — plus the state file `~/.claude/projects/<slug>/coalwash/state.json`, and show:
 
