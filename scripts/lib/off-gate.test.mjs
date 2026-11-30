@@ -18,6 +18,8 @@ import { offRefusal, offRefusalLines, offRefusalPrint } from './off-gate.mjs';
 import { ccProjectSlug } from './class-b.mjs';
 import { removeTree } from './test-plan.mjs';
 
+delete process.env.CLAUDE_CONFIG_DIR; // hermetic: the real machine's CLAUDE_CONFIG_DIR must never leak into setGlobal (INSPECT 1025 F1)
+
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), 'cli.mjs');
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -115,7 +117,21 @@ test('an unreadable global file reads as "off" and the refusal says the file cou
     assert.strictEqual(r.off, true);
     assert.strictEqual(fs.readFileSync(f1, 'utf8'), 'original one');
     assert.strictEqual(r.source.unreadable, true);
-    assert.ok(r.lines.some((l) => l.includes('could not be read')), 'the unreadable line is present');
+    assert.strictEqual(r.source.reason, 'a directory', 'the loader carries its reason to the refusal (INSPECT 1025 F3)');
+    assert.ok(r.lines[0].includes('could not be read (a directory)'), 'the first line names why the file could not be read');
+    assert.ok(!r.lines.some((l) => l.includes('coalwashMode is "off"')), 'an unreadable file holds no "off" of its own, so none is claimed');
+  } finally { removeTree(home); removeTree(proj); }
+});
+
+test('a malformed global file reads as "off" and the refusal names the malformed JSON, not an "off" value (INSPECT 1025 F3)', () => {
+  const { home, proj } = sandbox();
+  try {
+    write(globalConfigPath(home), '{ "coalwashMode": "auto", ');
+    const r = offRefusal({ cwd: proj, home });
+    assert.strictEqual(r.off, true);
+    assert.deepStrictEqual(r.source, { tier: 'global', path: globalConfigPath(home), unreadable: true, reason: 'malformed JSON' });
+    assert.strictEqual(r.lines[0], `CoalWash is switched off: ${globalConfigPath(home)} could not be read (malformed JSON), so CoalWash uses its safest setting, "off", until that file is fixed.`);
+    assert.strictEqual(r.lines[2], 'To allow runs again, fix that file or remove it.');
   } finally { removeTree(home); removeTree(proj); }
 });
 
@@ -251,12 +267,22 @@ test('the refusal says what happened, which file, that nothing changed, what to 
   assert.deepStrictEqual(lines, [
     'CoalWash is switched off: coalwashMode is "off", from /u/.claude/.coalwash.json.',
     'Nothing was changed.',
-    'To allow runs by hand with no ambient nudges, set coalwashMode to "manual" in that file; set it to "auto" to turn everything back on.',
+    'To allow runs again, set coalwashMode in that file to "manual" (runs by hand only) or "auto" (runs by hand and ambient nudges); a quieter value in your other CoalWash config file still applies.',
     '/coalwash:stats still works.',
   ]);
-  const unreadable = offRefusalLines({ tier: 'global', path: '/u/x.json', unreadable: true });
-  assert.strictEqual(unreadable[1], 'That file could not be read, so CoalWash uses its safest setting until the file is fixed.');
-  assert.strictEqual(unreadable.length, 5);
+  assert.ok(!lines.some((l) => l.includes('everything back on')), 'no promise the other tier may break (safer-value-wins)');
+});
+
+test('an unreadable file gets its own refusal: why it could not be read, that nothing changed, fix or remove it, stats still works', () => {
+  assert.deepStrictEqual(offRefusalLines({ tier: 'global', path: '/u/x.json', unreadable: true, reason: 'not a JSON object' }), [
+    'CoalWash is switched off: /u/x.json could not be read (not a JSON object), so CoalWash uses its safest setting, "off", until that file is fixed.',
+    'Nothing was changed.',
+    'To allow runs again, fix that file or remove it.',
+    '/coalwash:stats still works.',
+  ]);
+  assert.strictEqual(offRefusalLines({ tier: 'global', path: '/u/x.json', unreadable: true })[0],
+    'CoalWash is switched off: /u/x.json could not be read (unreadable), so CoalWash uses its safest setting, "off", until that file is fixed.',
+    'no reason carried: the loader\'s own generic word');
 });
 
 test('the printed refusal escapes a control character in the path and carries no raw newline inside a line', () => {

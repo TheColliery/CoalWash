@@ -15,15 +15,25 @@ import { clampedRead } from './config-schema.mjs';
 import { escapeRawControls } from './receipt.mjs';
 
 // The refusal, one sentence per line, for a person: what happened (and which file says so), that nothing changed, what to
-// do next, and that stats still works. Technical terms verbatim.
+// do next, and that stats still works. Technical terms verbatim. An unreadable file holds no "off" of its own (the loader
+// reads it as the safest setting), so it gets its own lines, with the loader's reason; and "auto" in one file never promises
+// "everything back on", because a quieter value in the other tier still applies (safer-value-wins, INSPECT 1025 F3).
 export function offRefusalLines(source) {
   const where = source && source.path ? source.path : 'your CoalWash config';
-  const lines = [`CoalWash is switched off: coalwashMode is "off", from ${where}.`];
-  if (source && source.unreadable) lines.push('That file could not be read, so CoalWash uses its safest setting until the file is fixed.');
-  lines.push('Nothing was changed.');
-  lines.push('To allow runs by hand with no ambient nudges, set coalwashMode to "manual" in that file; set it to "auto" to turn everything back on.');
-  lines.push('/coalwash:stats still works.');
-  return lines;
+  if (source && source.unreadable) {
+    return [
+      `CoalWash is switched off: ${where} could not be read (${source.reason || 'unreadable'}), so CoalWash uses its safest setting, "off", until that file is fixed.`,
+      'Nothing was changed.',
+      'To allow runs again, fix that file or remove it.',
+      '/coalwash:stats still works.',
+    ];
+  }
+  return [
+    `CoalWash is switched off: coalwashMode is "off", from ${where}.`,
+    'Nothing was changed.',
+    'To allow runs again, set coalwashMode in that file to "manual" (runs by hand only) or "auto" (runs by hand and ambient nudges); a quieter value in your other CoalWash config file still applies.',
+    '/coalwash:stats still works.',
+  ];
 }
 
 // The CLI shape: one `[CoalWash] ` line per sentence, each escaped (the path is read from disk, so a control character in it

@@ -9,8 +9,9 @@
   // skips the force and asks the Full-tier consent until a Full pass has
   // removed something this episode, then speaks an advisory, never a wash ·
   // every cut snapshot-backed and revertible.
-  // manual = gauge silent, you run /coalwash yourself; off = nothing runs, by
-  // hand or ambient, the write guard included; /coalwash:stats still works.
+  // manual = gauge silent, you run /coalwash yourself; off = no wash, archive or
+  // RE-TIER run, by hand or ambient, and no hooks (the write guard included); /coalwash:stats,
+  // the restores and the read-only commands still work.
   "coalwashMode": "auto",
 
   // Language for prompts and nudges. auto = follow the conversation's language;

@@ -1363,7 +1363,7 @@ export function loadMergedConfigReport({ cwd = process.cwd(), home = os.homedir(
 // safest setting) or from the project file; the global is named first because a project value can never loosen it.
 function offModeSource({ g, gPath, p, pPath, cfg }) {
   if (clampedRead(cfg, 'coalwashMode') !== 'off') return null;
-  if (g.unreadable) return { tier: 'global', path: gPath, unreadable: true };
+  if (g.unreadable) return { tier: 'global', path: gPath, unreadable: true, reason: g.reason || 'unreadable' };
   const isOff = (v) => typeof v === 'string' && v.toLowerCase() === 'off';
   if (isOff(g.data.coalwashMode)) return { tier: 'global', path: gPath };
   return { tier: 'project', path: pPath };

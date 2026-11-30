@@ -6,7 +6,7 @@ All notable changes to CoalWash are documented here. Format: [Keep a Changelog](
 
 Setting coalwashMode to off now also stops a manual run
 
-### Changed
+### Fixed
 
 - A user who set `coalwashMode: "off"` and still ran `/coalwash` by hand: that run now refuses and changes nothing. The refusal names the config file that says `off` and how to allow runs again: set `coalwashMode` to `"manual"` (or `"auto"`) in that file. `/coalwash:stats` still works under `off`, its recovery included. Tested by `scripts/lib/off-gate.test.mjs`.
 
