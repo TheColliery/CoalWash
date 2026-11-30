@@ -2,13 +2,13 @@
 
 All notable changes to CoalWash are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/) (the version lives in `.claude-plugin/plugin.json`).
 
-## [Unreleased]
+## [1.19.13] - 2026-12-01
 
 Setting coalwashMode to off now also stops a manual run
 
 ### Fixed
 
-- A user who set `coalwashMode: "off"` and still ran `/coalwash` by hand: that run now refuses and changes nothing. The refusal names the config file that says `off` and how to allow runs again: set `coalwashMode` to `"manual"` (or `"auto"`) in that file. `/coalwash:stats` still works under `off`, its recovery included. Tested by `scripts/lib/off-gate.test.mjs`.
+- A user who set `coalwashMode: "off"` and still ran `/coalwash` by hand: that run now refuses and changes nothing. The refusal names the config file behind `off` and how to allow runs again: set `coalwashMode` to `"manual"` (or `"auto"`) in that file, or, where that file could not be read, fix or remove it. `/coalwash:stats` still works under `off`, its recovery included. Tested by `scripts/lib/off-gate.test.mjs`.
 
 ## [1.19.12] - 2026-11-27
 
