@@ -49,12 +49,12 @@ jobs:
         # CoalWash is the one repo on the ASSEMBLY-LINE model (see ASSEMBLY-LINE.md) —
         # class-a/class-b are SUPPLIER branches, main is the line. Two tiers of check:
         #   supplier branch = a PART check   -> 3 OS x node 22, tests only
-        #   main            = the LINE check -> 3 OS x node 22+24, verify + tests
+        #   main            = the LINE check -> 3 OS x node 22+24+26, verify + tests
         # WHY, from a real incident (2026-07-25): 91 Windows failures landed on main in one
         # push and the cause had to be reverse-engineered from logs. Checked at the branch,
         # those failures attach to ONE part. Keeping main's CI clean is what makes a red
         # main traceable at all.
-        node: ${{ github.ref == 'refs/heads/main' && fromJSON('[22, 24]') || fromJSON('[22]') }}  # supported LTS only (24 Active, 22 Maintenance); 18/20 are EOL — bump as the Node LTS schedule moves
+        node: ${{ github.ref == 'refs/heads/main' && fromJSON('[22, 24, 26]') || fromJSON('[22]') }}  # supported LTS only (26 Active, 24 and 22 Maintenance); 18/20 are EOL — bump as the Node LTS schedule moves
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15 # testing.md: every run has a finite clock; CWK-154 (2), sized from this room's REST-measured runs (n=60, median 0.47, max 2.28 min)
     steps:

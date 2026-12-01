@@ -52,6 +52,7 @@
 // returned result object), NOT a Phoenix hook — but it still never throws
 // across the API boundary; every path returns { ok, ... }.
 import { escapeRawControls } from './receipt.mjs';
+import { offRefusal } from './off-gate.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -1132,6 +1133,10 @@ export function applyPlan(plan, opts = {}) {
     // is IGNORED; a forged one is then caught below because its declared roots will
     // not sit inside the real trusted set (the fail-closed the containment gate gives).
     const projectRoot = opts.projectRoot || projectRootFor(opts.cwd || process.cwd(), home, { platform: opts.platform });
+    // T-29TC-1 (BB-643): `coalwashMode: off` stops a manual run too. Asked before the lock, the journal and the snapshot, so a
+    // refused run touches nothing; the config is read for the project this plan acts on (off-gate.mjs).
+    const off = offRefusal({ cwd: projectRoot, home, platform: opts.platform });
+    if (off) return off;
     // THE ANCHOR GATE (see trustedRootsForAnchor above): the home-swallow guard,
     // the config-territory guard, and the trusted-root derivation — the SAME three
     // recoverDangling runs, from the same primitive, so they cannot drift apart.

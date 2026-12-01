@@ -18,7 +18,7 @@
 // fidelity benchmark before they earn a user-facing knob (no consumer-less keys).
 
 export const CONFIG_SCHEMA = [
-  { key: 'coalwashMode', type: 'enum', values: ['auto', 'manual', 'off'], def: 'auto', help: 'Master switch: auto = session-start gauge + band nudges; manual = /coalwash only (gauge silent); off = fully silent' },
+  { key: 'coalwashMode', type: 'enum', values: ['auto', 'manual', 'off'], def: 'auto', help: 'Master switch: auto = session-start gauge + band nudges; manual = /coalwash only (gauge silent); off = no wash, archive or RE-TIER run, by hand or ambient, and no hooks (the write guard included); /coalwash:stats, the restores and the read-only commands still work' },
   { key: 'language', type: 'enum', values: ['auto', 'th', 'en', 'ja', 'zh', 'es'], def: 'auto', help: 'Language override for prompts and nudges (auto, th, en, ja, zh, es)' },
   { key: 'fullPercent', type: 'number', min: 1, max: 50, def: 6, help: 'RETIRED as a band input by task #4 (2026-08-03) — read-tolerated and ignored; the wall it once fed no longer depends on a floor. Kept in the schema only so an existing config value degrades quietly rather than failing validation (default: 6)' },
   // TASK #4 (2026-08-03): fullPercent and fatMultiple are RETIRED as band

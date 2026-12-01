@@ -99,6 +99,7 @@ import {
 } from './estate-archive.mjs';
 import { escapeRawControls } from './receipt.mjs'; // 29n F472-1: the printed-line escape for every bin- or archive-derived string
 import { retierScan, retierScanLines, runRetier, runRetierReport } from './retier.mjs';
+import { offRefusal, offRefusalPrint } from './off-gate.mjs';
 
 // RECOVERY-FREE measurement — the same gauge composition with the write-capable
 // preflight left out. READ-ONLY: it discovers, measures, and judges; it stamps
@@ -715,7 +716,9 @@ function main() {
       // tiny side-channel is read or written; estate.mjs itself never touches disk for it.
       const priorKeyResolved = readEstateKeyResolvedState(home);
       const r = estateReport({ projectRoot, home, priorKeyResolved });
-      writeEstateKeyResolvedState(r.horizon.keyResolvedNow, home);
+      // T-29TC-3 (BB-643): /coalwash:stats runs this report and stays allowed under `coalwashMode: off`, so under `off` it
+      // reports and skips its one write (the key-resolved marker); it never refuses, or stats would lose its estate section.
+      if (!offRefusal({ cwd: process.cwd(), home })) writeEstateKeyResolvedState(r.horizon.keyResolvedNow, home);
       // 29gx fire 756: the generation-bound refusals this project's estate runs recorded (for /coalwash:stats STATE).
       const archiveDir = resolveArchiveDir(clampedRead(loadMergedConfig({ cwd: process.cwd(), home }), 'estate'), home);
       r.generationRefusals = readGenerationRefusals(archiveDir, ccProjectSlug(projectRoot));
@@ -888,6 +891,9 @@ function main() {
     if (!paths.length) { console.error(USAGE); process.exitCode = 1; return; }
     try {
       const home = os.homedir();
+      // T-29TC-1 (BB-643): under `coalwashMode: off` the tollgate refuses before its once-per-session mark is written.
+      const off = offRefusal({ cwd: process.cwd(), home });
+      if (off) { console.error(offRefusalPrint(off)); process.exitCode = 1; return; }
       const projectRoot = findProjectRoot(process.cwd(), home);
       const thresholds = clampedRead(loadMergedConfig({ cwd: process.cwd(), home }), 'estate').digCrush;
       const verdict = digGauge(paths, thresholds);

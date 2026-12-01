@@ -27,7 +27,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { parseJsonc } from './jsonc.mjs';
-import { CONFIG_SCHEMA, validateValue } from './config-schema.mjs';
+import { CONFIG_SCHEMA, validateValue, clampedRead } from './config-schema.mjs';
 
 // The ONE dir CoalWash writes to. Must agree with claudeBaseDirs() below or the dir
 // the code actually writes to ends up outside the guarded set — which is exactly what
@@ -1352,7 +1352,21 @@ export function loadMergedConfigReport({ cwd = process.cwd(), home = os.homedir(
     if (pEstate.compressAfterDays !== undefined) dropped('estate.compressAfterDays', pEstate.compressAfterDays, eEstate.compressAfterDays);
     if (pEstate.maxGenerations !== undefined) dropped('estate.maxGenerations', pEstate.maxGenerations, eEstate.maxGenerations);
   }
-  return { cfg, unreadable, ignored };
+  // The ordinary case keeps the report's exact shape (UMB-174's silence test pins it): `modeSource` is added only under "off".
+  const modeSource = offModeSource({ g, gPath, p, pPath, cfg });
+  return modeSource ? { cfg, unreadable, ignored, modeSource } : { cfg, unreadable, ignored };
+}
+
+// T-29TC-1 (BB-643): which file of the cascade made the effective coalwashMode "off", so a refusal can name it. Read from the
+// SAME two bounded reads the merge made, never a second read. null when the effective mode is not "off". The schema default is
+// "auto", so an effective "off" came from the global file (its value, or the file being unreadable, which the merge reads as the
+// safest setting) or from the project file; the global is named first because a project value can never loosen it.
+function offModeSource({ g, gPath, p, pPath, cfg }) {
+  if (clampedRead(cfg, 'coalwashMode') !== 'off') return null;
+  if (g.unreadable) return { tier: 'global', path: gPath, unreadable: true, reason: g.reason || 'unreadable' };
+  const isOff = (v) => typeof v === 'string' && v.toLowerCase() === 'off';
+  if (isOff(g.data.coalwashMode)) return { tier: 'global', path: gPath };
+  return { tier: 'project', path: pPath };
 }
 
 export function loadMergedConfig(opts = {}) {

@@ -937,7 +937,7 @@ test('RED-FIRST/required-foldOnMiss: the throw survives a RE-EXPORT HOP — an i
 
 test('RED-FIRST/required-foldOnMiss: the throw survives require(esm) from CJS — empirical\'s finding that the conductor (hooks/, CJS) is a real, unflagged reach path', (t) => {
   // CAPABILITY PROBE, never assumed: require(esm) is unflagged on Node
-  // 20.19/22.12/23.0+; the CI matrix is [22, 24] and both should carry it, but a
+  // 20.19/22.12/23.0+; main's CI matrix is [22, 24, 26] and all should carry it, but a
   // capability this version-sensitive is proven, not read off a changelog.
   // Both probe scripts require config-load.mjs by ABSOLUTE path, so they live in
   // the OS tmpdir — nothing forces them into the repo tree (the hop test above is
