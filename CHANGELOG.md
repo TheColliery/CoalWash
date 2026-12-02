@@ -15,7 +15,7 @@ A safety setting CoalWash does not recognize now reads as its safest value and i
 
 ### Changed
 
-- A padded or differently cased word in your OWN global config now takes effect where the default used to hold: surrounding whitespace was not tolerated before, so `writeGuard: " off"` read `on` and now reads `off` (the write guard is off), and `updateMode: " auto"` read `ask` and now reads `auto`. Check a global config written by hand for such a value. A project config can still only quieten these keys.
+- A padded word in your OWN global config now takes effect where the default used to hold: surrounding whitespace was not tolerated before, so `writeGuard: " off"` read `on` and now reads `off` (the write guard is off), and `updateMode: " auto"` read `ask` and now reads `auto`. Check a global config written by hand for such a value. A project config can still only quieten these keys.
 - A value read as its safest value because it was not recognized is now named, with its file: in `config-status`, in the SessionStart notice (also when the result is `off`, which stayed silent before except for an unreadable global config), and in the `off` refusal, which no longer claims the file holds `off`. The value is shown escaped and cut to a bounded length.
 - A project config that cannot be read now stops the skill in that project (every safety key reads safest, so `coalwashMode` reads `off`) instead of being skipped; the SessionStart notice names the file.
 
