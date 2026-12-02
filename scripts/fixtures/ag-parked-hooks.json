@@ -1,0 +1,52 @@
+{
+  "coalwash": {
+    "PostToolUse": [
+      {
+        "matcher": "invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 60
+          }
+        ]
+      },
+      {
+        "matcher": "replace_file_content|edit_file|write_to_file|write_file|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "replace_file_content|edit_file|write_to_file|write_file|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node",
+        "timeout": 60
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node",
+        "timeout": 60
+      }
+    ]
+  }
+}

@@ -190,6 +190,14 @@ const KINDS = [
     },
   },
   {
+    // ORDER 1037 item 4: a byte copy of a hook file kept as TEST DATA under scripts/fixtures/ (ag-hooks.test.mjs's parked AG file).
+    // No platform loads it from there, but its roots are read the hook-manifest way all the same, so a fixture can never hide a
+    // wiring from the closure below.
+    name: 'test-fixture',
+    matches: (rel) => /^scripts\/fixtures\/[^/]+\.json$/.test(rel),
+    roots: (text) => KINDS.find((k) => k.name === 'hook-manifest').roots(text),
+  },
+  {
     name: 'workflow',
     matches: (rel) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(rel),
     // a runner executes these with NO human present, against an untrusted
