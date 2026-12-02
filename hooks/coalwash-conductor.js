@@ -483,7 +483,9 @@ async function handleStop(input, opts = {}) {
   // coalwashMode:off = the skill's whole power switch — and the ONLY stop
   // (0m: force itself has no off switch; a legacy forceMode key in a config
   // is read-tolerated and ignored, see config-schema.mjs RETIRED_KEYS).
-  if (clampedRead(cfg, 'coalwashMode') === 'off') return; // fully silent
+  // T-31A-CR1: Stop acts only under "auto". "manual" means /coalwash only, so no automatic-Quick directive reaches Stop: not a
+  // crossing armed earlier under "auto", and not a fresh one the re-gauge below would arm (SessionStart gauges only under "auto").
+  if (clampedRead(cfg, 'coalwashMode') !== 'auto') return; // fully silent
   const managedPaths = clampedRead(cfg, 'managedPaths');
 
   const home = os.homedir();

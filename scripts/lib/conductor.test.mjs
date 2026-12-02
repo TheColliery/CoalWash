@@ -2206,3 +2206,52 @@ for (const [what, value] of [['null', null], ['an empty string', ''], ['false', 
     } finally { clean(home, proj); }
   });
 }
+
+// T-31A-CR1 (ORDER 1037, item 3; prebuild-1036 R5): coalwashMode "manual" means /coalwash only, so NO automatic-Quick directive
+// reaches Stop: not a crossing armed earlier under "auto", and not a FRESH crossing the Stop re-gauge would arm. Stop returns
+// unless the mode is "auto" (SessionStart already gauges only under "auto"). Each silence is paired with a liveness control on
+// the SAME fixture under "auto", so the silence is the mode, never a dead hook.
+test('T-31A-CR1: a crossing armed under auto, then a Stop under manual -> no directive, and the crossing is left as it was', () => {
+  const { home, proj } = sandbox();
+  try {
+    quietProject(home, proj);
+    seedState(home, proj, {
+      lastCrossing: { band: 'OBESE', at: Date.now(), consumed: false },
+      lastVerdict: { band: 'OBESE', reason: 'bmi', economical: false, fatTokens: 1234, at: Date.now() },
+    });
+    writeGlobalCfg(home, { updateMode: 'off', coalwashMode: 'manual' });
+    const r = run(proj, home, { hook_event_name: 'Stop' });
+    assertGraceful(r);
+    assert.strictEqual(r.stdout, '', `manual: no automatic directive on Stop; got: ${JSON.stringify(r.stdout)}`);
+    assert.strictEqual(readProjState(home, proj).lastCrossing.consumed, false, 'manual: the pending crossing is not consumed either');
+    writeGlobalCfg(home, { updateMode: 'off' });
+    const live = run(proj, home, { hook_event_name: 'Stop' });
+    assertGraceful(live);
+    assert.ok(parseBlock(live.stdout).includes('memory crossed the OBESE ceiling'), `liveness control: the same crossing under auto is delivered; got: ${live.stdout}`);
+  } finally { clean(home, proj); }
+});
+
+test('T-31A-CR1: under manual, a cached path set plus a growth delta arms NO fresh crossing at Stop and gives no directive', () => {
+  const { home, proj } = sandbox();
+  try {
+    const mem = seedClassB(home, proj, { claudeMdBytes: 100, indexBytes: 60 });
+    seedBigRecall(mem);
+    const claudeMd = path.join(proj, 'CLAUDE.md');
+    const memIndex = path.join(mem, 'MEMORY.md');
+    seedState(home, proj, {
+      lastVerdict: { band: 'LEAN', reason: 'fat', economical: false, fatTokens: 0, overCeiling: false, alwaysLoadedPaths: [claudeMd, memIndex], alwaysLoadedBytes: 160, at: Date.now() },
+    });
+    fs.writeFileSync(claudeMd, fatText(70), 'utf8'); // the WARP-HOLE spike: far past REGAUGE_DELTA_TOKENS, real duplicate fat
+    writeGlobalCfg(home, { updateMode: 'off', coalwashMode: 'manual' });
+    const r = run(proj, home, { hook_event_name: 'Stop' });
+    assertGraceful(r);
+    assert.strictEqual(r.stdout, '', `manual: the Stop re-gauge starts no new crossing; got: ${JSON.stringify(r.stdout)}`);
+    const st = readProjState(home, proj);
+    assert.ok(!st.lastCrossing, `manual: no crossing armed; got: ${JSON.stringify(st.lastCrossing)}`);
+    assert.strictEqual(st.lastVerdict.band, 'LEAN', 'manual: the cached verdict is not re-gauged either');
+    writeGlobalCfg(home, { updateMode: 'off' });
+    const live = run(proj, home, { hook_event_name: 'Stop' });
+    assertGraceful(live);
+    assert.ok(parseBlock(live.stdout).includes('memory crossed the OBESE ceiling'), `liveness control: the same spike under auto arms and delivers; got: ${live.stdout}`);
+  } finally { clean(home, proj); }
+});
