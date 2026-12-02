@@ -26,8 +26,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { RUN_TIMEOUT_MS } from './lib/test-plan.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+// T-31A-Ci-1 (coding-style §Error Handling 6): each suite run is waited on with a deadline set here, above test.mjs's own
+// whole-run deadline (test-plan.mjs) so the suite ends itself first; a run killed at it is a failure, never a test result.
+const SUITE_DEADLINE_MARGIN = 1.1;
+const SUITE_RUN_DEADLINE_MS = Math.ceil(RUN_TIMEOUT_MS * SUITE_DEADLINE_MARGIN);
 
 function parseArgs(argv) {
   const out = { runs: 5, contention: 0, help: false };
@@ -167,7 +173,8 @@ async function main() {
   try {
     for (let i = 1; i <= args.runs; i++) {
       const t0 = Date.now();
-      const r = spawnSync(process.execPath, [path.join(repo, 'scripts', 'test.mjs')], { cwd: repo, encoding: 'utf8' });
+      const r = spawnSync(process.execPath, [path.join(repo, 'scripts', 'test.mjs')], { cwd: repo, encoding: 'utf8', timeout: SUITE_RUN_DEADLINE_MS, killSignal: 'SIGKILL' });
+      const killed = r.error && r.error.code === 'ETIMEDOUT' ? `killed at the ${SUITE_RUN_DEADLINE_MS} ms deadline -- no test result` : null;
       const elapsedMs = Date.now() - t0; // reported as INFORMATION only, never asserted on
       const combined = (r.stdout || '') + (r.stderr || '');
       const logPath = path.join(logDir, `run-${String(i).padStart(String(args.runs).length, '0')}.log`);
@@ -176,14 +183,14 @@ async function main() {
       const { shape, failNames } = summarize(combined);
       if (baselineTests === null && Number.isFinite(shape.tests)) baselineTests = shape.tests;
       const collapse = collapsedNote(shape, baselineTests);
-      const gateFailed = r.status !== 0 || (shape.fail ?? 1) !== 0 || collapse !== null;
-      results.push({ run: i, gateFailed, shape, failNames, collapse, logPath, elapsedMs, status: r.status });
+      const gateFailed = killed !== null || r.status !== 0 || (shape.fail ?? 1) !== 0 || collapse !== null;
+      results.push({ run: i, gateFailed, shape, failNames, collapse, killed, logPath, elapsedMs, status: r.status });
 
-      console.log(`[batch] run ${i}/${args.runs}: ${shapeLine(shape)} (${(elapsedMs / 1000).toFixed(1)}s, exit ${r.status}) -> ${logPath}`);
+      console.log(`[batch] run ${i}/${args.runs}: ${killed || shapeLine(shape)} (${(elapsedMs / 1000).toFixed(1)}s, exit ${r.status}) -> ${logPath}`);
       if (collapse) console.log(`[batch]   ${collapse}`); // printed regardless of gateFailed -- a collapsed denominator is its own signal
       if (gateFailed) {
         for (const name of failNames) console.log(`[batch]   ✖ ${name}`);
-        if (failNames.length === 0 && !collapse) console.log('[batch]   (gate exited non-zero but no ✖ line matched -- read the log directly)');
+        if (failNames.length === 0 && !collapse && !killed) console.log('[batch]   (gate exited non-zero but no ✖ line matched -- read the log directly)');
       }
     }
   } finally {
@@ -200,6 +207,7 @@ async function main() {
   console.log(`[batch] ${results.length} runs, ${clean} clean, ${dirty.length} with failures. Logs: ${logDir}`);
   for (const r of dirty) {
     const parts = [];
+    if (r.killed) parts.push(r.killed);
     if (r.collapse) parts.push(r.collapse);
     if (r.failNames.length) parts.push(...r.failNames);
     if (parts.length === 0) parts.push('(unnamed -- read ' + r.logPath + ')');

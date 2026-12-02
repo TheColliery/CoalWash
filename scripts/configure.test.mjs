@@ -784,3 +784,38 @@ for (const scope of ['project', 'global']) {
     assert.strictEqual(fs.statSync(cfg).mode & 0o777, mode, 'its mode is kept');
   });
 }
+
+// T-31A-Cv-1 (ORDER 1037, item 2 (v); node/runtime.md §5, testing.md's interrupted-write MUST): the GLOBAL config is written
+// through a temp and a rename at the real file (a dotfile manager's link is still honoured), never in place. A preload makes
+// the write of the new config body land HALF its bytes and then throw EIO, wherever it is written (a path or a temp's fd):
+// in place, that tears the user's config; through a temp, the config keeps every byte it had and no temp is left beside it.
+test('T-31A-Cv-1: an interrupted GLOBAL config write leaves the config byte-identical and no temp beside it', (t) => {
+  const sb = sandbox(t);
+  const cfg = path.join(sb.home, '.claude', '.coalwash.json');
+  const original = JSON.stringify({ language: 'en', updateCheckDays: 9 }, null, 2) + '\n';
+  fs.writeFileSync(cfg, original);
+  const preload = path.join(sb.root, 'tear.mjs');
+  fs.writeFileSync(preload, [
+    "import fs from 'node:fs';",
+    'const orig = fs.writeFileSync;',
+    'fs.writeFileSync = function (target, data, ...rest) {',
+    "  if (typeof data === 'string' && data.includes('\"language\": \"th\"')) {",
+    '    orig.call(fs, target, data.slice(0, Math.floor(data.length / 2)), ...rest);',
+    "    const e = new Error('injected EIO mid-write'); e.code = 'EIO'; throw e;",
+    '  }',
+    '  return orig.call(fs, target, data, ...rest);',
+    '};',
+    '',
+  ].join('\n'), 'utf8');
+  const r = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, CONFIGURE, '--global', '--language', 'th'], {
+    cwd: sb.proj,
+    encoding: 'utf8',
+    env: { ...process.env, HOME: sb.home, USERPROFILE: sb.home, TEMP: sb.root, TMP: sb.root, TMPDIR: sb.root, CLAUDE_CONFIG_DIR: '' },
+    timeout: 20000,
+  });
+  assert.ok(!(r.error && r.error.code === 'ETIMEDOUT'), 'configure.mjs did not finish within 20000 ms');
+  assert.notStrictEqual(r.status, 0, `a failed write is reported, never a success\n${r.stdout}${r.stderr}`);
+  assert.strictEqual(fs.readFileSync(cfg, 'utf8'), original, 'the global config keeps every byte it had: never torn in place');
+  const left = fs.readdirSync(path.dirname(cfg)).filter((n) => n.startsWith('.coalwash.json') && n !== '.coalwash.json');
+  assert.deepStrictEqual(left, [], 'no temp is left beside the config');
+});

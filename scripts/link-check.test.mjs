@@ -455,3 +455,24 @@ test('a line with more code spans than the placeholder range holds is a named fi
     assert.ok(r.findings.some((f) => f.file === 'doc.md' && /code spans/.test(f.msg)), 'the document is named: ' + JSON.stringify(r.findings.slice(0, 2).map((f) => f.msg)));
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+// T-31A-Cii-1 (ORDER 1037, item 2 (ii); node/runtime.md §1, the exemplar verify.test.mjs): link-check.mjs is a GATE, so its one
+// local lib is loaded inside main, never at link time. The entry copied ALONE into an empty tree (its lib missing) must still
+// print a named FAIL line and its summary line, exit non-zero, and show no ERR_MODULE_NOT_FOUND and no stack frame.
+test('T-31A-Cii-1: link-check.mjs with its git-env lib missing prints a named FAIL line and its summary, never a link-time stack', (t) => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cw-linkcheck-alone-')));
+  t.after(() => removeTree(root));
+  const dest = path.join(root, 'scripts', 'link-check.mjs');
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.copyFileSync(ENGINE, dest);
+  fs.writeFileSync(path.join(root, 'A.md'), '# Alpha\n');
+  const r = spawnSync(process.execPath, [dest, 'A.md'], { cwd: root, encoding: 'utf8', timeout: 30000, killSignal: 'SIGKILL' });
+  assert.ok(!(r.error && r.error.code === 'ETIMEDOUT'), 'link-check.mjs did not finish within 30000 ms and was killed');
+  const stdout = r.stdout ?? '';
+  const stderr = r.stderr ?? '';
+  assert.notStrictEqual(r.status, 0, `fail LOUD: its lib is missing\n${stdout}${stderr}`);
+  assert.doesNotMatch(stderr, /ERR_MODULE_NOT_FOUND/, `the gate must not die on its own imports\n${stderr}`);
+  assert.doesNotMatch(stderr, /^\s+at /m, `a raw stack trace is the banned failure mode\n${stderr}`);
+  assert.match(stdout, /^FAIL .*git-env\.mjs/m, `the missing lib is named on a FAIL line\n${stdout}`);
+  assert.match(stdout, /^link-check: /m, `the summary line still prints\n${stdout}`);
+});

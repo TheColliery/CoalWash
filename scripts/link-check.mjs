@@ -85,7 +85,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { gitEnv } from './lib/git-env.mjs';
+// T-31A-Cii-1 (node/runtime.md §1): this is a GATE, so its one local lib (./lib/git-env.mjs) is imported inside main, never at
+// link time: a missing lib is a named FAIL line and the summary still prints, never ERR_MODULE_NOT_FOUND and a stack.
 
 // CWK2-062 C (N167-2): a git spawn needs a finite clock (testing.md; coding-style §Error Handling 6). A timed-out
 // ls-files reaches the FAIL branch below, never the 'git not found' line, which is ENOENT only.
@@ -490,7 +491,7 @@ export function checkLinks({ root, files, tracked, expansionMax = LINK_RUN_EXPAN
   return { findings, checked, external, files: files.length, expansion: { max: expansionMax, spent: expansionMax - budget.left } };
 }
 
-function main(argv) {
+async function main(argv) {
   const root = process.cwd();
   const files = argv.map((f) => path.relative(root, path.resolve(root, f)).split(path.sep).join('/'));
   if (!files.length) {
@@ -499,9 +500,19 @@ function main(argv) {
     return;
   }
   let tracked = null;
-  // CWK-133: no ambient GIT_* reaches this spawn. No ceiling: `root` is wherever the contributor stands, which may
-  // be a subdirectory of the repository git has to find (scripts/lib/git-env.mjs, the `ceilingDir` paragraph).
-  const ls = spawnSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: gitEnv(), timeout: GIT_SPAWN_TIMEOUT_MS });
+  let ls;
+  try {
+    // A literal specifier (verify.mjs's form), so the git-spawn census reads where gitEnv comes from; bound once, never reassigned.
+    const { gitEnv } = await import('./lib/git-env.mjs');
+    // CWK-133: no ambient GIT_* reaches this spawn. No ceiling: `root` is wherever the contributor stands, which may
+    // be a subdirectory of the repository git has to find (scripts/lib/git-env.mjs, the `ceilingDir` paragraph).
+    ls = spawnSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: gitEnv(), timeout: GIT_SPAWN_TIMEOUT_MS });
+  } catch (e) {
+    console.log(`FAIL scripts/lib/git-env.mjs: cannot be loaded (${e && e.code ? e.code : 'error'}) — restore it from git; no file was checked without it`);
+    console.log(`link-check: 1 finding(s) across ${files.length} file(s) — 0 internal link(s) checked, 0 external skipped`);
+    process.exitCode = 1;
+    return;
+  }
   if (ls.error && ls.error.code === 'ENOENT') {
     console.log('  --   git not found: targets are checked for existence only, not for being tracked');
   } else if (ls.error || ls.status !== 0) {
@@ -531,4 +542,10 @@ function isEntryPoint() {
     return false;
   }
 }
-if (isEntryPoint()) main(process.argv.slice(2));
+// node/runtime.md §7: main is async, so its rejection is caught here and named, never a crash with a stack.
+if (isEntryPoint()) {
+  main(process.argv.slice(2)).catch((e) => {
+    console.log(`FAIL link-check: crashed (${e && e.message ? escapeControls(String(e.message)) : 'error'})`);
+    process.exitCode = 1;
+  });
+}

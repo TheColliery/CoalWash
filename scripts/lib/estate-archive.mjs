@@ -66,7 +66,7 @@ import { claudeBaseDir, repoReadOutcome, MAX_DOC_BYTES } from './config-load.mjs
 import { appendOwnLog } from './repo-fs.mjs';
 import { ccProjectSlug, physicalOrNull, containedIn, physicalForCreate, detectPlatform, UNKNOWN_PLATFORM_FLAG, isCloudPlaceholder, heldPath } from './class-b.mjs';
 import { acquireLock, globalLockPath, writeDurable, fsyncDirBestEffort, lockLostHead, lockLeftNote, withLockLeft, LOCK_STALE_MS } from './apply.mjs';
-import { ownSandboxDir, fileModeOr600 } from './repo-fs.mjs';
+import { ownSandboxDir, fileModeOr600, replaceFile } from './repo-fs.mjs';
 import { buildPrefixIndex, hasNeedle, PREFIX_K, INDEX_MIN_NEEDLES } from './text-index.mjs';
 // #58 tombstone registry: keeps.json anchors (the adjudicated spans) + the bin
 // death-log (destroyed cuts). Function-declaration imports used only at CALL
@@ -193,12 +193,15 @@ export function readEstateKeyResolvedState(home = os.homedir()) {
   } catch { return null; }
 }
 export function writeEstateKeyResolvedState(resolved, home = os.homedir()) {
-  // Direct write, no tmp-then-atomic-move — this file's own EXDEV discipline
-  // (#57, the archive destination may sit on a different drive by design)
-  // bans that rename call ANYWHERE in this module, enforced by
-  // apply.test.mjs's own literal-string scan. A torn write, and the reader's
-  // own fail-silent catch on a corrupt read, both degrade to `null` (no
-  // history) rather than a wrong boolean. INSPECT F3 (2026-08-06): stated
+  // T-31A-Cv-2 (node/runtime.md §5): written through the room's one atomic
+  // writer (repo-fs.mjs replaceFile: a temp opened `wx` beside the marker,
+  // then a rename in that same folder), never in place, so a write that dies
+  // mid-way keeps the marker that was there. A rename within one folder never
+  // crosses a device, so #57's EXDEV discipline (no rename from the archive
+  // destination's drive) is not touched, and this module itself still holds
+  // no rename call of its own (apply.test.mjs's literal scan). Should the
+  // marker still read corrupt, the reader's fail-silent catch degrades to
+  // `null` (no history) rather than a wrong boolean. INSPECT F3 (2026-08-06): stated
   // by DIRECTION, not just "costs nothing" — `null` means rung 4 (the
   // small-constant fallback) never fires, so the horizon falls back to
   // rung 2's larger documented-default-derived value instead of the
@@ -207,13 +210,11 @@ export function writeEstateKeyResolvedState(resolved, home = os.homedir()) {
   // resolveEstateHorizon's own worked proof that the floor path can never
   // beat rung 4's constant), so this needs two coincident, rare events
   // (a transition AND a torn/corrupt read on the very next run) and
-  // self-heals the run after — never worth the atomicity a tmp+rename
-  // would buy back at the cost of reintroducing a same-device assumption
-  // into a file whose whole point is not needing one.
+  // self-heals the run after.
   try {
     const p = estateKeyResolvedStatePath(home);
     fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, JSON.stringify({ resolved }), 'utf8');
+    replaceFile(p, JSON.stringify({ resolved }), fileModeOr600(p));
   } catch { /* fail-silent — informational side-channel, never blocks a report */ }
 }
 

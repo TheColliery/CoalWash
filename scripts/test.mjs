@@ -78,6 +78,7 @@ const TESTS = [
   'scripts/lib/link-fence.test.mjs',
   'scripts/build-plugin.test.mjs',
   'scripts/verify.test.mjs',
+  'scripts/batch.test.mjs', // 1037 (T-31A-Ci-1): a suite run past its named deadline is reported as killed, never as a result
   'scripts/hooks-exec-form.test.mjs',
   'scripts/config-keys.test.mjs',
   'scripts/configure.test.mjs',
