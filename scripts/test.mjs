@@ -100,6 +100,7 @@ const TESTS = [
   'scripts/lib/ag-conductor.test.mjs', // 29e: the AG transport's hermetic tests (airbag, sweep, gated Stop and SessionStart)
   'scripts/lib/session-files.test.mjs', // 29ig fire 813 (CW-055): both routes' per-session files are swept by the next session
   'scripts/agy-validate.test.mjs', // 29e: the agy validator on this dist; skips visibly where agy is absent
+  'scripts/skill-ag-cut.test.mjs', // 1040 (T-31A-CR2): the Antigravity-only rule ends inside the 24000 bytes AG loads, source and dist
 ];
 
 // CWK-071 (node/runtime.md §7): process.exitCode + a natural exit at all three
