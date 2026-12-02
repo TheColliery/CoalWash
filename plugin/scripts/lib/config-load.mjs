@@ -1019,11 +1019,15 @@ const SAFER_TRUE = ['localOnly']; // a bool whose SAFE value is true (privacy op
 // bool whose safe value is false belongs in its own list, never in SAFER_TRUE.
 const SAFER_FALSE = ['scanEverything']; // a bool whose SAFE value is false (escalation opt-in)
 
-// T-31A-P1/P2 (order 1037, prebuild-1036 R2): a safety key's word is compared trimmed and lower-cased, and only a string is a word.
-// trim() strips ASCII space, NBSP and U+3000; a zero-width space and full-width letters survive it and toLowerCase, so they stay
-// unrecognized (never NFKC-folded into a real value: runtime.md section 4). A value that is still unrecognized reads as the key's
-// SAFEST value (index 0 of SAFER_ENUM, `true` for SAFER_TRUE, `false` for SAFER_FALSE and estate.deleteCold), never the schema
-// default, which for coalwashMode is the loudest value `auto`.
+// T-31A-P1/P2 (order 1037, prebuild-1036 R2): an ENUM safety key's word is a string only; it is compared after String.prototype.trim()
+// and toLowerCase(). trim() strips, at either end only, every ECMAScript white space and line terminator: TAB, VT, FF, space, NBSP
+// (U+00A0), the byte-order mark U+FEFF, every Unicode Zs space (U+1680, U+2000-U+200A, U+202F, U+205F, U+3000), LF, CR, U+2028
+// and U+2029. So a padded, cased or BOM-led word (" off", "OFF", U+FEFF + "off") reads as that word. What stays unrecognized: a
+// zero-width space U+200B (not white space to trim(), and kept anywhere in the word), any character inside the word, and
+// full-width letters (toLowerCase does not map them to ASCII; never NFKC-folded into a real value: runtime.md section 4). A
+// BOOLEAN safety key (SAFER_TRUE, SAFER_FALSE, estate.deleteCold) takes only JSON true or false; a string such as "false" is
+// unrecognized. A value still unrecognized reads as the key's SAFEST value (index 0 of SAFER_ENUM, `true` for SAFER_TRUE, `false`
+// for SAFER_FALSE and estate.deleteCold), never the schema default, which for coalwashMode is the loudest value `auto`.
 const safetyWord = (v) => (typeof v === 'string' ? v.trim().toLowerCase() : null);
 const SAFEST_BOOL = { ...Object.fromEntries(SAFER_TRUE.map((k) => [k, true])), ...Object.fromEntries(SAFER_FALSE.map((k) => [k, false])) };
 function rejectedOf(key, v) {
