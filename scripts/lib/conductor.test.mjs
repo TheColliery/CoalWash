@@ -2076,7 +2076,9 @@ test('CWK-135 (a): an unreadable GLOBAL config names ITS OWN path (in the path s
   } finally { clean(home, proj); }
 });
 
-test('UMB-174 (b): BOTH tiers unreadable -> the fail-safe OFF prints the GLOBAL line only (the project config is beneath an off it cannot lift)', () => {
+// T-31A-P2 (ORDER 1037) amends this case: each unreadable file now reads FAIL CLOSED and is NAMED where the user sees it, so
+// under the fail-safe off BOTH lines print, the global first. Before, the project line was dropped beneath the global's off.
+test('UMB-174 (b) as amended by T-31A-P2: BOTH tiers unreadable -> the fail-safe OFF names BOTH files, the global line first', () => {
   const { home, proj } = sandbox();
   try {
     seedClassB(home, proj, { claudeMdBytes: 200, indexBytes: 100 });
@@ -2085,7 +2087,8 @@ test('UMB-174 (b): BOTH tiers unreadable -> the fail-safe OFF prints the GLOBAL 
     fs.writeFileSync(rootLegacyConfig(proj), '{ this is not json');
     const r = run(proj, home, { hook_event_name: 'SessionStart' });
     assertGraceful(r);
-    assert.strictEqual(r.stdout, unreadableLine(globalConfig(home), 'not a JSON object', globalConfig(home)) + '\n');
+    assert.strictEqual(r.stdout, unreadableLine(globalConfig(home), 'not a JSON object', globalConfig(home)) + '\n'
+      + unreadableLine(rootLegacyConfig(proj), 'malformed JSON', PROJECT_CANON) + '\n', `got: ${JSON.stringify(r.stdout)}`);
   } finally { clean(home, proj); }
 });
 
@@ -2111,8 +2114,11 @@ test('UMB-174 (b): the walk\'s SELECTION is unchanged -- an unreadable canonical
     fs.writeFileSync(rootLegacyConfig(proj), JSON.stringify({ updateMode: 'off' })); // honoured only if the walk reached it
     const r = run(proj, home, { hook_event_name: 'SessionStart' });
     assertGraceful(r);
-    assert.ok(r.stdout.includes(unreadableLine(canon, 'malformed JSON', PROJECT_CANON)), `the canonical file is the one named; got: ${r.stdout}`);
-    assert.ok(r.stdout.includes('[self-update due]'), 'the legacy updateMode:off was NOT read: the self-update check is still due');
+    // T-31A-P2: the unreadable canonical file now reads FAIL CLOSED (off), so the self-update directive no longer appears either
+    // way and cannot tell the two files apart. The selection is proven by WHICH file is named: had the walk reached the valid
+    // legacy file, nothing would be unreadable and no line would print.
+    assert.strictEqual(r.stdout, unreadableLine(canon, 'malformed JSON', PROJECT_CANON) + '\n', `the canonical file, and only it, is named; got: ${JSON.stringify(r.stdout)}`);
+    assert.ok(!r.stdout.includes(rootLegacyConfig(proj)), 'the valid legacy file is never named: the walk stopped at the canonical one');
   } finally { clean(home, proj); }
 });
 
@@ -2150,7 +2156,10 @@ test('UMB-174 (b): a healthy config and an absent one stay SILENT -- the report 
   }
 });
 
-test('UMB-174 (b): the report rides SessionStart ONLY -- a Stop event over an unreadable project config prints nothing of it (Phoenix #13)', () => {
+// T-31A-P2 (ORDER 1037) amends the liveness half: an unreadable project now reads FAIL CLOSED (off), so a Stop over it is
+// silent by the off gate and no longer carries the OBESE block. The silence is paired with a control on the SAME state with the
+// project file made readable again: the block returns, so the silence is the off read, never a dead hook.
+test('UMB-174 (b) as amended by T-31A-P2: the report rides SessionStart ONLY -- a Stop over an unreadable project config is silent (fail closed, Phoenix #13)', () => {
   const { home, proj } = sandbox();
   try {
     quietProject(home, proj);
@@ -2161,12 +2170,18 @@ test('UMB-174 (b): the report rides SessionStart ONLY -- a Stop event over an un
     fs.writeFileSync(rootLegacyConfig(proj), '{ this is not json');
     const r = run(proj, home, { hook_event_name: 'Stop' });
     assertGraceful(r);
-    const reason = parseBlock(r.stdout);
-    assert.ok(reason.includes('memory crossed the OBESE ceiling'), `liveness -- the Stop hook ran through the broken config to its real block; got: ${reason}`);
-    assert.ok(!r.stdout.includes('UNREADABLE'), `no other channel carries the line; got: ${r.stdout}`);
+    assert.strictEqual(r.stdout, '', `an unreadable project reads off: nothing on Stop, the UNREADABLE line included; got: ${JSON.stringify(r.stdout)}`);
     const s = run(proj, home, { hook_event_name: 'SessionStart' });
     assertGraceful(s);
     assert.ok(s.stdout.includes('UNREADABLE'), `control -- the SAME fixture IS reported on SessionStart, so the Stop silence is not a config that never read as broken; got: ${s.stdout}`);
+    fs.writeFileSync(rootLegacyConfig(proj), '{}');
+    seedState(home, proj, {
+      lastCrossing: { band: 'OBESE', at: Date.now(), consumed: false },
+      lastVerdict: { band: 'OBESE', reason: 'bmi', economical: false, fatTokens: 1234, at: Date.now() },
+    });
+    const live = run(proj, home, { hook_event_name: 'Stop' });
+    assertGraceful(live);
+    assert.ok(parseBlock(live.stdout).includes('memory crossed the OBESE ceiling'), `liveness control -- the same state over a READABLE project blocks, so the silence above is the off read; got: ${live.stdout}`);
   } finally { clean(home, proj); }
 });
 

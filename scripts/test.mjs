@@ -26,6 +26,7 @@ const TESTS = [
   'scripts/lib/class-b.test.mjs',
   'scripts/lib/caliper.test.mjs',
   'scripts/lib/off-gate.test.mjs',
+  'scripts/lib/safety-values.test.mjs',
   'scripts/lib/postwash-look.test.mjs',
   'scripts/lib/printed-fields.test.mjs',
   'scripts/lib/fidelity-gate.test.mjs',

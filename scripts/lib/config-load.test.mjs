@@ -38,18 +38,18 @@ test('mergeSafety: NO global at all + project sets writeGuard weaker than the sc
 
 // A config value that is a JSON object is not a setting. String() on it can throw, and the hook that loads the
 // config fails silent, so the write-guard snapshot never runs. Both layers must read it without throwing.
-test('mergeSafety: a project value that is an object reads as absent, never throws (writeGuard, coalwashMode)', () => {
+test('mergeSafety: a project value that is an object reads as the safest value of its key, never throws (writeGuard, coalwashMode; T-31A-P1 replaced reads-as-absent)', () => {
   let merged;
   assert.doesNotThrow(() => { merged = mergeSafety({}, { writeGuard: { toString: 1 }, coalwashMode: { toString: 1 } }); });
   assert.strictEqual(merged.writeGuard, 'on', 'an object project value must not reach the write guard as its own text');
-  assert.strictEqual(merged.coalwashMode, 'auto');
+  assert.strictEqual(merged.coalwashMode, 'off', 'T-31A-P1: an unrecognized value reads as the safest value, never the schema default');
 });
 
-test('mergeSafety: a global value that is an object reads as the schema default, never throws (writeGuard, coalwashMode)', () => {
+test('mergeSafety: a global value that is an object reads as the safest value of its key, never throws (writeGuard, coalwashMode; T-31A-P1 replaced reads-as-default)', () => {
   let merged;
   assert.doesNotThrow(() => { merged = mergeSafety({ writeGuard: { toString: 1 }, coalwashMode: { toString: 1 } }, {}); });
   assert.strictEqual(merged.writeGuard, 'on');
-  assert.strictEqual(merged.coalwashMode, 'auto');
+  assert.strictEqual(merged.coalwashMode, 'off', 'T-31A-P1: an unrecognized value reads as the safest value');
 });
 
 test('mergeSafety: NO global + project sets updateMode weaker (auto) than the schema default (ask) -> clamped to the default', () => {
@@ -83,8 +83,8 @@ test('K1: an invalid project value must not displace a global off (the escalatio
   assert.strictEqual(mergeSafety({ updateMode: 'off' }, { updateMode: 'garbage' }).updateMode, 'off');
 });
 
-test('K1: an invalid project value with NO global lands on the schema default CANONICALLY (no stance to defend, none invented)', () => {
-  assert.strictEqual(mergeSafety({}, { coalwashMode: 'nope' }).coalwashMode, 'auto', 'no global stance -> the schema default, by the clamp itself, not by downstream luck');
+test('K1 as amended by T-31A-P1: an invalid project value with NO global reads as the SAFEST value, canonically (fail closed, never the schema default)', () => {
+  assert.strictEqual(mergeSafety({}, { coalwashMode: 'nope' }).coalwashMode, 'off', 'an unrecognized value reads safest, by the clamp itself');
   assert.strictEqual(mergeSafety({}, { writeGuard: [] }).writeGuard, 'on');
 });
 
@@ -1498,6 +1498,10 @@ test('UMB-174: a healthy or an ABSENT config reports NOTHING (silence on the ord
   } finally { clean(home, proj); }
 });
 
+// T-31A-P2 (ORDER 1037): an unreadable project reads FAIL CLOSED -- every safety key at its safest value (a malformed file
+// is never read as "nothing asked" that lets the other tier, or the schema default, run the tool).
+const UNREADABLE_SAFEST = { coalwashMode: 'off', updateMode: 'off', writeGuard: 'on', localOnly: true, scanEverything: false };
+
 test('UMB-174: every unusable body gets its reason -- the FALSY bodies (null, 0, false, "") are "not a JSON object", never an empty config', () => {
   const { home, proj } = rootedProject();
   try {
@@ -1510,7 +1514,7 @@ test('UMB-174: every unusable body gets its reason -- the FALSY bodies (null, 0,
       const p = plantProjectConfig(proj, body);
       const rep = ConfigLoad.loadMergedConfigReport({ cwd: proj, home });
       assert.deepStrictEqual(rep.unreadable, [{ tier: 'project', path: p, reason }], `body ${JSON.stringify(body)}`);
-      assert.deepStrictEqual(rep.cfg, {}, `body ${JSON.stringify(body)} contributes nothing`);
+      assert.deepStrictEqual(rep.cfg, UNREADABLE_SAFEST, `body ${JSON.stringify(body)} contributes no setting; T-31A-P2: the safety keys read their safest values`);
     }
   } finally { clean(home, proj); }
 });
@@ -1525,7 +1529,7 @@ test('UMB-174: a DIRECTORY at the config path is "a directory"; a file over the 
     fs.writeFileSync(p, Buffer.alloc(ConfigLoad.MAX_CONFIG_BYTES + 1, 0x20));
     const rep = ConfigLoad.loadMergedConfigReport({ cwd: proj, home });
     assert.deepStrictEqual(rep.unreadable, [{ tier: 'project', path: p, reason: 'unreadable' }]);
-    assert.deepStrictEqual(rep.cfg, {}, 'an over-bound config is SKIPPED, never truncated and parsed');
+    assert.deepStrictEqual(rep.cfg, UNREADABLE_SAFEST, 'an over-bound config is SKIPPED, never truncated and parsed; T-31A-P2: the safety keys read safest');
   } finally { clean(home, proj); }
 });
 
@@ -1539,7 +1543,7 @@ test('UMB-174: a config that is a LINK OUT of the project is refused by the CWK-
     try { fs.symlinkSync(outside, p, 'junction'); } catch (e) { return t.skip(`cannot make a directory link on this host (${e.code || e.message})`); }
     const rep = ConfigLoad.loadMergedConfigReport({ cwd: proj, home });
     assert.deepStrictEqual(rep.unreadable, [{ tier: 'project', path: p, reason: 'unreadable' }], 'a link that leaves the project is refused BEFORE it is read');
-    assert.deepStrictEqual(rep.cfg, {});
+    assert.deepStrictEqual(rep.cfg, UNREADABLE_SAFEST, 'T-31A-P2: the refused link contributes nothing and the safety keys read safest');
   } finally { clean(home, proj, outside); }
 });
 
@@ -1652,9 +1656,11 @@ test('UMB-174: the report names the candidate the walk SELECTED -- a malformed R
 // (the R8-F5 contract): with an empty global and a populated project handed in beside `projectUnreadable: true`, the key looked
 // "asked for" and `false` was written into a merged config that must stay {}. The effective boolean was false either way; the
 // merged SHAPE is what a caller (and the "two absent files merge to {}" invariant) reads.
-test('CWK-120 row 12: an UNREADABLE project asks for nothing -- a SAFER_FALSE key it names leaves the merged config EMPTY', () => {
-  assert.deepStrictEqual(mergeSafety({}, { scanEverything: true }, { projectUnreadable: true }), {}, 'unreadable = absent: nothing was asked for, so nothing is written');
-  assert.deepStrictEqual(mergeSafety({}, { scanEverything: false }, { projectUnreadable: true }), {});
+// T-31A-P2 (ORDER 1037) amends row 12: an unreadable project now reads FAIL CLOSED, every safety key at its safest value, so the
+// merged shape is the safest object, never {}. What row 12 guarded still holds: the project's own value is never read.
+test('CWK-120 row 12 as amended by T-31A-P2: an UNREADABLE project asks for nothing -- every safety key reads its SAFEST value, whatever it names', () => {
+  assert.deepStrictEqual(mergeSafety({}, { scanEverything: true }, { projectUnreadable: true }), UNREADABLE_SAFEST, 'unreadable: nothing it names is read; the safety keys read safest');
+  assert.deepStrictEqual(mergeSafety({}, { scanEverything: false }, { projectUnreadable: true }), UNREADABLE_SAFEST);
 });
 
 test('CWK-120 row 12 control: a READABLE project that names the key still gets the clamp (a project cannot turn scanEverything ON over a false/absent global)', () => {

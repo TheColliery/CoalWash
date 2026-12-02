@@ -230,26 +230,25 @@ function updateDue(cfg, clampedRead, caliper) {
 async function handleSessionStart(input, opts = {}) {
   // opts.emit: the sanctioned-channel writer (default: CC's plain-stdout injection). opts.updateNudge: false skips the self-update schedule entirely, so no stamp is written for a host whose context channel cannot carry it.
   const emit = opts.emit || ((text) => console.log(text));
-  const [{ loadMergedConfigReport, unreadableNotice, projectRootFor, discoverIgnoredConfigs }, { clampedRead, envelopeForConfig }, classB, caliper] = await Promise.all([
+  const [{ loadMergedConfigReport, unreadableNotice, rejectedNotice, projectRootFor, discoverIgnoredConfigs }, { clampedRead, envelopeForConfig }, classB, caliper] = await Promise.all([
     import(lib('config-load.mjs')),
     import(lib('config-schema.mjs')),
     import(lib('class-b.mjs')),
     import(lib('caliper.mjs')),
   ]);
 
-  const { cfg, unreadable } = loadMergedConfigReport({ platform: opts.platform });
+  const { cfg, unreadable, rejected = [], modeSource } = loadMergedConfigReport({ platform: opts.platform });
   // UMB-174 (b) + CWK-135 (a): a config that EXISTS where the walk reads but could not be used is REPORTED, once,
   // on this sanctioned channel (Phoenix #13) -- the walk's SELECTION is unchanged, only the silence goes. ONE flock
   // string, built by the lib (the global tier names its own path). Only the two paths the merge already read.
-  const notices = unreadable.map((u) => `[CoalWash] ${unreadableNotice(u)}`);
+  // T-31A-P1: a safety value read as its safest value because it was not recognized is named the same way.
+  const notices = [...unreadable.map((u) => `[CoalWash] ${unreadableNotice(u)}`), ...rejected.map((r) => `[CoalWash] ${rejectedNotice(r)}.`)];
   const mode = clampedRead(cfg, 'coalwashMode');
   if (mode === 'off') {
-    // 'off' from an UNREADABLE GLOBAL config is the fail-safe reading of an unknown stance (config-load's W2-3),
-    // never the user's own off: staying fully silent then would hide the very reason the skill went quiet. A
-    // readable `off` stays fully silent, and so does an unreadable PROJECT config beneath it (nothing to report to
-    // someone who switched the skill off).
-    const failSafe = unreadable.filter((u) => u.tier === 'global').map((u) => `[CoalWash] ${unreadableNotice(u)}`);
-    if (failSafe.length) emit(failSafe.join('\n')); // sanctioned SessionStart context-injection channel (Phoenix #13)
+    // 'off' from an UNREADABLE config (either tier: W2-3, T-31A-P2) or an UNRECOGNIZED value (T-31A-P1) is the fail-safe
+    // reading of an unknown stance, never the user's own off: staying fully silent then would hide the very reason the
+    // skill went quiet. A readable `off` the user wrote stays fully silent (nothing to report to someone who switched it off).
+    if (modeSource && (modeSource.unreadable || modeSource.rejected) && notices.length) emit(notices.join('\n')); // sanctioned SessionStart context-injection channel (Phoenix #13)
     return;
   }
   const language = clampedRead(cfg, 'language');

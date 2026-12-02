@@ -1019,6 +1019,48 @@ const SAFER_TRUE = ['localOnly']; // a bool whose SAFE value is true (privacy op
 // bool whose safe value is false belongs in its own list, never in SAFER_TRUE.
 const SAFER_FALSE = ['scanEverything']; // a bool whose SAFE value is false (escalation opt-in)
 
+// T-31A-P1/P2 (order 1037, prebuild-1036 R2): a safety key's word is compared trimmed and lower-cased, and only a string is a word.
+// trim() strips ASCII space, NBSP and U+3000; a zero-width space and full-width letters survive it and toLowerCase, so they stay
+// unrecognized (never NFKC-folded into a real value: runtime.md section 4). A value that is still unrecognized reads as the key's
+// SAFEST value (index 0 of SAFER_ENUM, `true` for SAFER_TRUE, `false` for SAFER_FALSE and estate.deleteCold), never the schema
+// default, which for coalwashMode is the loudest value `auto`.
+const safetyWord = (v) => (typeof v === 'string' ? v.trim().toLowerCase() : null);
+const SAFEST_BOOL = { ...Object.fromEntries(SAFER_TRUE.map((k) => [k, true])), ...Object.fromEntries(SAFER_FALSE.map((k) => [k, false])) };
+function rejectedOf(key, v) {
+  if (v === undefined) return null;
+  if (SAFER_ENUM[key]) return SAFER_ENUM[key].includes(safetyWord(v)) ? null : SAFER_ENUM[key][0];
+  return typeof v === 'boolean' ? null : SAFEST_BOOL[key];
+}
+
+// The safety values neither tier may hold as written: one row per tier and key, `{ key, tier, value, reads }`, `reads` being the
+// safest value the merge put in its place. Read from the same two parsed objects the merge reads; an unreadable tier is `{}` here
+// (its own UNREADABLE notice names it).
+export function rejectedSafetyValues(global, project) {
+  const out = [];
+  for (const [tier, data] of [['global', global], ['project', project]]) {
+    for (const key of [...Object.keys(SAFER_ENUM), ...Object.keys(SAFEST_BOOL)]) {
+      const reads = rejectedOf(key, data[key]);
+      if (reads !== null) out.push({ key, tier, value: data[key], reads });
+    }
+    const est = data.estate;
+    if (isPlainObject(est) && est.deleteCold !== undefined && typeof est.deleteCold !== 'boolean') out.push({ key: 'estate.deleteCold', tier, value: est.deleteCold, reads: false });
+  }
+  return out;
+}
+
+// One line for a rejected value, shared by config-status and the SessionStart notice. The value is a file's bytes of any JSON type:
+// serialized, every character outside printable ASCII written as its code point (a zero-width or full-width character is the very
+// case a user cannot see), and bounded; the path's line breaks are neutralized (security.md, log injection).
+export function rejectedNotice({ key, tier, path: p, value, reads }) {
+  const cps = Array.from(JSON.stringify(value) ?? String(value)).map((c) => {
+    const n = c.codePointAt(0);
+    if (n >= 0x20 && n <= 0x7e) return c;
+    return n > 0xffff ? `\\u{${n.toString(16)}}` : `\\u${n.toString(16).padStart(4, '0')}`;
+  });
+  const shown = cps.length > 120 ? `${cps.slice(0, 120).join('')}...` : cps.join('');
+  return `REJECTED: ${key} in ${String(p).replace(/[\r\n]+/g, ' ')} (${tier}) is ${shown}, which is not a value CoalWash recognizes, so it reads as its safest value, ${JSON.stringify(reads)}, until that file is fixed`;
+}
+
 // WAVE-2 R2 (2026-07-27): a missing global is NOT "no constraint" -- it is the
 // schema's declared default, which IS the user's stance until they say
 // otherwise. The prior comment here ("if global uses the factory default,
@@ -1116,7 +1158,7 @@ function isPlainObject(v) {
 // inner level; none of its fields are consent/spend/outward-bearing, so the
 // residual is a minor correctness case, not a security one, and recursing
 // further would be the over-hardening skill-authoring.md §2 warns against.
-function mergeObjectKey(key, globalObj, projectObj, globalUnreadable) {
+function mergeObjectKey(key, globalObj, projectObj, globalUnreadable, projectUnreadable = false) {
   const g = isPlainObject(globalObj) ? globalObj : {};
   const p = isPlainObject(projectObj) ? projectObj : {};
   const merged = { ...g, ...p };
@@ -1126,13 +1168,14 @@ function mergeObjectKey(key, globalObj, projectObj, globalUnreadable) {
       // effective global stance for this sub-key: explicit value, else the
       // schema default -- UNLESS the whole global file is unreadable (W2-3),
       // in which case assume the SAFEST value, never the schema default.
-      const gv = globalUnreadable ? safeValue : (g[subKey] === undefined ? safeValue : g[subKey]);
+      // T-31A-P1/P2: a non-boolean global value, and an unreadable PROJECT file, read as the safest value too.
+      const gv = globalUnreadable || projectUnreadable ? safeValue : (typeof g[subKey] === 'boolean' ? g[subKey] : safeValue);
       const pv = p[subKey];
       // pv undefined -> nothing the project asked to change, effective global
-      // stands. pv === safeValue -> quieten, always allowed. Anything else
-      // (the escalated value, OR junk -- K1's "junk gets no say") only wins
-      // if the effective global itself already holds it.
-      merged[subKey] = pv === undefined ? gv : (pv === safeValue ? safeValue : gv);
+      // stands. pv === safeValue -> quieten, always allowed. A non-boolean pv reads
+      // as the safest value (T-31A-P1). The escalated value only wins if the
+      // effective global itself already holds it.
+      merged[subKey] = pv === undefined ? gv : (typeof pv !== 'boolean' || pv === safeValue ? safeValue : gv);
     }
   }
   if (key === 'estate') {
@@ -1224,55 +1267,38 @@ export function mergeSafety(global, project, { globalUnreadable = false, project
   const out = { ...global, ...p };
   for (const key of OBJECT_SCHEMA_KEYS) {
     if (global[key] !== undefined || p[key] !== undefined) {
-      out[key] = mergeObjectKey(key, global[key], p[key], globalUnreadable);
+      out[key] = mergeObjectKey(key, global[key], p[key], globalUnreadable, projectUnreadable);
     }
   }
+  // T-31A-P2: an unreadable PROJECT file makes the safety keys read their safest values, as an unreadable global does (W2-3):
+  // the project's stance is unknown, and reading it as "nothing asked" let a broken file stand in for a quiet one.
+  const unknown = globalUnreadable || projectUnreadable;
   for (const [key, order] of Object.entries(SAFER_ENUM)) {
     // W2-3: the whole global file was unreadable -- the user's real stance
     // is UNKNOWN, not absent. Assume the SAFEST index unconditionally
     // (index 0 can never be escalated past), regardless of what the project
     // asks -- never the schema default, which can be weaker than what the
     // user actually had set before the file broke.
-    if (globalUnreadable) { out[key] = order[0]; continue; }
-    // A JSON object is not a setting, and String() on it can throw. A project object reads as absent (the global
-    // stands); a global object reads as the schema default. The object spread above copied both onto `out`, so both are reset here.
-    const isObjectValue = (v) => v !== null && typeof v === 'object';
-    const cleanGlobal = isObjectValue(global[key]) ? SCHEMA_DEFAULT[key] : global[key];
-    if (isObjectValue(p[key])) { out[key] = cleanGlobal === undefined ? SCHEMA_DEFAULT[key] : cleanGlobal; continue; }
-    if (p[key] === undefined) { if (isObjectValue(global[key])) out[key] = SCHEMA_DEFAULT[key]; continue; } // nothing the project asked to change (incl. an unreadable project, per grad9 R8-F5 above)
-    const globalVal = cleanGlobal === undefined ? SCHEMA_DEFAULT[key] : cleanGlobal;
-    // CASE-FOLD to match the schema's case-insensitive enum. Comparing raw
-    // case let a project 'AUTO' miss the lookup (indexOf -> -1) and fall
-    // through to the shallow-merge (project wins), re-enabling a globally-off
-    // skill (H5).
-    let gi = order.indexOf(String(globalVal).toLowerCase());
-    const pi = order.indexOf(String(p[key]).toLowerCase());
-    // An unreadable GLOBAL VALUE (parsed fine, but this one key's value is
-    // invalid) reads as the schema default (the WAVE-2 R2 rule extended from
-    // absent to invalid — the user's position cannot be read, and the
-    // declared default IS their position until they say otherwise); index 0
-    // is the unreachable-by-construction last resort (every SCHEMA_DEFAULT
-    // is a member of its own order). This is distinct from `globalUnreadable`
-    // above (the whole FILE was unreadable) -- there, even the default is
-    // too permissive to trust, so the safest index wins unconditionally.
-    if (gi === -1) gi = order.indexOf(String(SCHEMA_DEFAULT[key]).toLowerCase());
-    if (gi === -1) gi = 0;
-    // K1 (graduation-lab round 2): an INVALID project value gets NO say —
-    // the old `continue` here left the shallow-merge result (project wins)
-    // for the downstream clamp to land on the SCHEMA DEFAULT, so a global
-    // `off` was defeated by every junk value (`'nope'`, null, {}, ' auto '):
-    // escalation by being wrong. Junk = treated as absent = the effective
-    // global stands. And the resolved value is stored CANONICAL (order[i],
-    // lowercase) — the old code compared the folded spelling but stored the
-    // RAW one ('Off'), leaving a trap for any consumer that does not
-    // normalize (check one spelling, act on that same spelling).
-    out[key] = order[pi !== -1 && pi <= gi ? pi : gi];
+    if (unknown) { out[key] = order[0]; continue; }
+    if (global[key] === undefined && p[key] === undefined) continue; // an absent key keeps its default; {} stays {}
+    // T-31A-P1 (order 1037): each tier's value is compared as a trimmed, lower-cased string (H5's case fold, now with the trim), and
+    // a value that is still unrecognized (any non-string, an unknown word) reads as index 0, the SAFEST, never the schema default:
+    // the old reading sent the user's own `" off"` or `false` to `auto`. An ABSENT global reads as the schema default (WAVE-2 R2), an
+    // absent project as the global. The project may only quieten (K1): the smaller index wins, and the value is stored canonical.
+    const rank = (v, fallback) => (v === undefined ? fallback : Math.max(order.indexOf(safetyWord(v)), 0));
+    const gi = rank(global[key], order.indexOf(SCHEMA_DEFAULT[key]));
+    const pi = rank(p[key], gi);
+    out[key] = order[Math.min(gi, pi)];
   }
   for (const key of SAFER_TRUE) {
     // a project cannot turn OFF a global privacy opt-in; an unreadable
-    // global (W2-3) assumes the safe value (true) unconditionally, same
-    // rule as the enum loop above.
-    if (globalUnreadable || global[key] === true) out[key] = true;
+    // global (W2-3) or project (T-31A-P2) assumes the safe value (true)
+    // unconditionally, same rule as the enum loop above. T-31A-P1: only a
+    // JSON boolean is a value; anything else in either tier reads true.
+    if (unknown) { out[key] = true; continue; }
+    if (global[key] === undefined && p[key] === undefined) continue;
+    const asBool = (v, fallback) => (v === undefined ? fallback : typeof v === 'boolean' ? v : true);
+    out[key] = asBool(global[key], SCHEMA_DEFAULT[key]) || asBool(p[key], false);
   }
   for (const key of SAFER_FALSE) {
     // A project cannot turn ON a global escalation opt-in. Four properties,
@@ -1286,7 +1312,7 @@ export function mergeSafety(global, project, { globalUnreadable = false, project
     //   --    a project's SILENCE never clamps a global `true` away.
     //   K1    junk on EITHER side gets no say, and the stored value is a real
     //         boolean -- "check one spelling, act on that same spelling".
-    if (globalUnreadable) { out[key] = false; continue; }
+    if (unknown) { out[key] = false; continue; } // T-31A-P2: an unreadable project too
     // Neither side mentioned it -> write NOTHING. clampedRead already answers
     // false from the schema, and a merged config for two absent files must stay
     // {} (a shipped invariant with its own test: a genuinely MISSING config is
@@ -1352,20 +1378,32 @@ export function loadMergedConfigReport({ cwd = process.cwd(), home = os.homedir(
     if (pEstate.compressAfterDays !== undefined) dropped('estate.compressAfterDays', pEstate.compressAfterDays, eEstate.compressAfterDays);
     if (pEstate.maxGenerations !== undefined) dropped('estate.maxGenerations', pEstate.maxGenerations, eEstate.maxGenerations);
   }
-  // The ordinary case keeps the report's exact shape (UMB-174's silence test pins it): `modeSource` is added only under "off".
+  // T-31A-P1: each safety value read as its safest value because it was not recognized, named with its file (`reads` is that value).
+  const rejected = rejectedSafetyValues(g.data, p.data).map((r) => ({ ...r, path: r.tier === 'global' ? gPath : pPath }));
+  // The ordinary case keeps the report's exact shape (UMB-174's silence test pins it): `modeSource` is added only under "off",
+  // `rejected` only when a value was rejected.
   const modeSource = offModeSource({ g, gPath, p, pPath, cfg });
-  return modeSource ? { cfg, unreadable, ignored, modeSource } : { cfg, unreadable, ignored };
+  const rep = { cfg, unreadable, ignored };
+  if (rejected.length) rep.rejected = rejected;
+  if (modeSource) rep.modeSource = modeSource;
+  return rep;
 }
 
 // T-29TC-1 (BB-643): which file of the cascade made the effective coalwashMode "off", so a refusal can name it. Read from the
 // SAME two bounded reads the merge made, never a second read. null when the effective mode is not "off". The schema default is
 // "auto", so an effective "off" came from the global file (its value, or the file being unreadable, which the merge reads as the
 // safest setting) or from the project file; the global is named first because a project value can never loosen it.
+// T-31A-P1/P2: an unrecognized value (`rejected`, with the value) and an unreadable PROJECT file read as "off" too, so each is named
+// as what it is, never as a file that holds "off".
 function offModeSource({ g, gPath, p, pPath, cfg }) {
   if (clampedRead(cfg, 'coalwashMode') !== 'off') return null;
   if (g.unreadable) return { tier: 'global', path: gPath, unreadable: true, reason: g.reason || 'unreadable' };
-  const isOff = (v) => typeof v === 'string' && v.toLowerCase() === 'off';
-  if (isOff(g.data.coalwashMode)) return { tier: 'global', path: gPath };
+  const gv = g.data.coalwashMode;
+  if (safetyWord(gv) === 'off') return { tier: 'global', path: gPath };
+  if (gv !== undefined && rejectedOf('coalwashMode', gv) !== null) return { tier: 'global', path: gPath, rejected: true, value: gv };
+  if (p.unreadable) return { tier: 'project', path: pPath, unreadable: true, reason: p.reason || 'unreadable' };
+  const pv = p.data.coalwashMode;
+  if (pv !== undefined && safetyWord(pv) !== 'off' && rejectedOf('coalwashMode', pv) !== null) return { tier: 'project', path: pPath, rejected: true, value: pv };
   return { tier: 'project', path: pPath };
 }
 
