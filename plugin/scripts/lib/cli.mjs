@@ -88,7 +88,7 @@ import { digGaugeOffer } from './ask.mjs';
 import { runLookup, renderFrame, billLine } from './estate-evidence.mjs';
 import { FAT_BIN_NAME, STORE_OLD_NAME, listBin, binItemOutcome, BIN_ID_SHAPE } from './tailings.mjs';
 import { listWriteguard, readWriteguardSnapshot, SNAP_NAME_SHAPE } from './writeguard.mjs';
-import { loadMergedConfig, loadMergedConfigReport, globalConfigPath, findProjectRoot, projectRootFor, projectConfigResolution, discoverIgnoredConfigs, PROJECT_BOUNDED_KEYS, rejectedNotice } from './config-load.mjs';
+import { loadMergedConfig, loadMergedConfigReport, globalConfigPath, findProjectRoot, projectRootFor, projectConfigResolution, discoverIgnoredConfigs, PROJECT_BOUNDED_KEYS, rejectedNotice, shownRejectedValue } from './config-load.mjs';
 import { clampedRead } from './config-schema.mjs';
 import { anchorDiff, anchorDiffLine } from './anchor-diff.mjs';
 import { estateReport } from './estate.mjs';
@@ -519,7 +519,8 @@ function main() {
       // T-31A-P1: each safety value read as its safest value because it was not recognized (`reads`), from the merge's own read.
       const rejected = (loadMergedConfigReport({ cwd, home, ...statusRoot }).rejected || []).map(({ key, tier, path: p, value, reads }) => ({ key, tier, path: p, value, reads }));
       if (args.includes('--json')) {
-        console.log(JSON.stringify({ resolution, ignored, rejected }, null, 1));
+        // Lab 35a H-1: the --json `value` is the notice's own rendering (escaped, cut), never the raw value a cloned config holds.
+        console.log(JSON.stringify({ resolution, ignored, rejected: rejected.map((r) => ({ ...r, value: shownRejectedValue(r.value) })) }, null, 1));
       } else {
         const lines = [...configStatusLines({ resolution, ignored }), ...rejected.map((r) => `[CoalWash] ${rejectedNotice(r)}.`)];
         // DECLARED EXCEPTION to the no-zero-line rule (UMB-133 INSPECT F4),

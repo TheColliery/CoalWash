@@ -883,10 +883,11 @@ function readJsonc(file, root = null) {
 // there, because a global config has no project location to move to and a project path would send the user
 // to the wrong place. Line breaks in the path are neutralized: a path is built from directory names a cloned
 // repo chose, and this text lands in the agent's context (security.md, log injection).
+// Named divergence (lab 35a H-2, order 1051): the flock's UNREADABLE string (UMB-174 (b), CWK-135 (a)) keeps its opening and its closing here; its middle clause differs because CoalWash's behaviour differs since 1.20.0 (an unreadable config is not used, and every safety key reads its safest value, so the mode reads off and the write guard stops).
 export function unreadableNotice({ tier, path: p, reason }) {
   const shown = String(p).replace(/[\r\n]+/g, ' ');
   const canonical = tier === 'global' ? shown : '.claude/coal/coalwash.json';
-  return `UNREADABLE: ${shown} exists but is not a readable config (${reason}); it was skipped — canonical = ${canonical}`;
+  return `UNREADABLE: ${shown} exists but is not a readable config (${reason}); it is not used, and while it cannot be read every CoalWash safety key reads its safest value, so coalwashMode reads off, which stops every run, nudge and hook, the write guard included, until the file is fixed — canonical = ${canonical}`;
 }
 
 // board #55 (owner-ordered): the PLATFORM's own `cleanupPeriodDays` (Claude Code's session-
@@ -1055,14 +1056,22 @@ export function rejectedSafetyValues(global, project) {
 // One line for a rejected value, shared by config-status and the SessionStart notice. The value is a file's bytes of any JSON type:
 // serialized, every character outside printable ASCII written as its code point (a zero-width or full-width character is the very
 // case a user cannot see), and bounded; the path's line breaks are neutralized (security.md, log injection).
-export function rejectedNotice({ key, tier, path: p, value, reads }) {
+// Lab 35a H-1 (order 1051): the ONE rendering of a rejected value, shared by the notice and the config-status --json `value`
+// field, so no route shows a cloned config's value raw or unbounded: JSON-stringified, every character outside printable
+// ASCII as a \u escape, cut at 120 code points with the cut marked.
+const SHOWN_VALUE_MAX = 120;
+export function shownRejectedValue(value) {
   const cps = Array.from(JSON.stringify(value) ?? String(value)).map((c) => {
     const n = c.codePointAt(0);
     if (n >= 0x20 && n <= 0x7e) return c;
     return n > 0xffff ? `\\u{${n.toString(16)}}` : `\\u${n.toString(16).padStart(4, '0')}`;
   });
-  const shown = cps.length > 120 ? `${cps.slice(0, 120).join('')}...` : cps.join('');
-  return `REJECTED: ${key} in ${String(p).replace(/[\r\n]+/g, ' ')} (${tier}) is ${shown}, which is not a value CoalWash recognizes, so it reads as its safest value, ${JSON.stringify(reads)}, until that file is fixed`;
+  return cps.length > SHOWN_VALUE_MAX ? `${cps.slice(0, SHOWN_VALUE_MAX).join('')}...` : cps.join('');
+}
+export function rejectedNotice({ key, tier, path: p, value, reads }) {
+  // Lab 35a H-2 (main's ruling 0 on P-1): a fallback off is the same off, so a rejected coalwashMode says what it stops.
+  const stops = key === 'coalwashMode' ? ', and off stops every run and hook, the write guard included' : '';
+  return `REJECTED: ${key} in ${String(p).replace(/[\r\n]+/g, ' ')} (${tier}) is ${shownRejectedValue(value)}, which is not a value CoalWash recognizes, so it reads as its safest value, ${JSON.stringify(reads)}, until that file is fixed${stops}`;
 }
 
 // WAVE-2 R2 (2026-07-27): a missing global is NOT "no constraint" -- it is the

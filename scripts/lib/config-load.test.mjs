@@ -1625,14 +1625,17 @@ test('UMB-174: loadMergedConfig is exactly the report\'s cfg (one merge, every e
   } finally { clean(home, proj); }
 });
 
+// Lab 35a H-2 (order 1051): the flock string keeps its opening and its closing; its middle clause says what CoalWash does
+// with an unreadable config since 1.20.0 (it is not used, and every safety key reads its safest value), never "it was skipped".
 test('UMB-174 / CWK-135 (a): the notice is the flock string; the GLOBAL tier names its OWN path, the PROJECT tier keeps the verbatim canonical', () => {
   const dash = '—';
+  const mid = 'it is not used, and while it cannot be read every CoalWash safety key reads its safest value, so coalwashMode reads off, which stops every run, nudge and hook, the write guard included, until the file is fixed';
   assert.strictEqual(
     ConfigLoad.unreadableNotice({ tier: 'project', path: '/p/.claude/coal/coalwash.json', reason: 'malformed JSON' }),
-    `UNREADABLE: /p/.claude/coal/coalwash.json exists but is not a readable config (malformed JSON); it was skipped ${dash} canonical = .claude/coal/coalwash.json`);
+    `UNREADABLE: /p/.claude/coal/coalwash.json exists but is not a readable config (malformed JSON); ${mid} ${dash} canonical = .claude/coal/coalwash.json`);
   assert.strictEqual(
     ConfigLoad.unreadableNotice({ tier: 'global', path: '/h/.claude/.coalwash.json', reason: 'a directory' }),
-    `UNREADABLE: /h/.claude/.coalwash.json exists but is not a readable config (a directory); it was skipped ${dash} canonical = /h/.claude/.coalwash.json`);
+    `UNREADABLE: /h/.claude/.coalwash.json exists but is not a readable config (a directory); ${mid} ${dash} canonical = /h/.claude/.coalwash.json`);
 });
 
 test('UMB-174: a line break in the path can never make the notice more than ONE line (a cloned repo chooses its directory names)', () => {

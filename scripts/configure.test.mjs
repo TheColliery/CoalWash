@@ -819,3 +819,22 @@ test('T-31A-Cv-1: an interrupted GLOBAL config write leaves the config byte-iden
   const left = fs.readdirSync(path.dirname(cfg)).filter((n) => n.startsWith('.coalwash.json') && n !== '.coalwash.json');
   assert.deepStrictEqual(left, [], 'no temp is left beside the config');
 });
+
+// lab 35a H-3 (order 1051): no code change, the price node/runtime.md section 5 names for a temp-then-rename write. A GLOBAL
+// config that is a hard link (two names, one file) is REPLACED at the written name by a new file; the other name keeps the
+// old content. A symbolic link is still followed (globalWriteTarget). The capability is probed, never decided by platform.
+test('H-3: a hard-linked GLOBAL config becomes a new file at the written name, and the other name keeps the old content', (t) => {
+  const sb = sandbox(t);
+  const cfg = path.join(sb.home, '.claude', '.coalwash.json');
+  const other = path.join(sb.root, 'dotfiles-coalwash.json');
+  const before = JSON.stringify({ updateMode: 'ask' }, null, 2) + '\n';
+  fs.writeFileSync(other, before);
+  try { fs.linkSync(other, cfg); } catch (e) { return t.skip(`cannot make a hard link here (${e.code || e.message})`); }
+  assert.strictEqual(fs.statSync(cfg).nlink, 2, 'fixture: two names, one file');
+  const r = run(sb, ['--global', '--updateMode', 'off']);
+  assert.strictEqual(r.status, 0, `${r.stdout}${r.stderr}`);
+  assert.strictEqual(JSON.parse(fs.readFileSync(cfg, 'utf8')).updateMode, 'off', 'the written name holds the new value');
+  assert.strictEqual(fs.readFileSync(other, 'utf8'), before, 'the other name keeps the old content');
+  assert.strictEqual(fs.statSync(cfg).nlink, 1, 'the written name is a new file, no longer linked');
+  assert.strictEqual(fs.statSync(other).nlink, 1, 'the other name stands alone');
+});

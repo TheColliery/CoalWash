@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { mergeSafety, loadMergedConfigReport, globalConfigPath } from './config-load.mjs';
+import { mergeSafety, loadMergedConfigReport, globalConfigPath, unreadableNotice, rejectedNotice } from './config-load.mjs';
 import { clampedRead } from './config-schema.mjs';
 import { offRefusal } from './off-gate.mjs';
 import { removeTree } from './test-plan.mjs';
@@ -186,7 +186,8 @@ test('config-status names a rejected value in its text and in a `rejected` field
     assert.strictEqual(j.status, 0, j.stderr);
     const doc = JSON.parse(j.stdout);
     assert.ok(Array.isArray(doc.rejected), 'a rejected array');
-    assert.deepStrictEqual(doc.rejected.map((r) => [r.key, r.tier, r.value, r.reads]), [['updateMode', 'global', 'never', 'off']]);
+    // lab 35a H-1 (order 1051): the value field carries the shown text (JSON-stringified, escaped, cut), never the raw value.
+    assert.deepStrictEqual(doc.rejected.map((r) => [r.key, r.tier, r.value, r.reads]), [['updateMode', 'global', '"never"', 'off']]);
     write(globalConfigPath(home), '{}');
     assert.deepStrictEqual(JSON.parse(runCli(proj, home, ['config-status', '--json']).stdout).rejected, [], 'nothing rejected: an empty array');
   } finally { removeTree(home); removeTree(proj); }
@@ -226,4 +227,58 @@ test('a rejected value is shown escaped: a zero-width or full-width character ne
     assert.ok(/REJECTED: coalwashMode/.test(t.stdout) && /REJECTED: writeGuard/.test(t.stdout), t.stdout);
     assert.ok(!t.stdout.includes(ZWSP) && !t.stdout.includes(fullWidth('off')), 'escaped, never raw');
   } finally { removeTree(home); removeTree(proj); }
+});
+
+// --- lab 35a H-1 (order 1051): the --json route shows a rejected value as the notice does, escaped and cut -------------------
+// The value a cloned project config holds reaches the agent through /coalwash:stats, which reads `config-status --json`. That
+// route's `value` field is the same escaped, cut text the notice shows (one helper, shownRejectedValue), never the raw value.
+const RLO = String.fromCodePoint(0x202e); // right-to-left override: bidi-capable, never reaches the output raw
+const BSL = String.fromCharCode(92); // a literal backslash, built in code (the escape text the helper writes)
+// shownRejectedValue keeps the first 120 characters of the JSON text (each non-ASCII one as its escape), then marks the cut.
+
+test('H-1: config-status --json shows a 900,000-character project writeGuard value escaped and cut, never raw', () => {
+  const { home, proj } = sandbox();
+  try {
+    write(projectCfgPath(proj), JSON.stringify({ writeGuard: 'B'.repeat(900000) }));
+    const j = runCli(proj, home, ['config-status', '--json']);
+    assert.strictEqual(j.status, 0, j.stderr);
+    assert.ok(j.stdout.length < 4096, `the JSON output is bounded: ${j.stdout.length} characters`);
+    const [r] = JSON.parse(j.stdout).rejected;
+    assert.strictEqual(r.key, 'writeGuard');
+    assert.strictEqual(typeof r.value, 'string', 'the value field carries the shown text, a string');
+    assert.strictEqual(r.value, `"${'B'.repeat(119)}...`, 'cut at 120 characters of the JSON text, the cut marked');
+    const t = runCli(proj, home, ['config-status']);
+    assert.ok(t.stdout.includes(` is ${r.value}, which is not a value CoalWash recognizes`), `the text route shows the same rendering\n${t.stdout}`);
+  } finally { removeTree(home); removeTree(proj); }
+});
+
+test('H-1: config-status --json never carries a bidi override or a zero-width space from a rejected coalwashMode', () => {
+  const { home, proj } = sandbox();
+  try {
+    write(projectCfgPath(proj), JSON.stringify({ coalwashMode: `${RLO}${ZWSP}${'A'.repeat(3000)}` }));
+    const j = runCli(proj, home, ['config-status', '--json']);
+    assert.strictEqual(j.status, 0, j.stderr);
+    assert.ok(!j.stdout.includes(RLO) && !j.stdout.includes(ZWSP), 'neither raw character reaches the JSON');
+    assert.ok(j.stdout.length < 4096, `bounded: ${j.stdout.length} characters`);
+    const [r] = JSON.parse(j.stdout).rejected;
+    assert.strictEqual(r.value, `"${BSL}u202e${BSL}u200b${'A'.repeat(117)}...`, 'escaped, then cut at 120 characters of the JSON text');
+  } finally { removeTree(home); removeTree(proj); }
+});
+
+// --- lab 35a H-2 (order 1051, main's ruling 0 on P-1): a fallback off stops the write guard, and the notices say so -------
+test('H-2: the UNREADABLE notice says the file is not used and that off stops the write guard, both tiers', () => {
+  const mid = 'it is not used, and while it cannot be read every CoalWash safety key reads its safest value, so coalwashMode reads off, which stops every run, nudge and hook, the write guard included, until the file is fixed';
+  assert.strictEqual(unreadableNotice({ tier: 'project', path: '/p/.claude/coal/coalwash.json', reason: 'malformed JSON' }),
+    `UNREADABLE: /p/.claude/coal/coalwash.json exists but is not a readable config (malformed JSON); ${mid} — canonical = .claude/coal/coalwash.json`);
+  assert.strictEqual(unreadableNotice({ tier: 'global', path: '/h/.claude/.coalwash.json', reason: 'a directory' }),
+    `UNREADABLE: /h/.claude/.coalwash.json exists but is not a readable config (a directory); ${mid} — canonical = /h/.claude/.coalwash.json`);
+});
+
+test('H-2: a REJECTED coalwashMode says off stops the write guard; the other keys keep their line', () => {
+  const tail = 'until that file is fixed, and off stops every run and hook, the write guard included';
+  const mode = rejectedNotice({ key: 'coalwashMode', tier: 'project', path: '/p/x.json', value: 'disabled', reads: 'off' });
+  assert.ok(mode.endsWith(tail), mode);
+  const wg = rejectedNotice({ key: 'writeGuard', tier: 'project', path: '/p/x.json', value: 'never', reads: 'on' });
+  assert.ok(wg.endsWith('until that file is fixed'), wg);
+  assert.ok(!wg.includes('write guard included'), wg);
 });
