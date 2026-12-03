@@ -784,3 +784,76 @@ for (const scope of ['project', 'global']) {
     assert.strictEqual(fs.statSync(cfg).mode & 0o777, mode, 'its mode is kept');
   });
 }
+
+// T-31A-Cv-1 (ORDER 1037, item 2 (v); node/runtime.md §5, testing.md's interrupted-write MUST): the GLOBAL config is written
+// through a temp and a rename (a symbolic link's target is written; a hard link is replaced by a new file), never in place. A preload makes
+// the write of the new config body land HALF its bytes and then throw EIO, wherever it is written (a path or a temp's fd):
+// in place, that tears the user's config; through a temp, the config keeps every byte it had and no temp is left beside it.
+test('T-31A-Cv-1: an interrupted GLOBAL config write leaves the config byte-identical and no temp beside it', (t) => {
+  const sb = sandbox(t);
+  const cfg = path.join(sb.home, '.claude', '.coalwash.json');
+  const original = JSON.stringify({ language: 'en', updateCheckDays: 9 }, null, 2) + '\n';
+  fs.writeFileSync(cfg, original);
+  const preload = path.join(sb.root, 'tear.mjs');
+  fs.writeFileSync(preload, [
+    "import fs from 'node:fs';",
+    'const orig = fs.writeFileSync;',
+    'fs.writeFileSync = function (target, data, ...rest) {',
+    "  if (typeof data === 'string' && data.includes('\"language\": \"th\"')) {",
+    '    orig.call(fs, target, data.slice(0, Math.floor(data.length / 2)), ...rest);',
+    "    const e = new Error('injected EIO mid-write'); e.code = 'EIO'; throw e;",
+    '  }',
+    '  return orig.call(fs, target, data, ...rest);',
+    '};',
+    '',
+  ].join('\n'), 'utf8');
+  const r = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, CONFIGURE, '--global', '--language', 'th'], {
+    cwd: sb.proj,
+    encoding: 'utf8',
+    env: { ...process.env, HOME: sb.home, USERPROFILE: sb.home, TEMP: sb.root, TMP: sb.root, TMPDIR: sb.root, CLAUDE_CONFIG_DIR: '' },
+    timeout: 20000,
+  });
+  assert.ok(!(r.error && r.error.code === 'ETIMEDOUT'), 'configure.mjs did not finish within 20000 ms');
+  assert.notStrictEqual(r.status, 0, `a failed write is reported, never a success\n${r.stdout}${r.stderr}`);
+  assert.strictEqual(fs.readFileSync(cfg, 'utf8'), original, 'the global config keeps every byte it had: never torn in place');
+  const left = fs.readdirSync(path.dirname(cfg)).filter((n) => n.startsWith('.coalwash.json') && n !== '.coalwash.json');
+  assert.deepStrictEqual(left, [], 'no temp is left beside the config');
+});
+
+// lab 35a H-3 (order 1051): no code change, the price node/runtime.md section 5 names for a temp-then-rename write. A GLOBAL
+// config that is a hard link (two names, one file) is REPLACED at the written name by a new file; the other name keeps the
+// old content. A symbolic link is still followed (globalWriteTarget). The capability is probed, never decided by platform.
+test('H-3: a hard-linked GLOBAL config becomes a new file at the written name, and the other name keeps the old content', (t) => {
+  const sb = sandbox(t);
+  const cfg = path.join(sb.home, '.claude', '.coalwash.json');
+  const other = path.join(sb.root, 'dotfiles-coalwash.json');
+  const before = JSON.stringify({ updateMode: 'ask' }, null, 2) + '\n';
+  fs.writeFileSync(other, before);
+  try { fs.linkSync(other, cfg); } catch (e) { return t.skip(`cannot make a hard link here (${e.code || e.message})`); }
+  assert.strictEqual(fs.statSync(cfg).nlink, 2, 'fixture: two names, one file');
+  const r = run(sb, ['--global', '--updateMode', 'off']);
+  assert.strictEqual(r.status, 0, `${r.stdout}${r.stderr}`);
+  assert.strictEqual(JSON.parse(fs.readFileSync(cfg, 'utf8')).updateMode, 'off', 'the written name holds the new value');
+  assert.strictEqual(fs.readFileSync(other, 'utf8'), before, 'the other name keeps the old content');
+  assert.strictEqual(fs.statSync(cfg).nlink, 1, 'the written name is a new file, no longer linked');
+  assert.strictEqual(fs.statSync(other).nlink, 1, 'the other name stands alone');
+});
+
+// INSPECT 1053 L4 (order 1054): a GLOBAL config that is a SYMBOLIC link to a file elsewhere (a dotfile manager's layout) is
+// written at the link's target, and the link stays in place (globalWriteTarget). Capability-probed: the link is made, and where
+// it cannot be (EPERM on a Windows box without the symbolic-link privilege), the test skips and says why. A mutant that returns
+// the path as given replaces the link with a plain file, which the isSymbolicLink assertion fails.
+test('L4: a symbolic-linked GLOBAL config keeps its link, and the link\'s target holds the new value', (t) => {
+  const sb = sandbox(t);
+  const cfg = path.join(sb.home, '.claude', '.coalwash.json');
+  const dotfiles = path.join(sb.root, 'dotfiles');
+  fs.mkdirSync(dotfiles);
+  const target = path.join(dotfiles, 'coalwash.json');
+  fs.writeFileSync(target, JSON.stringify({ updateMode: 'ask' }, null, 2) + '\n');
+  try { fs.symlinkSync(target, cfg, 'file'); } catch (e) { return t.skip(`cannot make a symbolic link here (${e.code || e.message})`); }
+  const r = run(sb, ['--global', '--updateMode', 'off']);
+  assert.strictEqual(r.status, 0, `${r.stdout}${r.stderr}`);
+  assert.ok(fs.lstatSync(cfg).isSymbolicLink(), 'the global config path is still a symbolic link');
+  assert.strictEqual(path.resolve(path.dirname(cfg), fs.readlinkSync(cfg)), target, 'the link still points at the same target');
+  assert.strictEqual(JSON.parse(fs.readFileSync(target, 'utf8')).updateMode, 'off', 'the target holds the new value');
+});

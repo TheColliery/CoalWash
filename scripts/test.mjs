@@ -26,6 +26,7 @@ const TESTS = [
   'scripts/lib/class-b.test.mjs',
   'scripts/lib/caliper.test.mjs',
   'scripts/lib/off-gate.test.mjs',
+  'scripts/lib/safety-values.test.mjs',
   'scripts/lib/postwash-look.test.mjs',
   'scripts/lib/printed-fields.test.mjs',
   'scripts/lib/fidelity-gate.test.mjs',
@@ -77,7 +78,9 @@ const TESTS = [
   'scripts/lib/link-fence.test.mjs',
   'scripts/build-plugin.test.mjs',
   'scripts/verify.test.mjs',
+  'scripts/batch.test.mjs', // 1037 (T-31A-Ci-1): a suite run past its named deadline is reported as killed, never as a result
   'scripts/hooks-exec-form.test.mjs',
+  'scripts/ag-hooks.test.mjs', // 1037 item 4 (R6): no tracked hooks.json carries a bare interpreter; each root AG entry spawned as AG starts it
   'scripts/config-keys.test.mjs',
   'scripts/configure.test.mjs',
   'scripts/pointer-check.test.mjs',
@@ -97,6 +100,7 @@ const TESTS = [
   'scripts/lib/ag-conductor.test.mjs', // 29e: the AG transport's hermetic tests (airbag, sweep, gated Stop and SessionStart)
   'scripts/lib/session-files.test.mjs', // 29ig fire 813 (CW-055): both routes' per-session files are swept by the next session
   'scripts/agy-validate.test.mjs', // 29e: the agy validator on this dist; skips visibly where agy is absent
+  'scripts/skill-ag-cut.test.mjs', // 1040 (T-31A-CR2): the Antigravity-only rule ends inside the 24000 bytes AG loads, source and dist
 ];
 
 // CWK-071 (node/runtime.md §7): process.exitCode + a natural exit at all three

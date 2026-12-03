@@ -11,7 +11,12 @@
   // every cut snapshot-backed and revertible.
   // manual = gauge silent, you run /coalwash yourself; off = no wash, archive or
   // RE-TIER run, by hand or ambient, and no hooks (the write guard included); /coalwash:stats,
-  // the restores and the read-only commands still work.
+  // the restores and the read-only commands still work. A word is compared
+  // trimmed of surrounding whitespace and lower-cased; one not in this list (an
+  // unknown word, a non-string) reads as off and is named, never as auto. Every
+  // safety key reads its safest value (updateMode off, writeGuard on, localOnly
+  // true, scanEverything false, estate.deleteCold false) when a value is not
+  // recognized.
   "coalwashMode": "auto",
 
   // Language for prompts and nudges. auto = follow the conversation's language;

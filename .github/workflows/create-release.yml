@@ -1,12 +1,12 @@
 name: create-release
 
-# The sole Release creator for a Coal* room that ships NO claude.ai ZIPs (UMB-182). It posts the Release for
+# The sole Release creator for a room that ships NO claude.ai ZIPs. It posts the Release for
 # ONE tag, derived from that tag's own CHANGELOG entry, and re-reads it byte for byte. No packaging, no assets.
 # A room carries EXACTLY ONE of this file and claude-ai-zips.yml, never both (two workflows creating the same
-# Release is the race UMB-162 closed). The resolve, derive, create and re-read steps are the same lines as
+# Release is a race). The resolve, derive, create and re-read steps are the same lines as
 # claude-ai-zips.yml's; scripts/template-workflows.test.mjs in the .github repo holds the two files to that.
 #
-# TWO WAYS IN, ONE WRITER (UMB-182 posting path; RELEASE-PATTERN.md, "The posting path for a tag that already exists"):
+# TWO WAYS IN, ONE WRITER (RELEASE-PATTERN.md, "The posting path for a tag that already exists"):
 #   1. A stable tag push. The run is the tag's own: its CHANGELOG, its commit.
 #   2. A workflow_dispatch run FROM THE DEFAULT BRANCH with a `tag` input naming a tag that already exists. This
 #      is the path for a tag cut before its room carried this file (a dispatch run uses the workflow file as it
@@ -71,7 +71,7 @@ jobs:
           repoint=''
           ver_re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$'
           pkg_tag_re='^[a-z][a-z0-9]*-v'
-          # UMB3-193: a multi-package repository tags each package line `<pkg>-vX.Y.Z` (RELEASE-PATTERN.md, "The multi-package form"). `pkg` is the
+          # A multi-package repository tags each package line `<pkg>-vX.Y.Z` (RELEASE-PATTERN.md, "The multi-package form"). `pkg` is the
           # package ('' for a bare tag) and `ver` the vX.Y.Z part: stable against pre-release is read off `ver`, never off the whole tag.
           pkg=''
           if [[ "${EVENT}" == "push" ]]; then
@@ -114,8 +114,8 @@ jobs:
               others=0; stable=0; old=''; oldv=''
               while IFS= read -r rel; do
                 [[ -z "${rel}" || "${rel}" == "${tag}" ]] && continue
-                # UMB3-193: the launch form is judged per package line; a Release of another line is neither a stable close nor a re-point candidate. A bare tag skips every
-                # package-prefixed Release the same way (2026-11-12a, CoalLedger t330 #4): counted, it refused a first bare launch or re-pointed the wrong Release.
+                # The launch form is judged per package line; a Release of another line is neither a stable close nor a re-point candidate. A bare tag skips every
+                # package-prefixed Release the same way: counted, it refused a first bare launch or re-pointed the wrong Release.
                 relv="${rel}"
                 if [[ -n "${pkg}" ]]; then [[ "${rel}" == "${pkg}-v"* ]] || continue; relv="${rel#"${pkg}-"}"
                 elif [[ "${rel}" =~ ${pkg_tag_re} ]]; then continue; fi
@@ -140,7 +140,7 @@ jobs:
               echo "::error::launch_form is for a pre-release tag; ${tag} is stable"; exit 1
             fi
           fi
-          # UMB3-193 round 4: a Release is posted only for an ANNOTATED tag, on a push and on a dispatch alike. A lightweight tag is a bare pointer to a commit (no tagger,
+          # A Release is posted only for an ANNOTATED tag, on a push and on a dispatch alike. A lightweight tag is a bare pointer to a commit (no tagger,
           # no message, no signature of its own), and a registry that publishes only from a signed annotated tag could be outrun by a Release for one. The kind is
           # read from the API by the tag's EXACT ref name (a longer tag that only starts with the name is not it), and only for a name in the vX.Y.Z form, so the name is
           # safe in the URL; a pushed tag outside the form is left to the derive step, which refuses it by name. A kind that cannot be read stops the run.
@@ -198,7 +198,7 @@ jobs:
           node-version: 24
           package-manager-cache: false # a restored cache is a poisoning path into a job that can write contents (zizmor cache-poisoning)
 
-      # UMB-182: the previous stable tag feeds the CHANGELOG heading-continuity check (courier C-2);
+      # The previous stable tag feeds the CHANGELOG heading-continuity check;
       # the current Latest decides make_latest, so a Release for an older tag never takes Latest.
       # A 404 on releases/latest means the repo has no Latest yet; any other failure stops the run,
       # never a guess that could move Latest. The launch form has no previous stable tag.
@@ -216,7 +216,7 @@ jobs:
           if [[ "${POST_LAUNCH}" != "true" ]]; then
             # The previous stable tag is the nearest tag reachable from this tag's parent that matches the STRICT stable grammar of its line
             # (`<pkg>-vX.Y.Z` in a multi-package repository, else bare `vX.Y.Z`; nothing after the patch), whatever other tags sit between: a pre-release,
-            # a `.dev1`, a lightweight test tag (UMB3-193 round 2). One topological walk, the tags of each commit, first match wins; no tag is ever retagged for it.
+            # a `.dev1`, a lightweight test tag. One topological walk, the tags of each commit, first match wins; no tag is ever retagged for it.
             stable_re="^${POST_PKG:+${POST_PKG}-}v[0-9]+\.[0-9]+\.[0-9]+$"
             while IFS= read -r decorations; do
               [[ -z "${decorations}" ]] && continue # a commit with no tag prints an empty line
@@ -237,7 +237,7 @@ jobs:
           echo "LATEST_TAG=${latest}" >> "$GITHUB_ENV"
           echo "previous stable tag: ${prev:-none} · current Latest: ${latest:-none}"
 
-      # UMB3-193 round 3: the tag's own CHANGELOG is read first. A tag cut BEFORE its entry existed has no heading for its version, and on a DISPATCH only the script
+      # The tag's own CHANGELOG is read first. A tag cut BEFORE its entry existed has no heading for its version, and on a DISPATCH only the script
       # then reads that version's entry from the default branch's CHANGELOG (`canon` is the dispatch's own commit) and says so in the log; a push has no fallback.
       # Assets and the tree are the tag's own either way.
       - name: Derive the canon Release title + body from CHANGELOG.md
@@ -259,14 +259,14 @@ jobs:
             fi
           done
 
-      # BB-112 (a), CoalLedger issue 25: the launch-form Release is the repository's ONE pre-release Release, and a newer
+      # The launch-form Release is the repository's ONE pre-release Release, and a newer
       # pre-release tag takes it over, so a repository whose only Release is the launch form can carry the newer tag.
       # The gate found the old tag and proved the new one ahead of it. Order: back to a DRAFT, its assets deleted (a room
       # with assets attaches the new tag's as on a first run, and an old checksum file would make the upload decision
       # refuse), THEN the tag moved. Each call is safe to repeat, so a run that died part-way converges
       # when it is run again. It sits after every check above (the derive step and its file check), so a failed derive leaves the old Release as it
       # was, and it never publishes: the publish step stays last. This edits a PUBLISHED Release, a path that Immutable Releases
-      # closes once the owner switches it on (AR-71 (a1), unsigned today): the launch form is re-decided before that switch.
+      # closes once the owner switches it on (not switched on today): the launch form is re-decided before that switch.
       - name: Re-point the launch-form Release to this tag (draft it, empty its assets, move its tag), while no stable Release exists
         if: steps.gate.outputs.post == 'true' && steps.gate.outputs.repoint != ''
         working-directory: tag-src

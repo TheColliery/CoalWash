@@ -10,7 +10,7 @@
 // owner kept allowed under `off`; the restores, which give the user's own bytes back; and every read-only entry.
 
 import os from 'node:os';
-import { loadMergedConfigReport } from './config-load.mjs';
+import { loadMergedConfigReport, rejectedNotice } from './config-load.mjs';
 import { clampedRead } from './config-schema.mjs';
 import { escapeRawControls } from './receipt.mjs';
 
@@ -25,6 +25,16 @@ export function offRefusalLines(source) {
       `CoalWash is switched off: ${where} could not be read (${source.reason || 'unreadable'}), so CoalWash uses its safest setting, "off", until that file is fixed.`,
       'Nothing was changed.',
       'To allow runs again, fix that file or remove it.',
+      '/coalwash:stats still works.',
+    ];
+  }
+  if (source && source.rejected) {
+    // T-31A-P1: the file holds a value CoalWash does not recognize, read as "off"; never claim it holds "off".
+    const shown = rejectedNotice({ key: 'coalwashMode', tier: source.tier, path: where, value: source.value, reads: 'off' });
+    return [
+      `CoalWash is switched off: ${shown.replace(/^REJECTED: /, '')}.`,
+      'Nothing was changed.',
+      'To allow runs again, set coalwashMode in that file to "manual" (runs by hand only) or "auto" (runs by hand and ambient nudges); a quieter value in your other CoalWash config file still applies.',
       '/coalwash:stats still works.',
     ];
   }

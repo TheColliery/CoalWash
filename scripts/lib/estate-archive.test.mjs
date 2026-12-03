@@ -1783,3 +1783,26 @@ test('T76-1: a journal swapped for an old file right after its read is dated by 
     assert.strictEqual(g.mtimeMs, readMtime, `the age is the read file's, not the swapped-in file's (${g.mtimeMs} vs ${readMtime})`);
   } finally { clean(home, proj); }
 });
+
+// T-31A-Cv-2, the estate half (ORDER 1037, item 2 (v); node/runtime.md §5, testing.md's interrupted-write MUST): the key-resolved
+// marker is written through a temp and a rename in its own folder (one folder, so the rename never crosses a device), never in
+// place. A write that lands half its bytes and then throws must leave the marker that was there, readable.
+test('T-31A-Cv-2: an interrupted key-resolved marker write keeps the marker that was there (never torn in place)', (t) => {
+  const { home, proj } = sandbox();
+  try {
+    writeEstateKeyResolvedState(true, home);
+    const orig = fs.writeFileSync;
+    t.mock.method(fs, 'writeFileSync', function (target, data, ...rest) {
+      if (typeof data === 'string' && data.includes('"resolved"')) {
+        orig.call(fs, target, data.slice(0, Math.floor(data.length / 2)), ...rest);
+        const e = new Error('injected EIO mid-write'); e.code = 'EIO'; throw e;
+      }
+      return orig.call(fs, target, data, ...rest);
+    });
+    writeEstateKeyResolvedState(false, home); // fail-silent by contract: it never throws
+    t.mock.restoreAll();
+    assert.strictEqual(readEstateKeyResolvedState(home), true, 'the marker that was there survives a torn write');
+    const dir = path.join(home, '.claude', 'coal', 'coalwash');
+    assert.deepStrictEqual(fs.readdirSync(dir).filter((n) => n.startsWith('estate-cleanup-key.json') && n !== 'estate-cleanup-key.json'), [], 'no temp is left beside the marker');
+  } finally { clean(home, proj); }
+});

@@ -82,7 +82,7 @@ import { CONFIG_SCHEMA, RETIRED_KEYS, validateValue, validateConfig } from './li
 import { parseJsonc } from './lib/jsonc.mjs';
 import { projectConfigPath, projectConfigCandidates, globalConfigPath, loadMergedConfig, findProjectRoot, repoReadOutcome, MAX_CONFIG_BYTES, GLOBAL_ONLY_KEYS, PROJECT_BOUNDED_KEYS } from './lib/config-load.mjs';
 import { plainShellArg } from './lib/ask.mjs';
-import { writeRepoFile, RepoWriteRefused, readOnlyRefusal } from './lib/repo-fs.mjs';
+import { writeRepoFile, RepoWriteRefused, readOnlyRefusal, replaceFile, fileModeOr600 } from './lib/repo-fs.mjs';
 import { escapeRawControls } from './lib/receipt.mjs';
 
 // Prototype-pollution guard. `parseJsonc` already drops these at PARSE (so a
@@ -316,6 +316,18 @@ export function firstWriteTarget(cwd, home) {
   return candidates[0];
 }
 
+// T-31A-Cv-1: the file a GLOBAL write replaces. A SYMBOLIC link is followed and its target is written (CoalMine 3488be1's
+// shape): the temp and the rename happen beside that target, never over the link itself, which would turn it into a plain file.
+// A dangling symbolic link resolves one step to where it points (that file is created). A HARD link has no target to follow:
+// the path is returned as given, so the rename puts a new file at the written name and the file's other names keep the old
+// content (INSPECT 1053 L3; the price of temp-then-rename, node/runtime.md section 5).
+function globalWriteTarget(p) {
+  try { return fs.realpathSync.native(p); } catch (e) { if (!e || e.code !== 'ENOENT') throw e; }
+  let st = null;
+  try { st = fs.lstatSync(p); } catch (e) { if (!e || e.code !== 'ENOENT') throw e; }
+  return st && st.isSymbolicLink() ? path.resolve(path.dirname(p), fs.readlinkSync(p)) : p;
+}
+
 // ponytail: 183 lines at declaration — ONE user-visible transaction, and every
 // early return in it is a REFUSAL that must leave the file untouched. Resolve
 // the target, read, parse, apply, validate, write, report: splitting it hands
@@ -540,12 +552,16 @@ function main() {
   }
   try {
     if (isGlobal) {
-      // The user's own file, written as before (a dotfile manager's link is honoured). Z (T-RD-0444): a read-only file, or one that
-      // cannot be inspected, is refused by name before anything is written, never chmodded and never replaced.
+      // The user's own file: a symbolic link is followed and its target written; a hard link is replaced by a new file at the
+      // written name (globalWriteTarget). Z (T-RD-0444): a read-only file, or one that cannot be
+      // inspected, is refused by name before anything is written, never chmodded and never replaced. T-31A-Cv-1 (node/runtime.md
+      // §5): written through a temp and a rename at the symbolic link's target (its own folder, so the same device), never in place,
+      // so a write that dies mid-way leaves the config it had; the file keeps its mode.
       const ro = readOnlyRefusal(writePath);
       if (ro) throw ro;
-      fs.mkdirSync(path.dirname(writePath), { recursive: true });
-      fs.writeFileSync(writePath, JSON.stringify(next, null, 2) + '\n', 'utf8');
+      const target = globalWriteTarget(writePath);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      replaceFile(target, JSON.stringify(next, null, 2) + '\n', fileModeOr600(target));
     } else {
       // CWK-137: contained in the project root, never through a link (temp + rename).
       writeRepoFile(writePath, JSON.stringify(next, null, 2) + '\n', projectRoot);

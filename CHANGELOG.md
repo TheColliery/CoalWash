@@ -2,6 +2,29 @@
 
 All notable changes to CoalWash are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/) (the version lives in `.claude-plugin/plugin.json`).
 
+## [1.20.0] - 2026-12-02
+
+A safety setting CoalWash does not recognize now reads as its safest value and is named
+
+### Fixed
+
+- A safety setting with a value CoalWash did not recognize read as the schema default, which for `coalwashMode` is `auto`, the loudest value: `" off"` with a space, `false`, `0` or `"disabled"` in your own config left every run and nudge on, with no word about it. Six keys now read an unrecognized value as their safest value: `coalwashMode` `off`, `updateMode` `off`, `writeGuard` `on`, `localOnly` `true`, `scanEverything` `false`, `estate.deleteCold` `false`. A word is compared after its surrounding whitespace is trimmed (spaces, tabs, line breaks, a no-break space, U+3000, a leading or trailing byte-order mark U+FEFF) and it is lower-cased, so `"OFF"` and `" manual "` are the words they spell; a zero-width space (U+200B) or a full-width letter is not trimmed or folded and stays unrecognized, and for the three boolean keys only a JSON `true` or `false` is a value. An absent key keeps its default. A project config can still only quieten these keys. A fallback `off` (an unrecognized `coalwashMode` value, or a config file that cannot be read) is the same `off` as a written one: it stops every run and hook, the write guard included, so while `coalwashMode` reads `off` no write-guard snapshot is taken even though `writeGuard` itself reads `on`. Test: `scripts/lib/safety-values.test.mjs`.
+- A project config that could not be read (malformed JSON, a directory, over the size bound, a link out) was skipped as if it asked for nothing, so a broken file stood in for a quiet one. While either config file cannot be read, the merge now reads each of the six keys as its safest value, as it already did for an unreadable global config, and `coalwashMode` reads `off` (stopping every run and hook, as the previous bullet says). Test: `scripts/lib/safety-values.test.mjs`.
+- Under `coalwashMode: "manual"` the Stop hook could still deliver an automatic-Quick directive, from a crossing armed earlier under `auto` or from a fresh crossing its re-gauge armed. The Stop hook now acts only under `auto`; `manual` means `/coalwash` only. Test: `scripts/lib/conductor.test.mjs`.
+- The global config that `scripts/configure.mjs` writes, and the estate marker, were rewritten in place, so a write that died midway could leave a torn file. Both are now written to a temp file and renamed over the target. For the global config, a symbolic link is followed and its target is the file written; a hard link is replaced by a new file at the written name, so the file's other name keeps the old content. The estate marker is replaced at its own name, and a link there is replaced, never written through. Test: `scripts/configure.test.mjs`, `scripts/lib/estate-archive.test.mjs`.
+
+### Changed
+
+- A padded word in your OWN global config now takes effect where the default used to hold: surrounding whitespace was not tolerated before, so `writeGuard: " off"` read `on` and now reads `off` (the write guard is off), and `updateMode: " auto"` read `ask` and now reads `auto`. Check a global config written by hand for such a value. A project config can still only quieten these keys.
+- A value read as its safest value because it was not recognized is now named, with its file: in `config-status`, in the SessionStart notice (also when the result is `off`, which stayed silent before except for an unreadable global config), and in the `off` refusal, which no longer claims the file holds `off`. The value is shown escaped and cut to a bounded length.
+- A project config that cannot be read now stops the skill in that project (`coalwashMode` reads `off`, which stops every run and hook, the write guard included, as a written `off` does) instead of being skipped; the SessionStart notice names the file and says so.
+
+### Added
+
+- `config-status --json` carries a `rejected` array: one entry per safety value read as its safest value, with `key`, `tier`, `path`, `value` and `reads`. `value` is the same text the notice shows: JSON text with every character outside printable ASCII written as a unicode escape, cut at 120 code points of that text with each escape counting as one, and marked with `...` (so the shown text can run longer than 120 characters); never the raw value.
+
+Two dev-only tools also changed and ship nothing: `scripts/batch.mjs` gets a deadline on its suite run and `scripts/link-check.mjs` loads its git helper inside `main`; a test now pins the Antigravity hook files.
+
 ## [1.19.13] - 2026-12-01
 
 Setting coalwashMode to off now also stops a manual run

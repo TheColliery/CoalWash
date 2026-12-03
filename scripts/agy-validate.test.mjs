@@ -18,8 +18,10 @@ const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const AGY_TIMEOUT_MS = 120000;
 // Pinned to agy 1.4.12's own report on this dist (`agy plugin validate plugin --json`, read 2026-10-31). `commands` and
 // `hooks/hooks.json` are the Claude Code route's files, which AG never loads. `skills/coalwash/SKILL.md` is a body-length
-// finding: AG loads the first 24000 bytes of a 28938-byte body. That is a skill-surface fact, owned by the skill's own belt,
-// and it stays named here until that belt cuts the body.
+// finding: AG loads the first 24000 bytes of a body that is longer (this file measures no body size: the 28938 once written
+// here was the body at the 2026-10-31 reading, and it rots with every edit). That is a skill-surface fact, owned by the
+// skill's own belt, and it stays named here until that belt cuts the body; scripts/skill-ag-cut.test.mjs pins the
+// Antigravity-only rule inside those 24000 bytes (T-31A-CR2).
 const NAMED_WARNING_FILES = ['commands', 'hooks/hooks.json', 'skills/coalwash/SKILL.md'];
 const readJson = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
 
