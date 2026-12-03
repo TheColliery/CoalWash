@@ -1650,6 +1650,7 @@ export function applyPlan(plan, opts = {}) {
       // Returns the count of snapshot restores that FAILED — a non-zero count
       // means the rollback was PARTIAL (some originals could not be restored),
       // which the caller must surface honestly instead of claiming "wholesale".
+      let journalUnrecorded = null; // T-31A-Civ-3
       const rollback = (cause) => {
         let failed = 0;
         let tried = 0;
@@ -1690,7 +1691,9 @@ export function applyPlan(plan, opts = {}) {
         // recoverDangling would clear the journal over a mixed on-disk state.
         journal.status = failed ? 'rollback-failed' : 'rolled-back';
         fence(`the rollback's journal record (the rollback after: ${cause})`, `the rollback had tried every restore from ${snapDir} and every removal of a created file (${failed} failed), and its own journal record was not written; the journal on disk still says the run was applying unless another run has since written its own over it`);
-        try { writeJournal(journal); } catch {}
+        try { writeJournal(journal); } catch (e) {
+          journalUnrecorded = `the rollback's journal record could not be written to ${journalPath} (${(e && e.code) || (e && e.message)}): the journal on disk still says the run was applying, so the next recoverDangling runs this rollback again from ${snapDir}, over anything written to those files since`;
+        }
         return failed;
       };
 
@@ -1741,8 +1744,9 @@ export function applyPlan(plan, opts = {}) {
       } catch (e) {
         if (e && e.robbed) throw e; // a robbed run never rolls back (the fence's comment says why)
         const failed = rollback(e.message);
-        if (failed) return { ok: false, rolledBack: 'partial', restoreFailures: failed, error: `apply failed AND rollback left ${failed} item(s) in a mixed state (an original that could not be restored, a created file that could not be removed, or a stranded tmp) — memory may be mixed; snapshot kept at ${snapDir}: ${e.message}` };
-        return { ok: false, rolledBack: true, error: `apply failed at a step — snapshot restored: ${e.message}` };
+        const res = failed ? { ok: false, rolledBack: 'partial', restoreFailures: failed, error: `apply failed AND rollback left ${failed} item(s) in a mixed state (an original that could not be restored, a created file that could not be removed, or a stranded tmp) — memory may be mixed; snapshot kept at ${snapDir}: ${e.message}` }
+          : { ok: false, rolledBack: true, error: `apply failed at a step — snapshot restored: ${e.message}` };
+        return journalUnrecorded ? { ...res, journalUnrecorded, error: withSentence(res.error, journalUnrecorded) } : res;
       }
 
       // ---- commit: mark, clear the WAL, sweep old snapshots (keep the newest N) ----
@@ -2027,7 +2031,7 @@ export function sweepSnapshots(txDir, keep = KEEP_SNAPSHOTS) {
 // from this list while the body returned it, and it is the one a caller must
 // branch on — it is the only outcome that leaves the store in a MIXED state:
 //   'rolled-back'  — the snapshot was replayed in full; nothing left to do.
-//   'partial'      — some restore FAILED or some target was REFUSED (out-of-root
+//   'partial'      — some restore or created-file removal FAILED or some target was REFUSED (out-of-root
 //                    OR pinned — the pin promise binds this door too, N3). The
 //                    journal and snapshot are KEPT for a human; the run is NOT
 //                    clean. Carries { restored, restoreFailures, refusedOutOfRoot,
@@ -2306,13 +2310,14 @@ function recoverDanglingHeld(projectRoot, opts, held) {
         // Checking one spelling and acting on another lets the OS re-resolve the
         // path a second time (THE PROVENANCE RULE's fourth clause); the restore
         // loop above was fixed for this and this line was written after the rule.
-        try { fs.rmSync(p, { force: true }); } catch {}
+        // T-31A-Civ-1: a create that lingers is a mixed state, counted like the in-process rollback's; the journal stays.
+        try { fs.rmSync(p, { force: true }); } catch { if (fs.existsSync(p)) failed++; }
       }
     }
     // Only clear the WAL when the recovery was CLEAN. A partial/refused replay keeps
     // the journal + snapshot for a human (never report a mixed state as done).
     if (failed || refused || refusedPinned || refusedGit) {
-      return { recovered: 'partial', restored, restoreFailures: failed, refusedOutOfRoot: refused, refusedPinned, refusedGit, error: `recovery incomplete — ${failed} restore failure(s), ${refused} target(s) refused as out-of-root or as a create whose copy could not be binned, ${refusedPinned} refused as pinned, ${refusedGit} refused as inside a .git directory; journal + snapshot kept at ${snapDir}` };
+      return { recovered: 'partial', restored, restoreFailures: failed, refusedOutOfRoot: refused, refusedPinned, refusedGit, error: `recovery incomplete — ${failed} restore or removal failure(s), ${refused} target(s) refused as out-of-root or as a create whose copy could not be binned, ${refusedPinned} refused as pinned, ${refusedGit} refused as inside a .git directory; journal + snapshot kept at ${snapDir}` };
     }
     fs.rmSync(journalPath, { force: true });
     return { recovered: 'rolled-back', restored };

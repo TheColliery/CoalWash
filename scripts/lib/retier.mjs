@@ -814,7 +814,7 @@ export function moveVerify({ origIndex, indexNew, overflowText, movedLines }) {
 
 // Restore applyPlan's own verified snapshot after a post-commit probe miss:
 // copy every manifest entry back, remove this run's created files. Returns
-// the count of restore FAILURES (0 = clean), -1 when the manifest is unreadable.
+// the count of restore and removal FAILURES (0 = clean), -1 when the manifest is unreadable.
 //
 // H1 CONTAINMENT: the manifest is on-disk data — a poisoned manifest.json must
 // not aim a copy/rm at an arbitrary absolute path (the recoverDangling class,
@@ -858,7 +858,7 @@ export function rollbackFromSnapshot(snapshotDir, createdPaths = [], trustedRoot
   }
   for (const p of createdPaths) {
     const pp = physicalForCreate(p);
-    if (pp && containedIn(pp, roots)) { try { fs.rmSync(p, { force: true }); } catch {} } // never rm outside a trusted root
+    if (pp && containedIn(pp, roots)) { try { fs.rmSync(p, { force: true }); } catch { if (fs.existsSync(p)) failed++; } } // never rm outside a trusted root
   }
   return failed;
 }
@@ -1121,7 +1121,7 @@ export function runRetier({
       return {
         ok: false,
         rolledBack: failed === 0 ? true : 'partial',
-        error: `top-anchor survival probe THREW (${e.message}) — run rolled back${failed ? ` (${failed} restore failure(s) — check snapshot ${r.snapshotDir})` : ''}`,
+        error: `top-anchor survival probe THREW (${e.message}) — run rolled back${failed ? ` (${failed} restore or removal failure(s) — check snapshot ${r.snapshotDir})` : ''}`,
         // grad7 ruling Root D: applyPlan's own per-file refusals (e.g. a
         // bin-stash failure) describe what happened during the now-rolled-
         // back apply — real diagnostic context, not something the rollback
@@ -1142,7 +1142,7 @@ export function runRetier({
         ok: false,
         rolledBack: failed === 0 ? true : 'partial',
         anchorMisses: misses,
-        error: `top-anchor survival probe FAILED (${misses.length} of ${anchors.length} anchors unresolved) — run rolled back${failed ? ` (${failed} restore failure(s) — check snapshot ${r.snapshotDir})` : ''}`,
+        error: `top-anchor survival probe FAILED (${misses.length} of ${anchors.length} anchors unresolved) — run rolled back${failed ? ` (${failed} restore or removal failure(s) — check snapshot ${r.snapshotDir})` : ''}`,
         flagged: r.flagged || [], // grad7 ruling Root D — see the sibling throw-path return above
       };
     }

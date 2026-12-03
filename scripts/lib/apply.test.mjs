@@ -6017,3 +6017,56 @@ test('L931-2: the three KEEPS-GATE advice forms stand apart, and a run that meet
   const other = gateAdvice((f) => keepsBreaker('unparseable', f), null);
   assert.ok(other.endsWith(`; ${READABLE_ADVICE}, then run again`) && !other.includes(EMPTY_ADVICE), 'the readability form alone: ' + other);
 });
+
+// T-31A-Civ-1 (rulings-1032): recoverDangling's removal of a plan-created file used to swallow a failure, drop the journal and
+// answer 'rolled-back' over a store that still held the file. It counts it like the in-process twin, and keeps the journal.
+test('T-31A-Civ-1: recoverDangling reports partial and keeps the journal when a created file cannot be removed, and a later run completes the undo', (t) => {
+  const { proj, store } = sandbox();
+  try {
+    const target = path.join(store, 'new.md');
+    write(target, 'CREATED BY THE INTERRUPTED RUN');
+    const txDir = txDirFor(proj);
+    const snapDir = path.join(txDir, 'snap-1');
+    fs.mkdirSync(snapDir, { recursive: true });
+    fs.writeFileSync(path.join(snapDir, 'manifest.json'), '[]');
+    fs.writeFileSync(path.join(snapDir, 'snap.complete'), '1');
+    const journalPath = path.join(txDir, 'journal.json');
+    fs.writeFileSync(journalPath, JSON.stringify({
+      version: 1, status: 'applying', snapDir, roots: [store],
+      steps: [{ i: 0, type: 'create', path: target, status: 'done' }],
+    }));
+    const real = fs.rmSync;
+    t.mock.method(fs, 'rmSync', (p, ...rest) => {
+      if (String(p) === target) { const e = new Error('injected EPERM'); e.code = 'EPERM'; throw e; }
+      return real.call(fs, p, ...rest);
+    });
+    const r = recoverDangling(proj);
+    t.mock.restoreAll();
+    assert.strictEqual(r.recovered, 'partial', 'a lingering created file is never a clean rollback: ' + JSON.stringify(r));
+    assert.strictEqual(r.restoreFailures, 1);
+    assert.match(String(r.error), /removal/);
+    assert.strictEqual(fs.existsSync(target), true);
+    assert.strictEqual(fs.existsSync(journalPath), true, 'the journal stays, so the undo can run again');
+    assert.strictEqual(recoverDangling(proj).recovered, 'rolled-back');
+    assert.strictEqual(fs.existsSync(target), false);
+  } finally { clean(proj); }
+});
+
+// T-31A-Civ-3: the journal record of an in-process rollback used to be swallowed. The files are back, but the journal on disk
+// still says 'applying', so the next recoverDangling replays the snapshot: the result says so and names the journal.
+test('T-31A-Civ-3: a rollback whose journal record cannot be written names the journal on the result', () => {
+  const { proj, store } = sandbox();
+  const journalPath = path.join(txDirFor(proj), 'journal.json');
+  __testHooks.onFence = (where) => {
+    if (where.startsWith('step 1 of')) throw new Error('injected step failure');
+    // a directory at the journal's name: the temp-then-rename over it cannot land
+    if (where.startsWith("the rollback's journal record")) { fs.rmSync(journalPath, { force: true }); fs.mkdirSync(path.join(journalPath, 'held'), { recursive: true }); }
+  };
+  try {
+    const r = apply(planFor(proj, store, [{ type: 'create', path: path.join(store, 'new.md'), content: 'x' }]));
+    assert.strictEqual(r.ok, false, JSON.stringify(r));
+    assert.strictEqual(r.rolledBack, true, 'every restore and removal succeeded: ' + r.error);
+    assert.ok(String(r.journalUnrecorded).includes(journalPath), 'a note names the journal: ' + JSON.stringify(r));
+    assert.ok(r.error.includes(r.journalUnrecorded), 'and the error carries it');
+  } finally { __testHooks.onFence = null; clean(proj); }
+});
