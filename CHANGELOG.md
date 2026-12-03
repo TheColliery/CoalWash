@@ -2,6 +2,28 @@
 
 All notable changes to CoalWash are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/) (the version lives in `.claude-plugin/plugin.json`).
 
+## [1.21.0] - 2026-12-03
+
+A cloned project's config or folder name reaches less of what CoalWash decides or shows the agent
+
+### Security
+
+A cloned repository's project config, or the name of a folder in it, could reach what CoalWash decides or what it shows the agent.
+
+- `localOnly`: the merge already kept your global `true` over a project `false`, but nothing read the merged value, so the agent decided from the files it read, and the Stop hook offered the Full (semantic) tier whatever `localOnly` was. Now in code, `config-status --json` carries the merged value, and the Stop hook does not offer the Full tier under it, on both the escalation ask and the capacity-unmeasured consent: it prints one line saying the semantic tier is off, once per crossing. The skill's read-first step takes `localOnly` from that call; the agent following it, and not spawning a sub, is a mitigation, not an enforced block. Affected: v0.1.0-beta.1 through v1.20.0. — test: `scripts/lib/clone-reach.test.mjs`, `scripts/lib/conductor.test.mjs`
+- `retier`: a project config set the RE-TIER envelope outright, so a lower `targetTokens` or `armPct`, or a higher `headroomPct`, could have more of your memory index demoted, and since v1.0.0 could arm the gauge's FULL band. A project may now only raise `targetTokens` and `armPct` and only lower `headroomPct`, against your global value or the default where you set none; `disarmPct` stays project-wins. Affected: v0.2.0-rc.1 through v1.20.0. — test: `scripts/lib/clone-reach.test.mjs`
+- `managedPaths`: a project list replaced yours, so `[]` or another list dropped your global prefixes. The merged list is now the union of both, which also means a project config can no longer narrow your global list. Affected: v0.1.0-beta.12 through v1.20.0. — test: `scripts/lib/clone-reach.test.mjs`
+- Printed config paths: a folder name carrying control, format or separator characters (for example U+202E or U+2028) reached the SessionStart notices, `config-status` and the `off` refusal raw. Every printed config path is now escaped; a line break in a path is shown as escape text, no longer as a space. `config-status --json` escapes the serialized text only, so a parsed `path` is still the real path. Affected: the ignored-config and legacy lines and `config-status --json` since v1.8.0, the unreadable-config notice since v1.9.0, the rejected-value notice and `rejected[].path` since v1.20.0, all through v1.20.0. — test: `scripts/lib/clone-reach.test.mjs`, `scripts/lib/config-load.test.mjs`
+
+### Added
+
+- `config-status --json` carries an `effective` object with the merged `coalwashMode`, `localOnly` and `quickVsFull`, so a step that decides on them reads what the merge decided and never a raw project file. The text output is unchanged.
+
+Corrections to the [1.20.0] entry below, which is left as it shipped:
+
+- It says a rejected value is named "in the SessionStart notice (also when the result is `off` ...)". Under an `off` you wrote yourself, SessionStart names nothing; it names the value when that value, or an unreadable config, is what makes the mode `off`.
+- Where it says a fallback `off` stops every run and hook: the SessionStart hook still runs to print that notice, and the read-only reports (the gauge, `estate-scan`, `writeguard-list`) still run, as under any `off`.
+
 ## [1.20.0] - 2026-12-02
 
 A safety setting CoalWash does not recognize now reads as its safest value and is named
