@@ -21,7 +21,7 @@ A safety setting CoalWash does not recognize now reads as its safest value and i
 
 ### Added
 
-- `config-status --json` carries a `rejected` array: one entry per safety value read as its safest value, with `key`, `tier`, `path`, `value` and `reads`. `value` is the same text the notice shows: JSON text with every character outside printable ASCII written as a unicode escape, cut at 120 characters and marked with `...`; never the raw value.
+- `config-status --json` carries a `rejected` array: one entry per safety value read as its safest value, with `key`, `tier`, `path`, `value` and `reads`. `value` is the same text the notice shows: JSON text with every character outside printable ASCII written as a unicode escape, cut at 120 code points of that text with each escape counting as one, and marked with `...` (so the shown text can run longer than 120 characters); never the raw value.
 
 Two dev-only tools also changed and ship nothing: `scripts/batch.mjs` gets a deadline on its suite run and `scripts/link-check.mjs` loads its git helper inside `main`; a test now pins the Antigravity hook files.
 
