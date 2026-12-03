@@ -316,9 +316,11 @@ export function firstWriteTarget(cwd, home) {
   return candidates[0];
 }
 
-// T-31A-Cv-1: the file a GLOBAL write replaces. A dotfile manager's link is honoured by writing its REAL file (CoalMine 3488be1's
-// shape): the temp and the rename happen beside that file, never over the link itself, which would turn it into a plain file. A
-// dangling link resolves one step to where it points (that file is created); no link is the path as given.
+// T-31A-Cv-1: the file a GLOBAL write replaces. A SYMBOLIC link is followed and its target is written (CoalMine 3488be1's
+// shape): the temp and the rename happen beside that target, never over the link itself, which would turn it into a plain file.
+// A dangling symbolic link resolves one step to where it points (that file is created). A HARD link has no target to follow:
+// the path is returned as given, so the rename puts a new file at the written name and the file's other names keep the old
+// content (INSPECT 1053 L3; the price of temp-then-rename, node/runtime.md section 5).
 function globalWriteTarget(p) {
   try { return fs.realpathSync.native(p); } catch (e) { if (!e || e.code !== 'ENOENT') throw e; }
   let st = null;
@@ -550,9 +552,10 @@ function main() {
   }
   try {
     if (isGlobal) {
-      // The user's own file; a dotfile manager's link is honoured. Z (T-RD-0444): a read-only file, or one that cannot be
+      // The user's own file: a symbolic link is followed and its target written; a hard link is replaced by a new file at the
+      // written name (globalWriteTarget). Z (T-RD-0444): a read-only file, or one that cannot be
       // inspected, is refused by name before anything is written, never chmodded and never replaced. T-31A-Cv-1 (node/runtime.md
-      // §5): written through a temp and a rename at the link's REAL file (its own folder, so the same device), never in place,
+      // §5): written through a temp and a rename at the symbolic link's target (its own folder, so the same device), never in place,
       // so a write that dies mid-way leaves the config it had; the file keeps its mode.
       const ro = readOnlyRefusal(writePath);
       if (ro) throw ro;

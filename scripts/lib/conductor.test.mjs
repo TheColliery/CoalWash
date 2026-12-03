@@ -1994,7 +1994,7 @@ test('CWK-081 (3): the FULL(capacity) surface speaks at most ONCE per session â€
 const UNREADABLE_DASH = 'â€”';
 const PROJECT_CANON = '.claude/coal/coalwash.json';
 // Lab 35a H-2 (order 1051): the middle clause says what CoalWash does with an unreadable config since 1.20.0.
-const UNREADABLE_MID = 'it is not used, and while it cannot be read every CoalWash safety key reads its safest value, so coalwashMode reads off, which stops every run, nudge and hook, the write guard included, until the file is fixed';
+const UNREADABLE_MID = 'it is not used, and while it cannot be read each of the six CoalWash safety keys reads its safest value, so coalwashMode reads off, which stops every run, nudge and hook, the write guard included, until the file is fixed';
 const unreadableLine = (p, reason, canonical) =>
   `[CoalWash] UNREADABLE: ${p} exists but is not a readable config (${reason}); ${UNREADABLE_MID} ${UNREADABLE_DASH} canonical = ${canonical}`;
 const rootLegacyConfig = (proj) => path.join(proj, '.coalwash.json'); // the sandbox()'s own project config: the walk's winner

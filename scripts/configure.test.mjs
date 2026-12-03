@@ -786,7 +786,7 @@ for (const scope of ['project', 'global']) {
 }
 
 // T-31A-Cv-1 (ORDER 1037, item 2 (v); node/runtime.md §5, testing.md's interrupted-write MUST): the GLOBAL config is written
-// through a temp and a rename at the real file (a dotfile manager's link is still honoured), never in place. A preload makes
+// through a temp and a rename (a symbolic link's target is written; a hard link is replaced by a new file), never in place. A preload makes
 // the write of the new config body land HALF its bytes and then throw EIO, wherever it is written (a path or a temp's fd):
 // in place, that tears the user's config; through a temp, the config keeps every byte it had and no temp is left beside it.
 test('T-31A-Cv-1: an interrupted GLOBAL config write leaves the config byte-identical and no temp beside it', (t) => {
@@ -837,4 +837,23 @@ test('H-3: a hard-linked GLOBAL config becomes a new file at the written name, a
   assert.strictEqual(fs.readFileSync(other, 'utf8'), before, 'the other name keeps the old content');
   assert.strictEqual(fs.statSync(cfg).nlink, 1, 'the written name is a new file, no longer linked');
   assert.strictEqual(fs.statSync(other).nlink, 1, 'the other name stands alone');
+});
+
+// INSPECT 1053 L4 (order 1054): a GLOBAL config that is a SYMBOLIC link to a file elsewhere (a dotfile manager's layout) is
+// written at the link's target, and the link stays in place (globalWriteTarget). Capability-probed: the link is made, and where
+// it cannot be (EPERM on a Windows box without the symbolic-link privilege), the test skips and says why. A mutant that returns
+// the path as given replaces the link with a plain file, which the isSymbolicLink assertion fails.
+test('L4: a symbolic-linked GLOBAL config keeps its link, and the link\'s target holds the new value', (t) => {
+  const sb = sandbox(t);
+  const cfg = path.join(sb.home, '.claude', '.coalwash.json');
+  const dotfiles = path.join(sb.root, 'dotfiles');
+  fs.mkdirSync(dotfiles);
+  const target = path.join(dotfiles, 'coalwash.json');
+  fs.writeFileSync(target, JSON.stringify({ updateMode: 'ask' }, null, 2) + '\n');
+  try { fs.symlinkSync(target, cfg, 'file'); } catch (e) { return t.skip(`cannot make a symbolic link here (${e.code || e.message})`); }
+  const r = run(sb, ['--global', '--updateMode', 'off']);
+  assert.strictEqual(r.status, 0, `${r.stdout}${r.stderr}`);
+  assert.ok(fs.lstatSync(cfg).isSymbolicLink(), 'the global config path is still a symbolic link');
+  assert.strictEqual(path.resolve(path.dirname(cfg), fs.readlinkSync(cfg)), target, 'the link still points at the same target');
+  assert.strictEqual(JSON.parse(fs.readFileSync(target, 'utf8')).updateMode, 'off', 'the target holds the new value');
 });

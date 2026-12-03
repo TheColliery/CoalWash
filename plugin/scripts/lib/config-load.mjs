@@ -883,11 +883,11 @@ function readJsonc(file, root = null) {
 // there, because a global config has no project location to move to and a project path would send the user
 // to the wrong place. Line breaks in the path are neutralized: a path is built from directory names a cloned
 // repo chose, and this text lands in the agent's context (security.md, log injection).
-// Named divergence (lab 35a H-2, order 1051): the flock's UNREADABLE string (UMB-174 (b), CWK-135 (a)) keeps its opening and its closing here; its middle clause differs because CoalWash's behaviour differs since 1.20.0 (an unreadable config is not used, and every safety key reads its safest value, so the mode reads off and the write guard stops).
+// Named divergence (lab 35a H-2, order 1051): the flock's UNREADABLE string (UMB-174 (b), CWK-135 (a)) keeps its opening and its closing here; its middle clause differs because CoalWash's behaviour differs since 1.20.0 (an unreadable config is not used, and each of the six safety keys reads its safest value, so the mode reads off and the write guard stops).
 export function unreadableNotice({ tier, path: p, reason }) {
   const shown = String(p).replace(/[\r\n]+/g, ' ');
   const canonical = tier === 'global' ? shown : '.claude/coal/coalwash.json';
-  return `UNREADABLE: ${shown} exists but is not a readable config (${reason}); it is not used, and while it cannot be read every CoalWash safety key reads its safest value, so coalwashMode reads off, which stops every run, nudge and hook, the write guard included, until the file is fixed — canonical = ${canonical}`;
+  return `UNREADABLE: ${shown} exists but is not a readable config (${reason}); it is not used, and while it cannot be read each of the six CoalWash safety keys reads its safest value, so coalwashMode reads off, which stops every run, nudge and hook, the write guard included, until the file is fixed — canonical = ${canonical}`;
 }
 
 // board #55 (owner-ordered): the PLATFORM's own `cleanupPeriodDays` (Claude Code's session-

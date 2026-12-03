@@ -267,7 +267,7 @@ test('H-1: config-status --json never carries a bidi override or a zero-width sp
 
 // --- lab 35a H-2 (order 1051, main's ruling 0 on P-1): a fallback off stops the write guard, and the notices say so -------
 test('H-2: the UNREADABLE notice says the file is not used and that off stops the write guard, both tiers', () => {
-  const mid = 'it is not used, and while it cannot be read every CoalWash safety key reads its safest value, so coalwashMode reads off, which stops every run, nudge and hook, the write guard included, until the file is fixed';
+  const mid = 'it is not used, and while it cannot be read each of the six CoalWash safety keys reads its safest value, so coalwashMode reads off, which stops every run, nudge and hook, the write guard included, until the file is fixed';
   assert.strictEqual(unreadableNotice({ tier: 'project', path: '/p/.claude/coal/coalwash.json', reason: 'malformed JSON' }),
     `UNREADABLE: /p/.claude/coal/coalwash.json exists but is not a readable config (malformed JSON); ${mid} — canonical = .claude/coal/coalwash.json`);
   assert.strictEqual(unreadableNotice({ tier: 'global', path: '/h/.claude/.coalwash.json', reason: 'a directory' }),
