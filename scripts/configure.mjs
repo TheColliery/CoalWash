@@ -626,7 +626,7 @@ function main() {
       const effective = loadMergedConfig({ cwd: process.cwd() });
       clamped = edits
         .map((e) => ({ key: e.segs.join('.'), wrote: e.value, reads: valueAtPath(effective, e.segs) }))
-        .filter((x) => JSON.stringify(x.wrote) !== JSON.stringify(x.reads));
+        .filter((x) => notReadAsWritten(x.key, x.wrote, x.reads));
     } catch (e) {
       // Degrade to a NAMED unknown, never to silence and never to a false
       // success: the write happened, and we simply cannot say which values a
@@ -640,36 +640,64 @@ function main() {
       console.log(`Successfully updated configuration in: ${escapeRawControls(String(writePath))}`);
     }
     console.log(JSON.stringify(next, null, 2));
-    for (const c of clamped) {
-      console.warn(`\nWarning: ${c.key} will NOT be read at the value you set.`);
-      console.warn(`  written: ${JSON.stringify(c.wrote)}    every read returns: ${JSON.stringify(c.reads) ?? 'unset (the default)'}`);
-      if (GLOBAL_ONLY_KEYS.includes(c.key)) {
-        // CWK-137 D3: a REACH key, not a consent key -- no "safer value" is involved, so the consent-clamp story below would be false.
-        console.warn('  This key is read from the GLOBAL config only: a cloned repo ships a project config,');
-        console.warn('  and it must not be able to choose where your own session transcripts are archived.');
-      } else if (PROJECT_BOUNDED_KEYS.includes(c.key)) {
-        // R14 E1: a value a project may move in one direction only (config-load.mjs mergeObjectKey): a runBudget field and purgeAfterDays
-        // only LOWER, compressAfterDays only RAISE -- not a consent value either, so each key gets its own reason.
-        console.warn(c.key === 'estate.purgeAfterDays'
-          ? '  A project config may only bring the cold boundary earlier (at or below your own purgeAfterDays; 0, "never cold", counts as the highest), whether or not estate.deleteCold is true in your own config,'
-          : c.key === 'estate.compressAfterDays'
-            ? '  A project config may only keep sessions active longer (at or above your own compressAfterDays), whether or not estate.deleteCold is true in your own config,'
-            : c.key === 'estate.maxGenerations'
-              ? '  A project config may only LOWER how many earlier copies a session keeps (at or below your own estate.maxGenerations),'
-              : '  A project config may only LOWER a work limit, with a number the schema accepts,');
-        console.warn('  because a cloned repo ships a project config and it must not be able to widen what an estate run archives and removes.');
-      } else {
-        console.warn('  A consent-bearing key merges SAFER-VALUE-WINS (hooks-safety.md §9): a project');
-        console.warn('  config may make it quieter, never weaker, because a cloned repo ships a project');
-        console.warn('  config and its bytes are indistinguishable from yours.');
-      }
-      console.warn(`  To make this take effect, set it on the GLOBAL layer instead:`);
-      // The hint is meant to be copied into a shell, so the value prints only when a shell reads it as one plain word (ask.mjs plainShellArg).
-      const rawValue = typeof c.wrote === 'string' ? c.wrote : JSON.stringify(c.wrote);
-      const hintValue = plainShellArg(String(rawValue)) ? `"${rawValue}"` : '<the value above>';
-      console.warn(`      node scripts/configure.mjs --global --${escapeRawControls(String(c.key))} ${hintValue}`);
-    }
+    for (const c of clamped) for (const line of clampWarningLines(c)) console.warn(line);
   }
+}
+
+// INSPECT 1060 F1 (order 1062): is a written value NOT what a reader gets? managedPaths is read as the UNION of the global and
+// project lists (config-load.mjs mergeSafety, T-35A-M1), so it is not read as written only when a written entry is missing from
+// the read; the global's extra entries are the union working. Every other key is compared whole.
+export function notReadAsWritten(key, wrote, reads) {
+  if (key === 'managedPaths' && Array.isArray(wrote)) return !Array.isArray(reads) || wrote.some((entry) => !reads.includes(entry));
+  return JSON.stringify(wrote) !== JSON.stringify(reads);
+}
+
+// The warning for one value that will not be read as written, one string per line (the first opens with a blank line). Each kind of
+// bound gets its own reason, because the consent-clamp explanation is false for every kind but the consent keys.
+export function clampWarningLines(c) {
+  const lines = [
+    `\nWarning: ${c.key} will NOT be read at the value you set.`,
+    `  written: ${JSON.stringify(c.wrote)}    every read returns: ${JSON.stringify(c.reads) ?? 'unset (the default)'}`,
+  ];
+  if (c.key === 'managedPaths') {
+    // INSPECT 1060 F1: no --global remedy. Setting the list on the global layer REPLACES the user's global list, the narrowing the
+    // union exists to stop; a project entry is read beside the global's, so only an entry the read lacks reaches this line.
+    lines.push("  managedPaths is read as the union of your global and project lists: a project config adds paths, never drops the global's.");
+    lines.push('  An entry missing from the read above is not read from this file (an entry that is not a string never is).');
+    return lines;
+  }
+  if (GLOBAL_ONLY_KEYS.includes(c.key)) {
+    // CWK-137 D3: a REACH key, not a consent key -- no "safer value" is involved, so the consent-clamp story below would be false.
+    lines.push('  This key is read from the GLOBAL config only: a cloned repo ships a project config,');
+    lines.push('  and it must not be able to choose where your own session transcripts are archived.');
+  } else if (PROJECT_BOUNDED_KEYS.includes(c.key)) {
+    // R14 E1: a value a project may move in one direction only (config-load.mjs mergeObjectKey): a runBudget field and purgeAfterDays
+    // only LOWER, compressAfterDays only RAISE -- not a consent value either, so each key gets its own reason.
+    lines.push(c.key === 'estate.purgeAfterDays'
+      ? '  A project config may only bring the cold boundary earlier (at or below your own purgeAfterDays; 0, "never cold", counts as the highest), whether or not estate.deleteCold is true in your own config,'
+      : c.key === 'estate.compressAfterDays'
+        ? '  A project config may only keep sessions active longer (at or above your own compressAfterDays), whether or not estate.deleteCold is true in your own config,'
+        : c.key === 'estate.maxGenerations'
+          ? '  A project config may only LOWER how many earlier copies a session keeps (at or below your own estate.maxGenerations),'
+          : '  A project config may only LOWER a work limit, with a number the schema accepts,');
+    lines.push('  because a cloned repo ships a project config and it must not be able to widen what an estate run archives and removes.');
+  } else if (c.key.startsWith('retier.')) {
+    // INSPECT 1060 F2: the RE-TIER envelope is bounded by direction (config-load.mjs mergeObjectKey, T-35A-M2), not a consent value.
+    // retier stays out of PROJECT_BOUNDED_KEYS (that list drives the estate hints), so this branch keys on the prefix.
+    lines.push('  The RE-TIER envelope is bounded by direction: a project config may only RAISE targetTokens and armPct and only LOWER headroomPct');
+    lines.push('  (against your own values, else the defaults), because a cloned repo ships a project config and it must not be able to make a run');
+    lines.push('  demote more of your memory index than your own envelope would.');
+  } else {
+    lines.push('  A consent-bearing key merges SAFER-VALUE-WINS (hooks-safety.md §9): a project');
+    lines.push('  config may make it quieter, never weaker, because a cloned repo ships a project');
+    lines.push('  config and its bytes are indistinguishable from yours.');
+  }
+  lines.push('  To make this take effect, set it on the GLOBAL layer instead:');
+  // The hint is meant to be copied into a shell, so the value prints only when a shell reads it as one plain word (ask.mjs plainShellArg).
+  const rawValue = typeof c.wrote === 'string' ? c.wrote : JSON.stringify(c.wrote);
+  const hintValue = plainShellArg(String(rawValue)) ? `"${rawValue}"` : '<the value above>';
+  lines.push(`      node scripts/configure.mjs --global --${escapeRawControls(String(c.key))} ${hintValue}`);
+  return lines;
 }
 
 // RUN ONLY AS THE ENTRY POINT. The test file imports flattenSchema/parseValue/

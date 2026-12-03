@@ -267,7 +267,7 @@ test('H-1: config-status --json never carries a bidi override or a zero-width sp
 
 // --- lab 35a H-2 (order 1051, main's ruling 0 on P-1): a fallback off stops the write guard, and the notices say so -------
 test('H-2: the UNREADABLE notice says the file is not used and that off stops the write guard, both tiers', () => {
-  const mid = 'it is not used, and while it cannot be read each of the six CoalWash safety keys reads its safest value, so coalwashMode reads off, which stops every run, nudge and hook, the write guard included, until the file is fixed';
+  const mid = 'it is not used, and while it cannot be read each of the six CoalWash safety keys reads its safest value, so coalwashMode reads off, under which no wash, archive or RE-TIER runs and no hook washes or guards, the write guard included, though this notice and the read-only reports (stats and gauge) still run, until the file is fixed';
   assert.strictEqual(unreadableNotice({ tier: 'project', path: '/p/.claude/coal/coalwash.json', reason: 'malformed JSON' }),
     `UNREADABLE: /p/.claude/coal/coalwash.json exists but is not a readable config (malformed JSON); ${mid} — canonical = .claude/coal/coalwash.json`);
   assert.strictEqual(unreadableNotice({ tier: 'global', path: '/h/.claude/.coalwash.json', reason: 'a directory' }),
@@ -275,7 +275,7 @@ test('H-2: the UNREADABLE notice says the file is not used and that off stops th
 });
 
 test('H-2: a REJECTED coalwashMode says off stops the write guard; the other keys keep their line', () => {
-  const tail = 'until that file is fixed, and off stops every run and hook, the write guard included';
+  const tail = 'until that file is fixed, and under off no wash, archive or RE-TIER runs and no hook washes or guards, the write guard included, though this notice and the read-only reports (stats and gauge) still run';
   const mode = rejectedNotice({ key: 'coalwashMode', tier: 'project', path: '/p/x.json', value: 'disabled', reads: 'off' });
   assert.ok(mode.endsWith(tail), mode);
   const wg = rejectedNotice({ key: 'writeGuard', tier: 'project', path: '/p/x.json', value: 'never', reads: 'on' });

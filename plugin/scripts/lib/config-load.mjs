@@ -892,7 +892,7 @@ function readJsonc(file, root = null) {
 export function unreadableNotice({ tier, path: p, reason }) {
   const shown = escapeRawControls(String(p));
   const canonical = tier === 'global' ? shown : '.claude/coal/coalwash.json';
-  return `UNREADABLE: ${shown} exists but is not a readable config (${reason}); it is not used, and while it cannot be read each of the six CoalWash safety keys reads its safest value, so coalwashMode reads off, which stops every run, nudge and hook, the write guard included, until the file is fixed — canonical = ${canonical}`;
+  return `UNREADABLE: ${shown} exists but is not a readable config (${reason}); it is not used, and while it cannot be read each of the six CoalWash safety keys reads its safest value, so coalwashMode reads off, under which no wash, archive or RE-TIER runs and no hook washes or guards, the write guard included, though this notice and the read-only reports (stats and gauge) still run, until the file is fixed — canonical = ${canonical}`;
 }
 
 // board #55 (owner-ordered): the PLATFORM's own `cleanupPeriodDays` (Claude Code's session-
@@ -1075,7 +1075,7 @@ export function shownRejectedValue(value) {
 }
 export function rejectedNotice({ key, tier, path: p, value, reads }) {
   // Lab 35a H-2 (main's ruling 0 on P-1): a fallback off is the same off, so a rejected coalwashMode says what it stops.
-  const stops = key === 'coalwashMode' ? ', and off stops every run and hook, the write guard included' : '';
+  const stops = key === 'coalwashMode' ? ', and under off no wash, archive or RE-TIER runs and no hook washes or guards, the write guard included, though this notice and the read-only reports (stats and gauge) still run' : '';
   return `REJECTED: ${key} in ${escapeRawControls(String(p))} (${tier}) is ${shownRejectedValue(value)}, which is not a value CoalWash recognizes, so it reads as its safest value, ${JSON.stringify(reads)}, until that file is fixed${stops}`;
 }
 // T-36A-L2: the IGNORED line, one string for the SessionStart conductor and the CLI's config-status (it was written twice), with

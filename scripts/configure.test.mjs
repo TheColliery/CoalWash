@@ -857,3 +857,51 @@ test('L4: a symbolic-linked GLOBAL config keeps its link, and the link\'s target
   assert.strictEqual(path.resolve(path.dirname(cfg), fs.readlinkSync(cfg)), target, 'the link still points at the same target');
   assert.strictEqual(JSON.parse(fs.readFileSync(target, 'utf8')).updateMode, 'off', 'the target holds the new value');
 });
+
+// INSPECT 1060 F1 (order 1062): managedPaths is read as the UNION of the global and project lists (config-load.mjs mergeSafety,
+// T-35A-M1), so a project write is honored whenever every written entry is in the read, though the read also holds the global's
+// entries. The check warns only for a written entry the read lacks, gives the key its own reason, and never prints a --global
+// remedy: that would REPLACE the user's global list, the narrowing the union exists to stop.
+test('INSPECT 1060 F1: a project managedPaths under a global list is read in full (the union): no warning, no --global remedy', (t) => {
+  const sb = sandbox(t);
+  fs.writeFileSync(path.join(sb.home, '.claude', '.coalwash.json'), JSON.stringify({ managedPaths: ['packs/'] }));
+  const r = run(sb, ['--managedPaths', 'x/']);
+  assert.strictEqual(r.status, 0, r.stderr);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(projCfg(sb), 'utf8')).managedPaths, ['x/']);
+  const out = r.stdout + r.stderr;
+  assert.doesNotMatch(out, /will NOT be read/, out);
+  assert.doesNotMatch(out, /--global --managedPaths/, out);
+  assert.match(r.stdout, /Successfully updated configuration/);
+});
+
+test('INSPECT 1060 F1: managedPaths is "not read" only when a written entry is missing; its warning has its own reason and no --global remedy', async () => {
+  const mod = await import('./configure.mjs');
+  assert.strictEqual(typeof mod.notReadAsWritten, 'function', 'configure.mjs exports notReadAsWritten');
+  assert.strictEqual(mod.notReadAsWritten('managedPaths', ['x/'], ['packs/', 'x/']), false, 'every written entry is read');
+  assert.strictEqual(mod.notReadAsWritten('managedPaths', ['x/', 'y/'], ['x/']), true, 'y/ is missing from the read');
+  assert.strictEqual(mod.notReadAsWritten('writeGuard', 'off', 'on'), true, 'every other key is compared whole');
+  assert.strictEqual(mod.notReadAsWritten('writeGuard', 'on', 'on'), false);
+  const lines = mod.clampWarningLines({ key: 'managedPaths', wrote: ['x/', 'y/'], reads: ['x/'] }).join('\n');
+  assert.match(lines, /managedPaths will NOT be read at the value you set/);
+  assert.match(lines, /adds paths, never drops the global/, lines);
+  assert.doesNotMatch(lines, /--global|SAFER-VALUE-WINS|consent-bearing/, lines);
+});
+
+// INSPECT 1060 F2: a refused retier value is bounded by direction (config-load.mjs mergeObjectKey, T-35A-M2), not a consent value,
+// so it gets its own reason naming the directions; retier stays out of PROJECT_BOUNDED_KEYS, so the branch keys on the prefix.
+test('INSPECT 1060 F2: a refused project retier value names the directions, never the consent-clamp reason; a raise warns nothing', (t) => {
+  const sb = sandbox(t);
+  for (const [flag, value] of [['--retier.armPct', '5'], ['--retier.headroomPct', '40']]) {
+    const r = run(sb, [flag, value]);
+    assert.strictEqual(r.status, 0, r.stderr);
+    const out = r.stdout + r.stderr;
+    assert.ok(out.includes(`${flag.slice(2)} will NOT be read at the value you set`), out);
+    assert.match(out, /may only RAISE targetTokens and armPct and only LOWER headroomPct/, out);
+    assert.doesNotMatch(out, /SAFER-VALUE-WINS|consent-bearing/, out);
+    assert.ok(out.includes(`--global ${flag}`), `and points at the layer that takes effect: ${out}`);
+    fs.rmSync(projCfg(sb));
+  }
+  const up = run(sb, ['--retier.armPct', '50']);
+  assert.strictEqual(up.status, 0, up.stderr);
+  assert.doesNotMatch(up.stdout + up.stderr, /will NOT be read/, 'a raise is honored: no warning');
+});
