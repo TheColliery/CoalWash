@@ -88,7 +88,7 @@ import { digGaugeOffer } from './ask.mjs';
 import { runLookup, renderFrame, billLine } from './estate-evidence.mjs';
 import { FAT_BIN_NAME, STORE_OLD_NAME, listBin, binItemOutcome, BIN_ID_SHAPE } from './tailings.mjs';
 import { listWriteguard, readWriteguardSnapshot, SNAP_NAME_SHAPE } from './writeguard.mjs';
-import { loadMergedConfig, loadMergedConfigReport, globalConfigPath, findProjectRoot, projectRootFor, projectConfigResolution, discoverIgnoredConfigs, PROJECT_BOUNDED_KEYS, rejectedNotice, shownRejectedValue } from './config-load.mjs';
+import { loadMergedConfig, loadMergedConfigReport, globalConfigPath, findProjectRoot, projectRootFor, projectConfigResolution, discoverIgnoredConfigs, PROJECT_BOUNDED_KEYS, rejectedNotice, ignoredNotice, shownRejectedValue } from './config-load.mjs';
 import { clampedRead } from './config-schema.mjs';
 import { anchorDiff, anchorDiffLine } from './anchor-diff.mjs';
 import { estateReport } from './estate.mjs';
@@ -97,7 +97,7 @@ import {
   searchIndex, searchLines, restoreSession, resolveArchiveDir, collectTombstones,
   readEstateKeyResolvedState, writeEstateKeyResolvedState, namedKeeps, readGenerationRefusals,
 } from './estate-archive.mjs';
-import { escapeRawControls } from './receipt.mjs'; // 29n F472-1: the printed-line escape for every bin- or archive-derived string
+import { escapeRawControls, escapeJsonText } from './receipt.mjs'; // 29n F472-1: the printed-line escape for every bin- or archive-derived string
 import { retierScan, retierScanLines, runRetier, runRetierReport } from './retier.mjs';
 import { offRefusal, offRefusalPrint } from './off-gate.mjs';
 
@@ -362,11 +362,9 @@ const USAGE = 'usage: node scripts/lib/cli.mjs gauge [--json] | restore <id> | r
 function configStatusLines({ resolution, ignored }) {
   const out = [];
   if (resolution && resolution.legacy) {
-    out.push(`[CoalWash] Config read from a LEGACY path (${resolution.path}); canonical = .claude/coal/coalwash.json. Move it there when convenient — reading is unchanged either way.`);
+    out.push(`[CoalWash] Config read from a LEGACY path (${escapeRawControls(String(resolution.path))}); canonical = .claude/coal/coalwash.json. Move it there when convenient — reading is unchanged either way.`);
   }
-  for (const p of ignored) {
-    out.push(`[CoalWash] IGNORED: ${p} is not a config path; canonical = .claude/coal/coalwash.json`);
-  }
+  for (const p of ignored) out.push(`[CoalWash] ${ignoredNotice(p)}`); // T-36A-L2: the path escaped, the one string the conductor prints too
   return out;
 }
 
@@ -517,10 +515,16 @@ function main() {
       const resolution = projectConfigResolution(cwd, home, statusRoot);
       const ignored = discoverIgnoredConfigs(cwd, home, projectRootFor(cwd, home, statusRoot));
       // T-31A-P1: each safety value read as its safest value because it was not recognized (`reads`), from the merge's own read.
-      const rejected = (loadMergedConfigReport({ cwd, home, ...statusRoot }).rejected || []).map(({ key, tier, path: p, value, reads }) => ({ key, tier, path: p, value, reads }));
+      const report = loadMergedConfigReport({ cwd, home, ...statusRoot });
+      const rejected = (report.rejected || []).map(({ key, tier, path: p, value, reads }) => ({ key, tier, path: p, value, reads }));
       if (args.includes('--json')) {
         // Lab 35a H-1: the --json `value` is the notice's own rendering (escaped, cut), never the raw value a cloned config holds.
-        console.log(JSON.stringify({ resolution, ignored, rejected: rejected.map((r) => ({ ...r, value: shownRejectedValue(r.value) })) }, null, 1));
+        // T-35A-L1 (a): `effective` is the MERGED value of the three keys a skill step decides on, from this same read, so a step reads
+        // what the merge decided (a project false never lifts a global localOnly true) and never a raw project file.
+        const effective = Object.fromEntries(['coalwashMode', 'localOnly', 'quickVsFull'].map((k) => [k, clampedRead(report.cfg, k)]));
+        // T-36A-L2: the serialized TEXT is escaped, never the values, so a parsed path is the real path byte for byte while the
+        // printed text carries no raw control, format or separator character a folder name could plant.
+        console.log(escapeJsonText(JSON.stringify({ resolution, ignored, rejected: rejected.map((r) => ({ ...r, value: shownRejectedValue(r.value) })), effective }, null, 1)));
       } else {
         const lines = [...configStatusLines({ resolution, ignored }), ...rejected.map((r) => `[CoalWash] ${rejectedNotice(r)}.`)];
         // DECLARED EXCEPTION to the no-zero-line rule (UMB-133 INSPECT F4),

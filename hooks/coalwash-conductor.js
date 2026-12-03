@@ -230,7 +230,7 @@ function updateDue(cfg, clampedRead, caliper) {
 async function handleSessionStart(input, opts = {}) {
   // opts.emit: the sanctioned-channel writer (default: CC's plain-stdout injection). opts.updateNudge: false skips the self-update schedule entirely, so no stamp is written for a host whose context channel cannot carry it.
   const emit = opts.emit || ((text) => console.log(text));
-  const [{ loadMergedConfigReport, unreadableNotice, rejectedNotice, projectRootFor, discoverIgnoredConfigs }, { clampedRead, envelopeForConfig }, classB, caliper] = await Promise.all([
+  const [{ loadMergedConfigReport, unreadableNotice, rejectedNotice, ignoredNotice, projectRootFor, discoverIgnoredConfigs }, { clampedRead, envelopeForConfig }, classB, caliper] = await Promise.all([
     import(lib('config-load.mjs')),
     import(lib('config-schema.mjs')),
     import(lib('class-b.mjs')),
@@ -280,8 +280,9 @@ async function handleSessionStart(input, opts = {}) {
   // otherwise walk the marker chain twice more per SessionStart (UMB-133
   // INSPECT F2 -- measured 30 existsSync before, 0 after).
   try {
+    // T-36A-L2: the lib's one IGNORED string, with the path escaped (a folder name is a cloned repo's bytes).
     for (const p of discoverIgnoredConfigs(process.cwd(), home, projectRoot)) {
-      out.push(`[CoalWash] IGNORED: ${p} is not a config path; canonical = .claude/coal/coalwash.json`);
+      out.push(`[CoalWash] ${ignoredNotice(p)}`);
     }
   } catch { /* fail-silent, per hooks-safety.md Phoenix #4 */ }
 
@@ -594,6 +595,17 @@ async function handleStop(input, opts = {}) {
   // directive numbers as ONE clause (absent at zero; the meter itself never
   // speaks, this is one of the pre-existing voices).
   const spawns = { subSpawns: proj.subSpawns, subParcelTokens: proj.subParcelTokensAccum };
+  // T-35A-L1 (b) (order 1058): under a merged localOnly true this hook decides its own offer. The Full (semantic) tier spawns a sub
+  // that reads memory content, which localOnly forbids, so neither route below that would offer it asks: the user gets one decided
+  // line on the systemMessage channel (information, nothing for the model to act on) and the crossing is consumed, said once.
+  const localOnly = clampedRead(cfg, 'localOnly') === true;
+  const sayLocalOnly = (cause) => {
+    let note = ask.localOnlyDecided({ fatTokens, cause });
+    const language = clampedRead(cfg, 'language');
+    if (language !== 'auto') note += `\n[CoalWash] (language=${language} — deliver user-facing prose in that language; keep technical terms, commands, paths, numbers, and units verbatim)`;
+    caliper.consumeCrossing(home, projectRoot, now);
+    emitSystem(note);
+  };
 
   let reason;
   if (crossing.band === 'FULL' && lastVerdict.reason === 'externalize') {
@@ -621,6 +633,7 @@ async function handleStop(input, opts = {}) {
       caliper.consumeCrossing(home, projectRoot, now);
       return;
     }
+    if (!fullCleaned && localOnly) { sayLocalOnly('capacity-unmeasured'); return; }
     reason = fullCleaned
       ? ask.externalizeAdvisory({ hardCeilingTokens: lastVerdict.hardCeilingTokens, capacitySource: lastVerdict.capacitySource, residue: lastVerdict.externalizable, judgedFiles: proj.fullCleanFiles })
       : ask.wizardEscalation({
@@ -666,6 +679,7 @@ async function handleStop(input, opts = {}) {
     // return branch above (0d: a plain OBESE crossing is auto-Quick-silent and never asks).
     // Checked BEFORE the force branch below so an armed escalation crossing
     // can never be re-swallowed into another silent force-Quick loop.
+    if (localOnly) { sayLocalOnly(); return; }
     reason = ask.wizardEscalation({ fatTokens, breakEven, reorg, spawns });
   } else if (crossing.band === 'FULL') {
     // case (b) — 0m "FORCE = THE FREE TIER, NO PROOF NEEDED" + "FORCE IS A

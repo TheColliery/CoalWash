@@ -2257,3 +2257,80 @@ test('T-31A-CR1: under manual, a cached path set plus a growth delta arms NO fre
     assert.ok(parseBlock(live.stdout).includes('memory crossed the OBESE ceiling'), `liveness control: the same spike under auto arms and delivers; got: ${live.stdout}`);
   } finally { clean(home, proj); }
 });
+
+// T-35A-L1 (b) (order 1058, rulings 1057 item 1): under a merged `localOnly: true` the Stop hook decides its own offer. It never
+// offers the Full (semantic) tier, on either route that would (the escalation ask and the capacity-unmeasured consent); it says,
+// in one user-facing line, that localOnly is on, the semantic tier is off and only the Quick pass runs. The decision is the hook's,
+// read from the MERGED config, so a project file cannot lift a global `localOnly: true` (the merge's own rule).
+function parseSystem(stdout) {
+  const o = JSON.parse(stdout);
+  assert.ok(typeof o.systemMessage === 'string' && !('decision' in o), `a systemMessage, never a block: ${stdout}`);
+  return o.systemMessage;
+}
+
+test('T-35A-L1 (b): a FULL escalation crossing under a global localOnly true is NOT offered the Full tier; a decided line says why', () => {
+  const { home, proj } = sandbox();
+  try {
+    writeGlobalCfg(home, { localOnly: true });
+    seedState(home, proj, {
+      quickTried: true,
+      lastCrossing: { band: 'FULL', at: Date.now(), consumed: false, escalation: true },
+      lastVerdict: { band: 'FULL', reason: 'absolute-cap', economical: true, fatTokens: 900, at: Date.now() },
+    });
+    const r = run(proj, home, { hook_event_name: 'Stop' });
+    assertGraceful(r);
+    const line = parseSystem(r.stdout);
+    assert.ok(line.includes('localOnly is on'), line);
+    assert.ok(line.includes('semantic tier is off'), line);
+    assert.ok(line.includes('Quick pass'), line);
+    assert.ok(!/question tool|ทำ|wizard now/.test(line), `no Full-tier offer: ${line}`);
+    assert.strictEqual(readProjState(home, proj).lastCrossing.consumed, true, 'the crossing is consumed, so it is said once');
+  } finally { clean(home, proj); }
+});
+
+test('T-35A-L1 (b): a project localOnly false cannot lift the global true: the Full tier is still not offered', () => {
+  const { home, proj } = sandbox();
+  try {
+    writeGlobalCfg(home, { localOnly: true });
+    fs.writeFileSync(path.join(proj, '.coalwash.json'), JSON.stringify({ localOnly: false }));
+    seedState(home, proj, {
+      quickTried: true,
+      lastCrossing: { band: 'FULL', at: Date.now(), consumed: false, escalation: true },
+      lastVerdict: { band: 'FULL', reason: 'absolute-cap', economical: true, fatTokens: 900, at: Date.now() },
+    });
+    const r = run(proj, home, { hook_event_name: 'Stop' });
+    assertGraceful(r);
+    assert.ok(parseSystem(r.stdout).includes('localOnly is on'), r.stdout);
+  } finally { clean(home, proj); }
+});
+
+test('T-35A-L1 (b): the capacity-unmeasured Full-tier consent is not offered under localOnly either', () => {
+  const { home, proj } = sandbox();
+  try {
+    writeGlobalCfg(home, { localOnly: true });
+    seedState(home, proj, {
+      lastCrossing: { band: 'FULL', at: Date.now(), consumed: false },
+      lastVerdict: { band: 'FULL', reason: 'externalize', economical: false, fatTokens: 3, hardCeilingTokens: 167000, capacitySource: 'conservative-default', at: Date.now() },
+    });
+    const r = run(proj, home, { hook_event_name: 'Stop', session_id: 'sess-lo' });
+    assertGraceful(r);
+    const line = parseSystem(r.stdout);
+    assert.ok(line.includes('localOnly is on'), line);
+    assert.ok(!/question tool|ทำ/.test(line), line);
+  } finally { clean(home, proj); }
+});
+
+test('T-35A-L1 (b) control: with localOnly false the escalation ask still offers the Full tier', () => {
+  const { home, proj } = sandbox();
+  try {
+    writeGlobalCfg(home, { localOnly: false });
+    seedState(home, proj, {
+      quickTried: true,
+      lastCrossing: { band: 'FULL', at: Date.now(), consumed: false, escalation: true },
+      lastVerdict: { band: 'FULL', reason: 'absolute-cap', economical: true, fatTokens: 900, at: Date.now() },
+    });
+    const r = run(proj, home, { hook_event_name: 'Stop' });
+    assertGraceful(r);
+    assert.ok(parseBlock(r.stdout).includes('question tool'), r.stdout);
+  } finally { clean(home, proj); }
+});

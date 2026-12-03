@@ -168,6 +168,18 @@ const ESTATE_SENTENCE = "The Full run will also read this project's archived tra
 export function wizardEscalation(opts) {
   return `${wizardEscalationText(opts)} ${ESTATE_SENTENCE}`;
 }
+// T-35A-L1 (b) (order 1058): under a merged localOnly true the Stop hook decides its own offer. The Full tier spawns a sub that
+// reads memory content, which localOnly forbids, so both routes that would offer it (the escalation ask and the
+// capacity-unmeasured consent) speak this user-facing line instead (a systemMessage): no question, no wizard, nothing for the
+// model to act on. The hook decides from the MERGED config, so a project config cannot lift a global localOnly true.
+export function localOnlyDecided(opts) {
+  const { fatTokens, cause } = opts || {};
+  const fat = Number.isFinite(fatTokens) ? Math.round(fatTokens) : 0;
+  const found = cause === 'capacity-unmeasured'
+    ? `This store is over the machine's working-capacity ceiling, and only the mechanical tier has measured it (~${fat} tok of exact duplicates and spacing, a lower bound).`
+    : `~${fat} tok of certain fat remains after this episode's Quick pass.`;
+  return `[CoalWash] localOnly is on, so the semantic tier is off: only the Quick pass runs, and no sub-agent reads memory content. ${found} The Full tier, which could judge the rest, is not offered while localOnly is on; it can be offered again once localOnly is false or absent in both the global and this project's config. This line is said once per crossing.`;
+}
 function wizardEscalationText(opts) {
   const { fatTokens, breakEven, reorg, spawns, cause, hardCeilingTokens, capacitySource } = opts || {};
   const fat = Number.isFinite(fatTokens) ? Math.round(fatTokens) : 0;

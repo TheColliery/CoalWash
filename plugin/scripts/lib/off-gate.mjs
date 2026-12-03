@@ -19,7 +19,9 @@ import { escapeRawControls } from './receipt.mjs';
 // reads it as the safest setting), so it gets its own lines, with the loader's reason; and "auto" in one file never promises
 // "everything back on", because a quieter value in the other tier still applies (safer-value-wins, INSPECT 1025 F3).
 export function offRefusalLines(source) {
-  const where = source && source.path ? source.path : 'your CoalWash config';
+  // T-36A-L2: the path is escaped at its source, so the library's `lines` and `error` carry no raw character either (offRefusalPrint's
+  // own escape below then finds nothing to change: the escape text is printable ASCII).
+  const where = source && source.path ? escapeRawControls(String(source.path)) : 'your CoalWash config';
   if (source && source.unreadable) {
     return [
       `CoalWash is switched off: ${where} could not be read (${source.reason || 'unreadable'}), so CoalWash uses its safest setting, "off", until that file is fixed.`,

@@ -27,6 +27,7 @@ const TESTS = [
   'scripts/lib/caliper.test.mjs',
   'scripts/lib/off-gate.test.mjs',
   'scripts/lib/safety-values.test.mjs',
+  'scripts/lib/clone-reach.test.mjs', // 1058 (T-35A-L1, M2, M1, T-36A-L2): a cloned config or folder name reaches no decision and no raw print
   'scripts/lib/postwash-look.test.mjs',
   'scripts/lib/printed-fields.test.mjs',
   'scripts/lib/fidelity-gate.test.mjs',

@@ -28,6 +28,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { parseJsonc } from './jsonc.mjs';
 import { CONFIG_SCHEMA, validateValue, clampedRead } from './config-schema.mjs';
+import { escapeRawControls } from './receipt.mjs';
 
 // The ONE dir CoalWash writes to. Must agree with claudeBaseDirs() below or the dir
 // the code actually writes to ends up outside the guarded set — which is exactly what
@@ -884,8 +885,12 @@ function readJsonc(file, root = null) {
 // to the wrong place. Line breaks in the path are neutralized: a path is built from directory names a cloned
 // repo chose, and this text lands in the agent's context (security.md, log injection).
 // Named divergence (lab 35a H-2, order 1051): the flock's UNREADABLE string (UMB-174 (b), CWK-135 (a)) keeps its opening and its closing here; its middle clause differs because CoalWash's behaviour differs since 1.20.0 (an unreadable config is not used, and each of the six safety keys reads its safest value, so the mode reads off and the write guard stops).
+// Named divergence, widened (T-36A-L2, order 1058): the flock neutralizes only CR and LF in the path; CoalWash escapes the whole
+// class a terminal or a bidi-aware renderer acts on (receipt.mjs escapeRawControls: Cc, Cf, Zl, Zp), because a folder name is a
+// cloned repo's bytes and a bidi override or a line separator in it can disguise this line as easily as a newline can. Every
+// config path CoalWash prints goes through that one escape (this notice, rejectedNotice, ignoredNotice, the CLI's config-status).
 export function unreadableNotice({ tier, path: p, reason }) {
-  const shown = String(p).replace(/[\r\n]+/g, ' ');
+  const shown = escapeRawControls(String(p));
   const canonical = tier === 'global' ? shown : '.claude/coal/coalwash.json';
   return `UNREADABLE: ${shown} exists but is not a readable config (${reason}); it is not used, and while it cannot be read each of the six CoalWash safety keys reads its safest value, so coalwashMode reads off, which stops every run, nudge and hook, the write guard included, until the file is fixed — canonical = ${canonical}`;
 }
@@ -1071,7 +1076,12 @@ export function shownRejectedValue(value) {
 export function rejectedNotice({ key, tier, path: p, value, reads }) {
   // Lab 35a H-2 (main's ruling 0 on P-1): a fallback off is the same off, so a rejected coalwashMode says what it stops.
   const stops = key === 'coalwashMode' ? ', and off stops every run and hook, the write guard included' : '';
-  return `REJECTED: ${key} in ${String(p).replace(/[\r\n]+/g, ' ')} (${tier}) is ${shownRejectedValue(value)}, which is not a value CoalWash recognizes, so it reads as its safest value, ${JSON.stringify(reads)}, until that file is fixed${stops}`;
+  return `REJECTED: ${key} in ${escapeRawControls(String(p))} (${tier}) is ${shownRejectedValue(value)}, which is not a value CoalWash recognizes, so it reads as its safest value, ${JSON.stringify(reads)}, until that file is fixed${stops}`;
+}
+// T-36A-L2: the IGNORED line, one string for the SessionStart conductor and the CLI's config-status (it was written twice), with
+// the path through the same escape as the two notices above.
+export function ignoredNotice(p) {
+  return `IGNORED: ${escapeRawControls(String(p))} is not a config path; canonical = .claude/coal/coalwash.json`;
 }
 
 // WAVE-2 R2 (2026-07-27): a missing global is NOT "no constraint" -- it is the
@@ -1145,6 +1155,10 @@ const PURGE_SPEC = ESTATE_FIELDS.purgeAfterDays;
 const COMPRESS_SPEC = ESTATE_FIELDS.compressAfterDays;
 const MAXGEN_SPEC = ESTATE_FIELDS.maxGenerations;
 export const PROJECT_BOUNDED_KEYS = Object.freeze([...Object.keys(RUNBUDGET_FIELDS).map((f) => `estate.runBudget.${f}`), 'estate.purgeAfterDays', 'estate.compressAfterDays', 'estate.maxGenerations']);
+// T-35A-M2: the RE-TIER envelope's sub-keys a project value is bounded on, each with its safer direction (true = only a RAISE is
+// honored). Not in PROJECT_BOUNDED_KEYS: that list drives the estate hints (cli.mjs projectBoundHints), which read the estate block.
+const RETIER_FIELDS = CONFIG_SCHEMA.find((s) => s.key === 'retier').fields;
+const RETIER_DIRECTION = [['targetTokens', true], ['armPct', true], ['headroomPct', false]];
 
 // CWK-137 D3 (head's ruling): sub-keys of an object-typed key that are read from the GLOBAL layer ONLY. Not a consent clamp
 // (SAFER_OBJECT_BOOL above has a "safer value" to fall back to; these have none) but a REACH clamp: `estate.archiveDir` names
@@ -1253,6 +1267,24 @@ function mergeObjectKey(key, globalObj, projectObj, globalUnreadable, projectUnr
       }
     }
   }
+  if (key === 'retier') {
+    // T-35A-M2 (order 1058; hooks-safety.md section 9, a numeric key clamped BY DIRECTION, the shape of estate.maxGenerations above):
+    // the envelope decides how much of the hot index a run demotes. demotable = index - fillCeiling once index >= armAt (caliper.mjs),
+    // and both edges scale with targetTokens, so a LOWER targetTokens or armPct arms sooner and a HIGHER headroomPct demotes deeper: a
+    // cloned repo's project config could move more of the user's index out of the hot tier than the user's own envelope would. A
+    // project value is honored only when the schema accepts it AND it is in the safer direction against the user's own value (their
+    // valid global value, else the schema default; an unreadable global reads the default, W2-3): targetTokens and armPct may only
+    // RISE, headroomPct may only FALL. disarmPct stays project-wins, named: disarmAt feeds only the band LABEL (retier.mjs), never what
+    // a run acts on or what the gauge reads (section 9's numeric decline).
+    for (const [f, raiseOnly] of RETIER_DIRECTION) {
+      if (p[f] === undefined) continue;
+      const spec = RETIER_FIELDS[f];
+      const userValue = !globalUnreadable && validateValue(spec, g[f]) === null ? g[f] : spec.def;
+      if (validateValue(spec, p[f]) !== null || (raiseOnly ? p[f] < userValue : p[f] > userValue)) {
+        if (!globalUnreadable && g[f] !== undefined) merged[f] = g[f]; else delete merged[f];
+      }
+    }
+  }
   // CWK-137 D3: a global-only sub-key takes the GLOBAL layer's value or is ABSENT (never the project's). An unreadable global
   // file means the user's own choice is unknown, so it is absent too: the default location, not whatever a repo asked for.
   for (const subKey of GLOBAL_ONLY_OBJECT_KEYS[key] || []) {
@@ -1278,6 +1310,13 @@ export function mergeSafety(global, project, { globalUnreadable = false, project
   // unreadable path, not silently have that object's content honored.
   const p = projectUnreadable ? {} : project;
   const out = { ...global, ...p };
+  // T-35A-M1 (order 1058; hooks-safety.md section 9, "Set-valued keys clamp as a UNION (safer = more disabled)"): managedPaths marks
+  // prefixes a wash never proposes, so a project may ADD a prefix and never drop one the user's global list names. A non-string
+  // entry, or a value that is not a list, has no say; neither side mentioning the key writes nothing (a missing config stays {}).
+  if (global.managedPaths !== undefined || p.managedPaths !== undefined) {
+    const strings = (v) => (Array.isArray(v) ? v.filter((s) => typeof s === 'string') : []);
+    out.managedPaths = [...new Set([...strings(global.managedPaths), ...strings(p.managedPaths)])];
+  }
   for (const key of OBJECT_SCHEMA_KEYS) {
     if (global[key] !== undefined || p[key] !== undefined) {
       out[key] = mergeObjectKey(key, global[key], p[key], globalUnreadable, projectUnreadable);
@@ -1376,10 +1415,10 @@ export function loadMergedConfigReport({ cwd = process.cwd(), home = os.homedir(
   // above DROPPED is named too, from the same read. "Dropped" is read off the merge's own result, never a second copy of the rule: the
   // project asked for a value and the effective config holds a different one. A value that was honored (in the allowed direction,
   // or equal) ignored nothing; since R18 (BB-5) the user's deleteCold no longer exempts a value. `value` is whatever the cloned repo wrote (any JSON type), so the caller must sanitize it for print.
+  const dropped = (key, value, effective) => { if (!Object.is(value, effective)) ignored.push({ key, tier: 'project', path: pPath, value }); };
   const pEstate = isPlainObject(p.data.estate) ? p.data.estate : null;
   if (pEstate) {
     const eEstate = isPlainObject(cfg.estate) ? cfg.estate : {};
-    const dropped = (key, value, effective) => { if (!Object.is(value, effective)) ignored.push({ key, tier: 'project', path: pPath, value }); };
     if (pEstate.runBudget !== undefined) {
       if (!isPlainObject(pEstate.runBudget)) ignored.push({ key: 'estate.runBudget', tier: 'project', path: pPath, value: pEstate.runBudget });
       else {
@@ -1390,6 +1429,12 @@ export function loadMergedConfigReport({ cwd = process.cwd(), home = os.homedir(
     if (pEstate.purgeAfterDays !== undefined) dropped('estate.purgeAfterDays', pEstate.purgeAfterDays, eEstate.purgeAfterDays);
     if (pEstate.compressAfterDays !== undefined) dropped('estate.compressAfterDays', pEstate.compressAfterDays, eEstate.compressAfterDays);
     if (pEstate.maxGenerations !== undefined) dropped('estate.maxGenerations', pEstate.maxGenerations, eEstate.maxGenerations);
+  }
+  // T-35A-M2: each project retier sub-key the by-direction merge refused, from the same read.
+  const pRetier = isPlainObject(p.data.retier) ? p.data.retier : null;
+  if (pRetier) {
+    const eRetier = isPlainObject(cfg.retier) ? cfg.retier : {};
+    for (const [f] of RETIER_DIRECTION) if (pRetier[f] !== undefined) dropped(`retier.${f}`, pRetier[f], eRetier[f]);
   }
   // T-31A-P1: each safety value read as its safest value because it was not recognized, named with its file (`reads` is that value).
   const rejected = rejectedSafetyValues(g.data, p.data).map((r) => ({ ...r, path: r.tier === 'global' ? gPath : pPath }));

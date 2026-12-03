@@ -83,6 +83,20 @@ export function escapeRawControls(text) { // exported for estate-archive's print
   }
   return out;
 }
+// T-36A-L2 (order 1058): the same class escaped in a JSON TEXT, as JSON's own escape, so a parser reads back exactly the string
+// that was serialized while the printed text carries none of these characters raw. Each code unit of a raw character becomes a
+// four-digit escape (a character above the BMP as its surrogate pair, the only form JSON has). Only for JSON.stringify output:
+// there a raw tab, line feed or carriage return is the indentation (JSON.stringify escapes those three inside a string), so they
+// are kept; every other such character sits inside a string.
+const JSON_WHITESPACE = new Set([0x09, 0x0a, 0x0d]);
+export function escapeJsonText(json) {
+  let out = '';
+  for (const ch of json) {
+    if (!isRawControl(ch) || JSON_WHITESPACE.has(ch.codePointAt(0))) { out += ch; continue; }
+    for (let i = 0; i < ch.length; i++) out += `${BACKSLASH}u${ch.charCodeAt(i).toString(16).padStart(4, '0')}`;
+  }
+  return out;
+}
 // A member's text: a string is itself; anything else is its JSON text. null means the member cannot be rendered (a
 // BigInt, a cyclic object, a throwing toJSON or toString). Two unrenderable members share a key and collapse; no JSON
 // plan can carry one (INSPECT 182), so that stays as it is.
