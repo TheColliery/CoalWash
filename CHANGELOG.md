@@ -2,6 +2,21 @@
 
 All notable changes to CoalWash are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/) (the version lives in `.claude-plugin/plugin.json`).
 
+## [1.22.0] - 2026-12-04
+
+A cloned project's config cannot raise the default run tier, and a kept rollback journal is replayed only over files that have not changed
+
+### Security
+
+- `quickVsFull`: a cloned repository's project config could set the default run tier to `"full"` over your global `"quick"`, and the merged value reached `config-status --json` unclamped. A project may now only set `"quick"`; an absent or unrecognized global reads `"quick"`. Full keeps its own consent, and `localOnly` still forces Quick. The skill's fallback route (reading the files when `config-status` cannot run) follows the same rule at prose strength only. Affected: v0.1.0-beta.1 through v1.21.0. — test: `scripts/lib/clone-reach.test.mjs`
+- `gauge --json`: the project root was printed raw, so a folder name carrying control, format or separator characters reached the agent through the skill's read-first step and `/coalwash:stats`. The serialized text is now escaped as the config paths are, and `estate --json` is escaped the same way. Affected: v0.1.0-beta.12 through v1.21.0. — test: `scripts/lib/clone-reach.test.mjs`
+- Recovery replay: a kept journal was replayed over every target it named, so a file edited after an interrupted run was overwritten with its snapshot original. A replay now writes only over a target that still holds what the run left or its original; one changed target stops the whole replay, nothing is restored or removed, and the error names the file. A journal from 1.21.0 or older carries no fingerprints, so it is reported unverifiable and left for a human, not replayed. Affected: every version that replays a kept journal. — test: `scripts/lib/apply.test.mjs`
+- A new run refuses to start while a kept or unfinished journal stands. Before, it overwrote that journal and its snapshot, the only record of the originals an interrupted run left. Affected: every version with a dangling journal. — test: `scripts/lib/apply.test.mjs`
+
+### Fixed
+
+- A failed rollback, restore or created-file removal is reported as a mixed state and never read as a clean rollback; the caliper state file is written temp-then-rename, so an interrupted write cannot leave it half written. — test: `scripts/lib/apply.test.mjs`, `scripts/lib/caliper.test.mjs`, `scripts/lib/retier.test.mjs`
+
 ## [1.21.0] - 2026-12-03
 
 A cloned project's config or folder name reaches less of what CoalWash decides or shows the agent
