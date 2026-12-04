@@ -1917,3 +1917,24 @@ test('a store of a few topics builds no index for its corpus', () => {
   unrefTopics619({ topics }, 'some corpus text that mentions alpha plan', c);
   assert.strictEqual(c.positions, 0, 'no index was built');
 });
+
+// T-31A-Civ-2: a created overflow file the rollback cannot remove used to be swallowed, so the run read rolledBack:true.
+test('T-31A-Civ-2: rollbackFromSnapshot counts a created file it cannot remove', (t) => {
+  const { home, proj } = sandbox();
+  try {
+    const snapDir = path.join(proj, 'snap');
+    fs.mkdirSync(snapDir, { recursive: true });
+    fs.writeFileSync(path.join(snapDir, 'manifest.json'), '[]');
+    const created = path.join(proj, 'created-overflow.md');
+    write(created, 'an overflow this run created');
+    const real = fs.rmSync;
+    t.mock.method(fs, 'rmSync', (p, ...rest) => {
+      if (String(p) === created) { const e = new Error('injected EBUSY'); e.code = 'EBUSY'; throw e; }
+      return real.call(fs, p, ...rest);
+    });
+    const failed = rollbackFromSnapshot(snapDir, [created], [proj]);
+    t.mock.restoreAll();
+    assert.strictEqual(failed, 1);
+    assert.strictEqual(fs.existsSync(created), true);
+  } finally { clean(home, proj); }
+});

@@ -90,7 +90,7 @@ import { parseJsonc } from './jsonc.mjs';
 // + the SAME realpath containment primitives (physicalOrNull/containedIn) the
 // write path uses — never a re-hardcoded path or a hand-rolled containment.
 import { ccMemoryDir, ccProjectSlug, physicalOrNull, containedIn, heldPath } from './class-b.mjs';
-import { openPlainFile, escapesRoot, writeOwnTemp, renameOwnTemp } from './repo-fs.mjs';
+import { openPlainFile, escapesRoot, writeOwnTemp, renameOwnTemp, replaceFile } from './repo-fs.mjs';
 
 // ---------------------------------------------------------------------------
 // constants — PLACEHOLDERS, calibrate at the fidelity benchmark (2026-07-08
@@ -1732,7 +1732,7 @@ export function writeUpdateStamp(now, home = os.homedir()) {
   try {
     const p = updateStampPath(home);
     fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, String(now));
+    replaceFile(p, String(now)); // T-31A-Cv-2: a temp then a rename (node/runtime.md §5), never written in place
     try { fs.rmSync(oldUpdateStampPath(home), { force: true }); } catch { /* best-effort */ }
     return true;
   } catch {

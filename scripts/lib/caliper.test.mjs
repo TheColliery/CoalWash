@@ -3857,3 +3857,25 @@ test('E1 t401 #3: fallbackEntrySame on an inode-0 ident reads changed when the d
     assert.strictEqual(__testHooks.fallbackEntrySame(fb, ident(String(st.dev + 1n))), 'changed', 'another dev is another file: never reaped');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+// T-31A-Cv-2, the caliper half (node/runtime.md §5, testing.md's interrupted-write MUST): the update-check stamp is written
+// through a temp and a rename, never in place. A write that lands part of its bytes and then throws keeps the stamp that was there.
+test('T-31A-Cv-2: an interrupted update-stamp write keeps the stamp that was there (never torn in place)', (t) => {
+  const { home, proj } = sandbox();
+  try {
+    assert.strictEqual(writeUpdateStamp(111111, home), true);
+    const orig = fs.writeFileSync;
+    t.mock.method(fs, 'writeFileSync', function (target, data, ...rest) {
+      if (data === '222222') {
+        orig.call(fs, target, data.slice(0, 3), ...rest);
+        const e = new Error('injected EIO mid-write'); e.code = 'EIO'; throw e;
+      }
+      return orig.call(fs, target, data, ...rest);
+    });
+    const ok = writeUpdateStamp(222222, home); // fail-silent by contract: it never throws
+    t.mock.restoreAll();
+    assert.strictEqual(ok, false);
+    assert.strictEqual(readUpdateStamp(home), 111111, 'the stamp that was there survives a torn write');
+    assert.deepStrictEqual(fs.readdirSync(path.dirname(updateStampPath(home))).filter((n) => n.startsWith('update-check.')), [], 'no temp is left beside the stamp');
+  } finally { fs.rmSync(home, { recursive: true, force: true }); fs.rmSync(proj, { recursive: true, force: true }); }
+});

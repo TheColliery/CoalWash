@@ -353,6 +353,23 @@ export function restoreFile(target, buf, snapPath, roots) {
   try { const st = fs.lstatSync(target); if (st.isFile()) mode = st.mode & 0o777; } catch { /* absent: the snapshot copy mode */ }
   writeDurable(target, buf, mode);
 }
+const digest = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
+// T-36B-L1: what sits at a replay target: 'absent', the sha256 of a plain file, 'link', 'not-a-file', or null when it cannot be read.
+function replayState(p, type) {
+  let st;
+  try { st = fs.lstatSync(p); } catch (e) { return e.code === 'ENOENT' || e.code === 'ENOTDIR' ? 'absent' : null; }
+  if (st.isSymbolicLink()) return 'link';
+  if (!st.isFile()) return 'not-a-file';
+  // a rewrite or delete target was admitted under MAX_DOC_BYTES; a create's own undo already reads the file whole
+  const buf = repoReadOutcome(p, null, type === 'create' ? Number.MAX_SAFE_INTEGER : MAX_DOC_BYTES).buf;
+  return buf ? digest(buf) : null;
+}
+// Each journal step carries `post`: the one state, besides the snapshot's own, that a replay may write over (first what the step
+// writes). When a journal is KEPT, a target seen holding anything else loses it for good. A target that cannot be read keeps it.
+function noteKeptState(step, p) {
+  const now = replayState(p, step.type);
+  if (now !== null && now !== step.post) step.post = '';
+}
 export function fsyncDirBestEffort(dir) {
   // POSIX: makes the rename itself durable. Windows: opening a dir fd throws —
   // best-effort by design (honest ceiling, documented above).
@@ -1543,8 +1560,17 @@ export function applyPlan(plan, opts = {}) {
       // runs leave snapshot dirs the commit-time sweep never reaches; reap
       // them here, inside the lock. Fail-silent housekeeping; sweepSnapshots
       // itself protects a dangling txn's snapshot (recovery owns it).
+      // ---- T-36H-G1: a new run refuses to start while a kept or unfinished journal stands. Its snapshot is the only record of the
+      // originals an interrupted run left, and this run's own journal would replace it (the loss T-36B-L1 closes for the replay).
+      // Refused here, before the first snapshot or journal write, with the journal and its snapshot left as they are; the recovery
+      // (gauge) settles a journal, never this run. The read is the one the sweep below uses (readTxJournal).
+      const pending = readTxJournal(txDir);
+      if (pending.kind === 'dangling' || pending.kind === 'unreadable') {
+        const state = pending.kind === 'dangling' ? `status '${pending.status}'` : `unreadable (${pending.why})`;
+        return { ok: false, refusedDanglingJournal: true, error: `a kept or unfinished journal stands at ${journalPath} (${state}): this run is refused and wrote nothing; the journal and its snapshot are left as they are. Run the recovery (gauge) to settle them, or read them by hand` };
+      }
       fence('the preflight snapshot retention');
-      sweepSnapshots(txDir, opts.keepSnapshots == null ? KEEP_SNAPSHOTS : opts.keepSnapshots);
+      sweepSnapshots(txDir, opts.keepSnapshots == null ? KEEP_SNAPSHOTS : opts.keepSnapshots, pending);
       // ---- bin retention (beta.12 item 4; 0i adds the size cap; P5/P8 fix
       // rebases the budget) — the SAME piggyback touchpoint: every real wash
       // run is a natural, already-existing place to age out bin items past
@@ -1639,7 +1665,7 @@ export function applyPlan(plan, opts = {}) {
         // (a poisoned journal must not aim a restore/delete outside these).
         roots: physRoots,
         status: 'applying',
-        steps: ordered.map((a, i) => ({ i, type: a.type, path: a.phys, status: 'pending' })),
+        steps: ordered.map((a, i) => ({ i, type: a.type, path: a.phys, status: 'pending', post: a.type === 'delete' ? 'absent' : digest(Buffer.from(a.content, 'utf8')) })), // post: T-36B-L1, see noteKeptState
       };
       fence('the journal');
       writeJournal(journal);
@@ -1650,6 +1676,7 @@ export function applyPlan(plan, opts = {}) {
       // Returns the count of snapshot restores that FAILED — a non-zero count
       // means the rollback was PARTIAL (some originals could not be restored),
       // which the caller must surface honestly instead of claiming "wholesale".
+      let journalUnrecorded = null; // T-31A-Civ-3
       const rollback = (cause) => {
         let failed = 0;
         let tried = 0;
@@ -1689,8 +1716,11 @@ export function applyPlan(plan, opts = {}) {
         // A PARTIAL rollback must NOT be marked terminal-clean, or a cold-start
         // recoverDangling would clear the journal over a mixed on-disk state.
         journal.status = failed ? 'rollback-failed' : 'rolled-back';
+        if (failed) for (const s of journal.steps) noteKeptState(s, s.path); // T-36B-L1: this journal is kept
         fence(`the rollback's journal record (the rollback after: ${cause})`, `the rollback had tried every restore from ${snapDir} and every removal of a created file (${failed} failed), and its own journal record was not written; the journal on disk still says the run was applying unless another run has since written its own over it`);
-        try { writeJournal(journal); } catch {}
+        try { writeJournal(journal); } catch (e) {
+          journalUnrecorded = `the rollback's journal record could not be written to ${journalPath} (${(e && e.code) || (e && e.message)}): the journal on disk still says the run was applying, so the next recoverDangling runs this rollback again from ${snapDir}, over anything written to those files since`;
+        }
         return failed;
       };
 
@@ -1741,8 +1771,9 @@ export function applyPlan(plan, opts = {}) {
       } catch (e) {
         if (e && e.robbed) throw e; // a robbed run never rolls back (the fence's comment says why)
         const failed = rollback(e.message);
-        if (failed) return { ok: false, rolledBack: 'partial', restoreFailures: failed, error: `apply failed AND rollback left ${failed} item(s) in a mixed state (an original that could not be restored, a created file that could not be removed, or a stranded tmp) — memory may be mixed; snapshot kept at ${snapDir}: ${e.message}` };
-        return { ok: false, rolledBack: true, error: `apply failed at a step — snapshot restored: ${e.message}` };
+        const res = failed ? { ok: false, rolledBack: 'partial', restoreFailures: failed, error: `apply failed AND rollback left ${failed} item(s) in a mixed state (an original that could not be restored, a created file that could not be removed, or a stranded tmp) — memory may be mixed; snapshot kept at ${snapDir}: ${e.message}` }
+          : { ok: false, rolledBack: true, error: `apply failed at a step — snapshot restored: ${e.message}` };
+        return journalUnrecorded ? { ...res, journalUnrecorded, error: withSentence(res.error, journalUnrecorded) } : res;
       }
 
       // ---- commit: mark, clear the WAL, sweep old snapshots (keep the newest N) ----
@@ -1995,21 +2026,27 @@ export function verifySnapshot(snapDir, manifest) {
 // thin-pool port's one hard rule). Fail direction: an unreadable or
 // newer-schema journal freezes the whole sweep — keeping too much is safe,
 // deleting a needed restore source is not.
-export function sweepSnapshots(txDir, keep = KEEP_SNAPSHOTS) {
+// THE ONE READ OF THE TRANSACTION JOURNAL (T-36H-G1). applyPlan's preflight gate and sweepSnapshots both use it; nothing else reads it here.
+// kind: 'absent' (no journal) · 'terminal' (committed or rolled-back) · 'dangling' (any other status: a kept, applying or pending journal,
+// whose snapshot is still the only record of the originals) · 'unreadable' (a link, a special file, over the bound, not JSON, or a newer
+// schema: what it references cannot be known).
+function readTxJournal(txDir) {
+  // CWK-137: the journal lives in the directory a cloned repo can commit, so it is read bounded + kind-gated. Absent means no journal;
+  // ANY other refusal is "cannot know". E2-4: contained to txDir ITSELF.
+  const jo = repoReadOutcome(path.join(txDir, JOURNAL_NAME), txDir, MAX_DOC_BYTES);
+  if (jo.why && jo.why !== 'absent') return { kind: 'unreadable', why: jo.why };
+  if (!jo.buf) return { kind: 'absent' };
+  let j = null;
+  try { j = JSON.parse(jo.buf.toString('utf8')); } catch { return { kind: 'unreadable', why: 'not JSON' }; }
+  if (!j || typeof j !== 'object' || Number(j.version) > 1) return { kind: 'unreadable', why: 'not a version-1 journal' };
+  if (j.status === 'committed' || j.status === 'rolled-back') return { kind: 'terminal', status: j.status };
+  return { kind: 'dangling', status: String(j.status), snapDir: String(j.snapDir || '') };
+}
+export function sweepSnapshots(txDir, keep = KEEP_SNAPSHOTS, known = null) {
   try {
-    let protect = null;
-    const jp = path.join(txDir, JOURNAL_NAME);
-    // CWK-137: the journal lives in the directory a cloned repo can commit, so it is read bounded + kind-gated. Absent
-    // means no journal; ANY other refusal (a link, a special file, over the bound) is "cannot know" and freezes the sweep.
-    // E2-4: contained to txDir ITSELF -- a journal that resolves anywhere else is that refusal.
-    const jo = repoReadOutcome(jp, txDir, MAX_DOC_BYTES);
-    if (jo.why && jo.why !== 'absent') return;
-    if (jo.buf) {
-      let j = null;
-      try { j = JSON.parse(jo.buf.toString('utf8')); } catch { /* unreadable -> freeze below */ }
-      if (!j || typeof j !== 'object' || Number(j.version) > 1) return; // cannot know what it references -> sweep nothing
-      if (j.status !== 'committed' && j.status !== 'rolled-back') protect = path.basename(String(j.snapDir || ''));
-    }
+    const t = known || readTxJournal(txDir); // the preflight passes the read its gate already made (T-36H-G1)
+    if (t.kind === 'unreadable') return; // cannot know what it references -> sweep nothing
+    const protect = t.kind === 'dangling' ? path.basename(t.snapDir) : null;
     const snaps = fs.readdirSync(txDir)
       .filter((n) => /^snap-\d+$/.test(n) && n !== protect)
       .sort((a, b) => Number(b.slice(5)) - Number(a.slice(5)));
@@ -2027,18 +2064,21 @@ export function sweepSnapshots(txDir, keep = KEEP_SNAPSHOTS) {
 // from this list while the body returned it, and it is the one a caller must
 // branch on — it is the only outcome that leaves the store in a MIXED state:
 //   'rolled-back'  — the snapshot was replayed in full; nothing left to do.
-//   'partial'      — some restore FAILED or some target was REFUSED (out-of-root
+//   'partial'      — some restore or created-file removal FAILED or some target was REFUSED (out-of-root
 //                    OR pinned — the pin promise binds this door too, N3). The
 //                    journal and snapshot are KEPT for a human; the run is NOT
 //                    clean. Carries { restored, restoreFailures, refusedOutOfRoot,
-//                    refusedPinned, error }.
+//                    refusedPinned, error }. The journal is rewritten with what
+//                    each target holds now (T-36B-L1; `unrecorded` if it cannot be).
 //   'no-mutation'  — no completion marker, so the first mutation never happened.
 //   'cleaned'      — a terminal journal (committed/rolled-back) was just removed.
 //   'none'         — nothing done. WITH an `error` field this is a REFUSAL (the
 //                    anchor gate, an unreadable/schema-newer journal, an out-of-tx
 //                    snapDir, no verifiable roots, a journal or snapshot git TRACKS, or
 //                    a git query that could not finish in a repository — R14 D3, counted
-//                    as `refusedTracked`); WITHOUT one it means there was
+//                    as `refusedTracked`), or a target that changed since the
+//                    journal was kept (T-36B-L1, listed in `refusedChanged`; nothing
+//                    is restored or removed); WITHOUT one it means there was
 //                    no journal at all. A caller that treats those two alike is
 //                    the gaugeLine defect (see cli.mjs).
 // `restored` accompanies 'rolled-back' and 'partial'.
@@ -2193,6 +2233,36 @@ function recoverDanglingHeld(projectRoot, opts, held) {
       const rowOutside = (m) => !m || typeof m.original !== 'string' || !physicalForCreate(m.original) || !containedIn(physicalForCreate(m.original), trustedRoots);
       if (manifest.some(rowOutside)) return { recovered: 'none', error: 'the journal reaches outside this platform\'s trusted roots (the Antigravity project root); left for a Claude Code session to recover' };
     }
+    // T-36B-L1 (main's ruling 2026-12-04): a replay never writes over a file changed since the journal was kept. Every target this
+    // replay may write or remove is judged BEFORE the first write, and one change stops the whole replay. A target may hold what
+    // its snapshot holds (for a create: nothing) or its step's `post`; a journal with no `post` (an older version) proves neither.
+    // Out-of-root and git-directory targets are not probed here: the loops below refuse them.
+    // shortcut: a write landing between this pass and the restores is not seen; judge again per target if that window ever matters.
+    const steps = Array.isArray(journal.steps) ? journal.steps : [];
+    const stepOf = new Map(steps.filter((s) => s && s.type !== 'create').map((s) => [s.path, s])); // a Map: a journal's rows are repo-controlled
+    const targets = manifest.map((m) => ({ file: m.original, snap: path.join(snapPhys, m.snap), step: stepOf.get(m.original) }))
+      .concat(steps.filter((s) => s && s.type === 'create' && typeof s.path === 'string').map((s) => ({ file: s.path, snap: null, step: s })));
+    const judged = new Map(); // physical target -> its journal step
+    const changed = [], reasons = [];
+    for (const { file, snap, step } of targets) {
+      const lit = path.resolve(file);
+      const folder = physicalForCreate(path.dirname(lit));
+      const p = folder && path.join(folder, path.basename(lit));
+      if (!p || judged.has(p) || (snap && !inSnap(snap)) || !containedIn(p, trustedRoots) || !containedIn(p, jroots) || inGitDir(p, trustedRoots)) continue;
+      judged.set(p, step);
+      const now = replayState(p, snap ? 'rewrite' : 'create');
+      const copy = snap ? repoReadOutcome(snap, snapPhys, MAX_DOC_BYTES).buf : null;
+      const before = snap ? copy && digest(copy) : 'absent';
+      const reason = !step || typeof step.post !== 'string' ? 'unverifiable: the journal records no fingerprint for it'
+        : now === null ? 'unverifiable: it cannot be read'
+        // a copy that cannot be read proves nothing about the target, so the reason names the copy, never a change (INSPECT 1079 F3)
+        : now !== before && now !== step.post ? (snap && !copy ? 'unverifiable: its snapshot copy cannot be read' : 'changed since the journal was kept')
+        : null;
+      if (reason) { changed.push(p); reasons.push(`${JSON.stringify(p)} (${reason})`); }
+    }
+    if (changed.length) {
+      return { recovered: 'none', refusedChanged: changed, error: `refusing to replay: ${reasons.join('; ')}. Nothing was restored or removed; journal + snapshot kept at ${snapDir}. To keep the files as they are, remove ${journalPath}; an original can be copied out of the snapshot by hand` };
+    }
     let restored = 0, failed = 0, refused = 0, refusedPinned = 0, refusedGit = 0;
     const replayed = new Set(); // CWK-162 B8: each distinct target is replayed once, however many manifest rows name it
     for (const m of manifest) {
@@ -2306,13 +2376,18 @@ function recoverDanglingHeld(projectRoot, opts, held) {
         // Checking one spelling and acting on another lets the OS re-resolve the
         // path a second time (THE PROVENANCE RULE's fourth clause); the restore
         // loop above was fixed for this and this line was written after the rule.
-        try { fs.rmSync(p, { force: true }); } catch {}
+        // T-31A-Civ-1: a create that lingers is a mixed state, counted like the in-process rollback's; the journal stays.
+        try { fs.rmSync(p, { force: true }); } catch { if (fs.existsSync(p)) failed++; }
       }
     }
     // Only clear the WAL when the recovery was CLEAN. A partial/refused replay keeps
     // the journal + snapshot for a human (never report a mixed state as done).
     if (failed || refused || refusedPinned || refusedGit) {
-      return { recovered: 'partial', restored, restoreFailures: failed, refusedOutOfRoot: refused, refusedPinned, refusedGit, error: `recovery incomplete — ${failed} restore failure(s), ${refused} target(s) refused as out-of-root or as a create whose copy could not be binned, ${refusedPinned} refused as pinned, ${refusedGit} refused as inside a .git directory; journal + snapshot kept at ${snapDir}` };
+      for (const [p, step] of judged) noteKeptState(step, p); // T-36B-L1: kept again, as this replay leaves the targets
+      let unrecorded = null;
+      try { writeDurable(journalPath, JSON.stringify(journal, null, 2)); } catch (e) { unrecorded = `the kept journal could not be rewritten (${(e && e.code) || (e && e.message)}): it still allows the next replay to write over what the interrupted run wrote`; }
+      const partial = { recovered: 'partial', restored, restoreFailures: failed, refusedOutOfRoot: refused, refusedPinned, refusedGit, error: `recovery incomplete — ${failed} restore or removal failure(s), ${refused} target(s) refused as out-of-root or as a create whose copy could not be binned, ${refusedPinned} refused as pinned, ${refusedGit} refused as inside a .git directory; journal + snapshot kept at ${snapDir}` };
+      return unrecorded ? { ...partial, unrecorded, error: withSentence(partial.error, unrecorded) } : partial;
     }
     fs.rmSync(journalPath, { force: true });
     return { recovered: 'rolled-back', restored };

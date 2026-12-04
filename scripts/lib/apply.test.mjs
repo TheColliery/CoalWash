@@ -8,6 +8,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execSync, spawnSync } from 'node:child_process';
 import { gitEnv } from './git-env.mjs';
+import { gauge } from './cli.mjs';
+import { createHash } from 'node:crypto';
 import { applyPlan, recoverDangling, acquireLock, sweepSnapshots, isPinned, txDirFor, LOCK_STALE_MS, LOCK_READ_WAIT_MS, verifySnapshot, sniffUnrewritable, globalLockPath, deadLinkLine, __testHooks, writeDurable } from './apply.mjs';
 import { recordKeep, recordGlobalKeep, loadKeeps, keepsPath, globalKeepsPath } from './keeps.mjs';
 import { FAT_BIN_NAME, STORE_OLD_NAME, recordBinItem, listBin, restoreFromBin, __testHooks as tailHooks } from './tailings.mjs';
@@ -28,6 +30,19 @@ function clean(...dirs) {
 function write(p, content) {
   fs.mkdirSync(path.dirname(p), { recursive: true });
   fs.writeFileSync(p, content, 'utf8');
+}
+// T-36B-L1: a real run records in each step what it leaves at the target (`post`). A hand-written journal gets that field from the
+// fixture's own disk, i.e. "nothing changed since it was kept"; a manifest row with no step gets one.
+function fingerprint(txDir) {
+  const jp = path.join(txDir, 'journal.json');
+  const j = JSON.parse(fs.readFileSync(jp, 'utf8'));
+  const rows = JSON.parse(fs.readFileSync(path.join(j.snapDir, 'manifest.json'), 'utf8'));
+  const steps = new Map((j.steps || []).map((s) => [`${s.type === 'create'} ${s.path}`, s]));
+  for (const m of rows) if (!steps.has(`false ${m.original}`)) steps.set(`false ${m.original}`, { type: 'rewrite', path: m.original });
+  const state = (p) => {
+    try { return fs.lstatSync(p).isFile() ? createHash('sha256').update(fs.readFileSync(p)).digest('hex') : 'not-a-file'; } catch { return 'absent'; }
+  };
+  fs.writeFileSync(jp, JSON.stringify({ ...j, steps: [...steps.values()].map((s) => ({ ...s, post: state(s.path) })) }));
 }
 function planFor(proj, store, actions, extra = {}) {
   return { projectRoot: proj, roots: [store], actions, sessionId: 't-session', ...extra };
@@ -528,6 +543,7 @@ test('R5/F1 CONTROL: a legitimate in-tx snapDir still restores normally — the 
       version: 1, status: 'applying', snapDir, roots: [store],
       steps: [{ i: 0, type: 'rewrite', path: target, status: 'done' }],
     }));
+    fingerprint(path.dirname(path.join(txDir, 'journal.json')));
     const r = recoverDangling(proj);
     assert.notStrictEqual(r.recovered, 'none', `a legitimate recovery must still run (got ${JSON.stringify(r)})`);
     assert.strictEqual(fs.readFileSync(target, 'utf8'), 'GOOD ORIGINAL', 'the real snapshot was restored');
@@ -616,6 +632,7 @@ test('N3: recoverDangling must not RESTORE OVER a pinned file (per-item refusal;
       version: 1, status: 'applying', snapDir, roots: [store],
       steps: [{ i: 0, type: 'rewrite', path: pinnedFile, status: 'done' }, { i: 1, type: 'rewrite', path: plainFile, status: 'done' }],
     }));
+    fingerprint(path.dirname(path.join(txDir, 'journal.json')));
     const r = recoverDangling(proj);
     assert.strictEqual(r.recovered, 'partial', 'a pinned target makes the replay PARTIAL, never clean');
     assert.ok(r.refusedPinned >= 1, `expected refusedPinned >= 1, got ${JSON.stringify(r)}`);
@@ -640,6 +657,7 @@ test('N3: recoverDangling must not DELETE a pinned file at a create path (no ban
       version: 1, status: 'applying', snapDir, roots: [store],
       steps: [{ i: 0, type: 'create', path: created, status: 'pending' }],
     }));
+    fingerprint(path.dirname(path.join(txDir, 'journal.json')));
     const r = recoverDangling(proj);
     assert.strictEqual(r.recovered, 'partial', 'a pinned create-path is refused, never undone');
     assert.ok(r.refusedPinned >= 1, `expected refusedPinned >= 1, got ${JSON.stringify(r)}`);
@@ -676,6 +694,7 @@ test('N2: one recovery banks ONE event — every create it undoes shares a singl
       version: 1, status: 'applying', snapDir, roots: [store],
       steps: created.map((p, i) => ({ i, type: 'create', path: p, status: 'pending' })),
     }));
+    fingerprint(path.dirname(path.join(txDir, 'journal.json')));
     const r = recoverDangling(proj, { now: NOW });
     assert.strictEqual(r.recovered, 'rolled-back', `a clean create-undo must roll back: ${JSON.stringify(r)}`);
     const banked = listBin(proj, FAT_BIN_NAME);
@@ -708,6 +727,7 @@ test('N3 CONTROL: a restore into a NONEXISTENT target (the deleted-file case) is
       version: 1, status: 'applying', snapDir, roots: [store],
       steps: [{ i: 0, type: 'delete', path: gone, status: 'pending' }],
     }));
+    fingerprint(path.dirname(path.join(txDir, 'journal.json')));
     const r = recoverDangling(proj);
     assert.strictEqual(r.recovered, 'rolled-back', `the deleted-file restore must still run clean (got ${JSON.stringify(r)})`);
     assert.strictEqual(fs.readFileSync(gone, 'utf8'), 'THE DELETED BYTES', 'the deleted file is back');
@@ -732,6 +752,7 @@ test('recoverDangling still restores a LEGITIMATE global memory store (~/.claude
       version: 1, status: 'applying', snapDir, roots: [gstore],
       steps: [{ i: 0, type: 'rewrite', path: gfile, status: 'done' }],
     }));
+    fingerprint(path.dirname(path.join(txDir, 'journal.json')));
     const r = recoverDangling(proj, { home }); // ccMemoryDir(proj, home) is a trusted root
     assert.strictEqual(r.recovered, 'rolled-back', 'a genuine memory-store recovery is NOT blocked');
     assert.strictEqual(fs.readFileSync(gfile, 'utf8'), 'the pristine global original', 'memory-store recovery restores byte-exact');
@@ -1086,6 +1107,7 @@ test('recoverDangling: an interrupted apply (journal=applying + complete snapsho
         { i: 2, type: 'delete', path: path.join(store, 'never-reached.md'), status: 'pending' },
       ],
     }));
+    fingerprint(path.dirname(path.join(txDir, 'journal.json')));
     const r = recoverDangling(proj);
     assert.strictEqual(r.recovered, 'rolled-back');
     assert.strictEqual(r.restored, 1);
@@ -2384,6 +2406,7 @@ test('R4/TP-3: recoverDangling restores a file the crash had ALREADY DELETED —
         { i: 1, type: 'delete', path: deleted, status: 'done' }, // DONE, not pending — the untested case
       ],
     }));
+    fingerprint(path.dirname(path.join(txDir, 'journal.json')));
 
     const r = recoverDangling(proj);
     assert.strictEqual(r.recovered, 'rolled-back', 'a full rollback, not "partial"');
@@ -2490,6 +2513,7 @@ test('RUNG-5 §1.1 CONTROL: an ordinary project anchor still recovers — the ga
       version: 1, status: 'applying', snapDir, roots: [store],
       steps: [{ i: 0, type: 'rewrite', path: target, status: 'done' }],
     }));
+    fingerprint(path.dirname(path.join(txDir, 'journal.json')));
     const r = recoverDangling(proj);
     assert.strictEqual(r.recovered, 'rolled-back', `a legitimate recovery must still run (got ${JSON.stringify(r)})`);
     assert.strictEqual(fs.readFileSync(target, 'utf8'), 'the pristine original');
@@ -2524,6 +2548,7 @@ test('RUNG-5 §1.1: the create-undo delete BANKS the bytes into the fat bin befo
       version: 1, status: 'applying', snapDir, roots: [store],
       steps: [{ i: 0, type: 'create', path: created, status: 'pending' }],
     }));
+    fingerprint(path.dirname(path.join(txDir, 'journal.json')));
 
     const r = recoverDangling(proj);
     assert.strictEqual(r.recovered, 'rolled-back', `the undo still runs (got ${JSON.stringify(r)})`);
@@ -2537,9 +2562,7 @@ test('RUNG-5 §1.1: the create-undo delete BANKS the bytes into the fat bin befo
 
 test('RUNG-5 §1.1: a create-undo that CANNOT be banked refuses instead of destroying — partial, journal kept', () => {
   const { proj, store } = sandbox();
-  // The bank's read is the bounded, kind-gated read, which judges the entry with lstat before it opens it. The pin check (openSync)
-  // is not touched, so the refusal is the bank's own and is counted as one.
-  const origLstat = fs.lstatSync;
+  // The bank cannot write: a FILE sits where its folder goes. The target stays readable, so the replay reaches the bank (T-36B-L1).
   const created = path.join(store, 'unbankable.md');
   try {
     write(created, 'bytes that must not vanish\n');
@@ -2552,19 +2575,14 @@ test('RUNG-5 §1.1: a create-undo that CANNOT be banked refuses instead of destr
       version: 1, status: 'applying', snapDir, roots: [store],
       steps: [{ i: 0, type: 'create', path: created, status: 'pending' }],
     }));
-    // Make ONLY this file unreadable (the bank's input); everything else — the
-    // journal, the manifest — delegates to the real read.
-    fs.lstatSync = (p, ...rest) => {
-      if (String(p) === created) { const e = new Error('EACCES: permission denied'); e.code = 'EACCES'; throw e; }
-      return origLstat.call(fs, p, ...rest);
-    };
+    fingerprint(path.dirname(path.join(txDir, 'journal.json')));
+    write(path.join(txDir, FAT_BIN_NAME), 'not a folder');
     const r = recoverDangling(proj);
-    fs.lstatSync = origLstat;
     assert.strictEqual(r.recovered, 'partial', 'an un-bankable create is refused, not destroyed');
     assert.ok(r.refusedOutOfRoot >= 1, 'counted, so the report is honest');
     assert.strictEqual(fs.existsSync(created), true, 'the file survives — an un-undone create is a mixed state a human can fix; an unrecoverable delete is not');
     assert.strictEqual(fs.existsSync(path.join(txDir, 'journal.json')), true, 'the journal is kept for that human');
-  } finally { fs.lstatSync = origLstat; clean(proj); }
+  } finally { clean(proj); }
 });
 
 // ---------------------------------------------------------------------------
@@ -2941,6 +2959,7 @@ test('G3-3: recoverDangling banks a non-UTF-8 create-undo BYTE-IDENTICAL too', (
       version: 1, status: 'applying', snapDir, roots: [store],
       steps: [{ i: 0, type: 'create', path: created, status: 'pending' }],
     }));
+    fingerprint(path.dirname(path.join(txDir, 'journal.json')));
     const rec = recoverDangling(proj);
     assert.strictEqual(rec.recovered, 'rolled-back', `the undo runs (got ${JSON.stringify(rec)})`);
     const items = listBin(proj, FAT_BIN_NAME);
@@ -3921,6 +3940,7 @@ function forgeJournal(proj, rows, steps = [], rowFiles = true) {
   if (rowFiles) rows.forEach((r, i) => write(path.join(snap, `f${i}`), r.bytes));
   write(path.join(snap, 'manifest.json'), JSON.stringify(rows.map((r, i) => ({ snap: rowFiles ? `f${i}` : 'f0', original: r.original }))));
   write(path.join(tx, 'journal.json'), JSON.stringify({ version: 1, status: 'pending', snapDir: snap, roots: [proj], steps }));
+  fingerprint(path.dirname(path.join(tx, 'journal.json')));
   return { tx, snap };
 }
 
@@ -5035,6 +5055,7 @@ function danglingTx(proj, rows, roots, cc) {
   fs.writeFileSync(path.join(snap, 'snap.complete'), '', 'utf8');
   fs.writeFileSync(path.join(snap, 'manifest.json'), JSON.stringify(rows.map((r, i) => ({ snap: `f${i}`, original: r.target }))), 'utf8');
   fs.writeFileSync(path.join(txDir, 'journal.json'), JSON.stringify({ version: 1, status: 'applying', snapDir: snap, roots, steps: [] }), 'utf8');
+  fingerprint(path.dirname(path.join(txDir, 'journal.json')));
   return { txDir, snap, cc };
 }
 test('F435-1 an AG-route recovery of a journal that reaches the CC memory store leaves it untouched: nothing restored, journal and snapshot kept', async () => {
@@ -5548,11 +5569,11 @@ test('site 2: a recovery over a hard link at a rewritten file replaces the link,
     const other = path.join(proj, 'other.md');
     write(target, 'AFTER');
     danglingTx(proj, [{ target, before: 'BEFORE' }], [proj]);
-    write(other, 'other bytes');
+    write(other, 'AFTER'); // T-36B-L1: the same bytes the run left; other bytes at the target would stop the replay as a changed file
     fs.unlinkSync(target);
     fs.linkSync(other, target);
     recoverDangling(proj, { home });
-    assert.strictEqual(fs.readFileSync(other, 'utf8'), 'other bytes', 'the other name keeps its bytes');
+    assert.strictEqual(fs.readFileSync(other, 'utf8'), 'AFTER', 'the other name keeps its bytes');
     assert.strictEqual(fs.readFileSync(target, 'utf8'), 'BEFORE', 'the recovery put the snapshot bytes back');
   } finally { clean(proj, home); }
 });
@@ -5640,7 +5661,7 @@ test('site 3: a snapshot rollback into a folder swapped for a junction to a sibl
   } finally { clean(proj); }
 });
 
-test('site 2: a link at the target to a file inside the roots is replaced, and the file it names is untouched', (t) => {
+test('site 2: a link placed at the target, naming a file inside the roots, stops the replay: the link stays, the file is untouched', (t) => {
   const { proj } = sandbox();
   const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-l2-')));
   try {
@@ -5651,10 +5672,12 @@ test('site 2: a link at the target to a file inside the roots is replaced, and t
     danglingTx(proj, [{ target, before: 'SNAPSHOT bytes' }], [proj]);
     fs.unlinkSync(target);
     try { fs.symlinkSync(inside, target, 'file'); } catch (e) { if (e && ['EPERM', 'EACCES'].includes(e.code)) { t.skip(LINK_SKIP); return; } throw e; }
-    recoverDangling(proj, { home });
+    const r = recoverDangling(proj, { home });
+    assert.strictEqual(r.recovered, 'none', JSON.stringify(r));
+    assert.deepStrictEqual(r.refusedChanged, [target]);
     assert.strictEqual(fs.readFileSync(inside, 'utf8'), 'INSIDE bytes', 'the file the link names is untouched');
-    assert.ok(!fs.lstatSync(target).isSymbolicLink(), 'the target is a plain file');
-    assert.strictEqual(fs.readFileSync(target, 'utf8'), 'SNAPSHOT bytes', 'the target holds the snapshot bytes');
+    assert.ok(fs.lstatSync(target).isSymbolicLink(), 'the link is left in place');
+    assert.ok(fs.existsSync(path.join(proj, '.claude', 'coalwash', 'journal.json')), 'the journal is kept');
   } finally { clean(proj, home); }
 });
 
@@ -5752,8 +5775,9 @@ test('a persistent rename failure on a file whose bytes never changed does not t
 
 // ---------------------------------------------------------------------------
 // A link at an undo target that names a file OUTSIDE the roots. The check reads the folder and the literal last name, so the
-// link is not followed to the outside file: the restore replaces the link, and the file it named is left alone.
-test('site 2: a link at the target to a file OUTSIDE the roots is replaced, and the outside file is byte-identical', (t) => {
+// link is not followed to the outside file. A recovery refuses a link placed there since the journal was kept (T-36B-L1); a
+// rollback inside the run (site 3) replaces the link. Either way the file it named is left alone.
+test('site 2: a link placed at the target, naming a file OUTSIDE the roots, stops the replay: the link stays, the file is byte-identical', (t) => {
   const { proj } = sandbox();
   const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-home-')));
   const outDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-out-')));
@@ -5765,10 +5789,12 @@ test('site 2: a link at the target to a file OUTSIDE the roots is replaced, and 
     danglingTx(proj, [{ target, before: 'SNAPSHOT bytes' }], [proj]);
     fs.unlinkSync(target);
     try { fs.symlinkSync(outside, target, 'file'); } catch (e) { if (e && ['EPERM', 'EACCES'].includes(e.code)) { t.skip('no privilege to create a file symlink on this host'); return; } throw e; }
-    recoverDangling(proj, { home });
+    const r = recoverDangling(proj, { home });
+    assert.strictEqual(r.recovered, 'none', JSON.stringify(r));
+    assert.deepStrictEqual(r.refusedChanged, [target]);
     assert.strictEqual(fs.readFileSync(outside, 'utf8'), 'OUTSIDE bytes', 'the outside file is byte-identical');
-    assert.ok(!fs.lstatSync(target).isSymbolicLink(), 'the target is a plain file');
-    assert.strictEqual(fs.readFileSync(target, 'utf8'), 'SNAPSHOT bytes', 'the target holds the snapshot bytes');
+    assert.ok(fs.lstatSync(target).isSymbolicLink(), 'the link is left in place');
+    assert.ok(fs.existsSync(path.join(proj, '.claude', 'coalwash', 'journal.json')), 'the journal is kept');
   } finally { clean(proj, home, outDir); }
 });
 
@@ -6016,4 +6042,374 @@ test('L931-2: the three KEEPS-GATE advice forms stand apart, and a run that meet
   assert.ok(newer.includes(NEWER_ADVICE) && !newer.includes(EMPTY_ADVICE) && !newer.includes(READABLE_ADVICE), 'the newer form alone: ' + newer);
   const other = gateAdvice((f) => keepsBreaker('unparseable', f), null);
   assert.ok(other.endsWith(`; ${READABLE_ADVICE}, then run again`) && !other.includes(EMPTY_ADVICE), 'the readability form alone: ' + other);
+});
+
+// T-31A-Civ-1 (rulings-1032): recoverDangling's removal of a plan-created file used to swallow a failure, drop the journal and
+// answer 'rolled-back' over a store that still held the file. It counts it like the in-process twin, and keeps the journal.
+test('T-31A-Civ-1: recoverDangling reports partial and keeps the journal when a created file cannot be removed, and a later run completes the undo', (t) => {
+  const { proj, store } = sandbox();
+  try {
+    const target = path.join(store, 'new.md');
+    write(target, 'CREATED BY THE INTERRUPTED RUN');
+    const txDir = txDirFor(proj);
+    const snapDir = path.join(txDir, 'snap-1');
+    fs.mkdirSync(snapDir, { recursive: true });
+    fs.writeFileSync(path.join(snapDir, 'manifest.json'), '[]');
+    fs.writeFileSync(path.join(snapDir, 'snap.complete'), '1');
+    const journalPath = path.join(txDir, 'journal.json');
+    fs.writeFileSync(journalPath, JSON.stringify({
+      version: 1, status: 'applying', snapDir, roots: [store],
+      steps: [{ i: 0, type: 'create', path: target, status: 'done' }],
+    }));
+    fingerprint(path.dirname(journalPath));
+    const real = fs.rmSync;
+    t.mock.method(fs, 'rmSync', (p, ...rest) => {
+      if (String(p) === target) { const e = new Error('injected EPERM'); e.code = 'EPERM'; throw e; }
+      return real.call(fs, p, ...rest);
+    });
+    const r = recoverDangling(proj);
+    t.mock.restoreAll();
+    assert.strictEqual(r.recovered, 'partial', 'a lingering created file is never a clean rollback: ' + JSON.stringify(r));
+    assert.strictEqual(r.restoreFailures, 1);
+    assert.match(String(r.error), /removal/);
+    assert.strictEqual(fs.existsSync(target), true);
+    assert.strictEqual(fs.existsSync(journalPath), true, 'the journal stays, so the undo can run again');
+    assert.strictEqual(recoverDangling(proj).recovered, 'rolled-back');
+    assert.strictEqual(fs.existsSync(target), false);
+  } finally { clean(proj); }
+});
+
+// T-31A-Civ-3: the journal record of an in-process rollback used to be swallowed. The files are back, but the journal on disk
+// still says 'applying', so the next recoverDangling replays the snapshot: the result says so and names the journal.
+test('T-31A-Civ-3: a rollback whose journal record cannot be written names the journal on the result', () => {
+  const { proj, store } = sandbox();
+  const journalPath = path.join(txDirFor(proj), 'journal.json');
+  __testHooks.onFence = (where) => {
+    if (where.startsWith('step 1 of')) throw new Error('injected step failure');
+    // a directory at the journal's name: the temp-then-rename over it cannot land
+    if (where.startsWith("the rollback's journal record")) { fs.rmSync(journalPath, { force: true }); fs.mkdirSync(path.join(journalPath, 'held'), { recursive: true }); }
+  };
+  try {
+    const r = apply(planFor(proj, store, [{ type: 'create', path: path.join(store, 'new.md'), content: 'x' }]));
+    assert.strictEqual(r.ok, false, JSON.stringify(r));
+    assert.strictEqual(r.rolledBack, true, 'every restore and removal succeeded: ' + r.error);
+    assert.ok(String(r.journalUnrecorded).includes(journalPath), 'a note names the journal: ' + JSON.stringify(r));
+    assert.ok(r.error.includes(r.journalUnrecorded), 'and the error carries it');
+  } finally { __testHooks.onFence = null; clean(proj); }
+});
+
+// T-36B-L1 (main's ruling 2026-12-04): a replay of a kept journal never writes over a file changed since it was kept. It stops
+// before the first write, keeps the journal and names the file. Every journal below is written by the real apply, never by hand.
+// A real run rewrites a, b and c; step 3 fails; `onRestore` runs just before the rollback restores each, and makes one fail.
+function keptPartial(proj, store, onRestore) {
+  const a = path.join(store, 'a.md');
+  const b = path.join(store, 'b.md');
+  const c = path.join(store, 'c.md');
+  for (const [p, n] of [[a, 'a'], [b, 'b'], [c, 'c']]) write(p, `${n} original`);
+  __testHooks.onFence = (where) => {
+    if (where.startsWith('step 3 of')) throw new Error('injected step failure');
+    for (const [n, p] of [['a', a], ['b', b], ['c', c]]) if (where.startsWith(`restoring ${p} `)) onRestore(n, p);
+  };
+  let r;
+  try {
+    r = apply(planFor(proj, store, [a, b, c].map((p) => ({ type: 'rewrite', path: p, content: `${path.basename(p, '.md')} washed` }))));
+  } finally { __testHooks.onFence = null; }
+  assert.strictEqual(r.rolledBack, 'partial', JSON.stringify(r));
+  return { a, b, c, journal: path.join(txDirFor(proj), 'journal.json') };
+}
+const folderAtB = (n, p) => { if (n === 'b') { fs.rmSync(p); fs.mkdirSync(path.join(p, 'held'), { recursive: true }); } };
+// an injected EPERM on the rename onto each path in `failing`: the restore fails and the target keeps its bytes
+function failingRenames(t) {
+  const failing = new Set();
+  const real = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (failing.has(to)) { const e = new Error('injected EPERM'); e.code = 'EPERM'; throw e; }
+    return real.call(fs, from, to);
+  });
+  return failing;
+}
+const nextGauge = (proj) => gauge({ cwd: proj, home: SANDBOX_HOME }).recover;
+
+test('T-36B-L1: the next gauge leaves a file the user edited after the journal was kept, keeps the journal and names the file', () => {
+  const { proj, store } = sandbox();
+  try {
+    const { a, b, journal } = keptPartial(proj, store, folderAtB); // real filesystem: no mock
+    removeTree(b);
+    write(b, 'b original'); // the obstruction is gone and b holds its original: only a will differ
+    write(a, 'a: the user wrote this after the journal was kept');
+    const rec = nextGauge(proj);
+    assert.strictEqual(fs.readFileSync(a, 'utf8'), 'a: the user wrote this after the journal was kept', JSON.stringify(rec));
+    assert.ok(fs.existsSync(journal), 'the journal is kept');
+    assert.strictEqual(rec.recovered, 'none');
+    assert.deepStrictEqual(rec.refusedChanged, [a]);
+    assert.ok(rec.error.includes(JSON.stringify(a)), rec.error);
+  } finally { clean(proj); }
+});
+
+test('T-36B-L1: a kept journal over untouched files still replays, also after a recovery that stayed partial', (t) => {
+  const { proj, store } = sandbox();
+  try {
+    const failing = failingRenames(t);
+    const { a, b, c, journal } = keptPartial(proj, store, (n, p) => { if (n === 'b') failing.add(p); });
+    const still = nextGauge(proj); // the restore of b still fails
+    assert.strictEqual(still.recovered, 'partial', JSON.stringify(still));
+    failing.clear();
+    const done = nextGauge(proj);
+    assert.strictEqual(done.recovered, 'rolled-back', JSON.stringify(done));
+    for (const [p, n] of [[a, 'a'], [b, 'b'], [c, 'c']]) assert.strictEqual(fs.readFileSync(p, 'utf8'), `${n} original`);
+    assert.strictEqual(fs.existsSync(journal), false);
+  } finally { clean(proj); }
+});
+
+// The washed bytes are what the run itself wrote; once the file was seen holding something else, they are a change like any other.
+for (const [label, change] of [
+  ['the washed bytes copied back over a restored file', (a) => write(a, 'a washed')],
+  ['a restored file deleted', (a) => fs.rmSync(a)],
+  ['a link where a restored file was', (a, proj) => {
+    fs.rmSync(a);
+    const dir = path.join(proj, 'elsewhere');
+    fs.mkdirSync(dir);
+    fs.symlinkSync(dir, a, 'junction'); // a junction needs no privilege on Windows; the type is ignored elsewhere
+  }],
+]) {
+  for (const restoredBy of ['the run that kept the journal', 'a recovery that stayed partial']) {
+    test(`T-36B-L1: ${label} (restored by ${restoredBy}) stops the replay before any write`, (t) => {
+      const { proj, store } = sandbox();
+      try {
+        const failing = failingRenames(t);
+        const byRecovery = restoredBy === 'a recovery that stayed partial';
+        // b's restore always fails; in the second case a's fails in the run too, and the recovery is what restores it
+        const { a, b, journal } = keptPartial(proj, store, (n, p) => { if (n === 'b' || (byRecovery && n === 'a')) failing.add(p); });
+        if (byRecovery) {
+          failing.delete(a);
+          assert.strictEqual(nextGauge(proj).recovered, 'partial');
+        }
+        assert.strictEqual(fs.readFileSync(a, 'utf8'), 'a original', 'premise: a was restored');
+        failing.clear();
+        change(a, proj);
+        const rec = nextGauge(proj);
+        assert.strictEqual(rec.recovered, 'none', JSON.stringify(rec));
+        assert.deepStrictEqual(rec.refusedChanged, [a]);
+        assert.strictEqual(fs.readFileSync(b, 'utf8'), 'b washed', 'no partial replay: b is not written either');
+        assert.ok(fs.existsSync(journal), 'the journal is kept');
+      } finally { clean(proj); }
+    });
+  }
+}
+
+test('T-36B-L1: a journal with no fingerprint (an older version) is not replayed and is reported unverifiable', () => {
+  const { proj, store } = sandbox();
+  try {
+    const { a, b, journal } = keptPartial(proj, store, folderAtB);
+    removeTree(b);
+    write(b, 'b washed');
+    const old = JSON.parse(fs.readFileSync(journal, 'utf8'));
+    fs.writeFileSync(journal, JSON.stringify({ ...old, steps: old.steps.map(({ post, ...s }) => s) }));
+    const rec = nextGauge(proj);
+    assert.strictEqual(rec.recovered, 'none', JSON.stringify(rec));
+    assert.deepStrictEqual(rec.refusedChanged, [a, b, path.join(store, 'c.md')]);
+    assert.match(rec.error, /unverifiable/);
+    assert.strictEqual(fs.readFileSync(b, 'utf8'), 'b washed');
+    assert.ok(fs.existsSync(journal));
+  } finally { clean(proj); }
+});
+
+test('T-36B-L1: a kept journal over an untouched delete and an untouched create still replays', (t) => {
+  const { proj, store } = sandbox();
+  try {
+    const gone = path.join(store, 'gone.md');
+    const made = path.join(store, 'made.md');
+    write(gone, 'gone original');
+    const failing = failingRenames(t);
+    const realRm = fs.rmSync;
+    t.mock.method(fs, 'rmSync', (p, ...rest) => {
+      if (failing.has(p)) { const e = new Error('injected EPERM'); e.code = 'EPERM'; throw e; }
+      return realRm.call(fs, p, ...rest);
+    });
+    // the create lands, the delete lands, then the delete's own journal record fails; neither can be undone by this run
+    __testHooks.onFence = (where) => {
+      if (where.startsWith('the journal record of step 2 of')) throw new Error('injected record failure');
+      if (where.startsWith(`restoring ${gone} `)) failing.add(gone);
+      if (where.startsWith('removing the created file(s)')) failing.add(made);
+    };
+    let r;
+    try {
+      r = apply(planFor(proj, store, [{ type: 'create', path: made, content: 'made by the run' }, { type: 'delete', path: gone }]));
+    } finally { __testHooks.onFence = null; }
+    assert.strictEqual(r.rolledBack, 'partial', JSON.stringify(r));
+    assert.strictEqual(fs.existsSync(gone), false, 'premise: still deleted');
+    assert.strictEqual(fs.existsSync(made), true, 'premise: still created');
+    failing.clear();
+    const rec = nextGauge(proj);
+    assert.strictEqual(rec.recovered, 'rolled-back', JSON.stringify(rec));
+    assert.strictEqual(fs.readFileSync(gone, 'utf8'), 'gone original');
+    assert.strictEqual(fs.existsSync(made), false);
+  } finally { clean(proj); }
+});
+
+// lane INSPECT 1079 F1: the create half of the judgement. Undoing a create removes whatever sits at the path, so a path that
+// changed since the journal was kept must stop the replay first. A real run creates made.md and rewrites b; step 2 fails.
+//   kept: the rollback cannot restore b (a folder at its name), so the journal stays; the rollback has removed made.
+//   crash-left: the engine's own journal as it stood at step 2 is put back, with made as the run wrote it.
+function keptCreate(proj, store, how) {
+  const made = path.join(store, 'made.md');
+  const b = path.join(store, 'b.md');
+  const journal = path.join(txDirFor(proj), 'journal.json');
+  write(b, 'b original');
+  let left = null;
+  __testHooks.onFence = (where) => {
+    if (where.startsWith('step 2 of')) { left = fs.readFileSync(journal); throw new Error('injected step failure'); }
+    if (how === 'kept' && where.startsWith(`restoring ${b} `)) folderAtB('b', b);
+  };
+  let r;
+  try {
+    r = apply(planFor(proj, store, [{ type: 'create', path: made, content: 'made by the run' }, { type: 'rewrite', path: b, content: 'b washed' }]));
+  } finally { __testHooks.onFence = null; }
+  assert.strictEqual(r.rolledBack, how === 'kept' ? 'partial' : true, JSON.stringify(r));
+  assert.strictEqual(fs.existsSync(made), false, 'premise: the rollback removed the created file');
+  if (how === 'kept') { removeTree(b); write(b, 'b original'); } else { fs.writeFileSync(journal, left); write(made, 'made by the run'); }
+  return { made, journal };
+}
+for (const how of ['kept', 'crash-left']) {
+  test(`T-36B-L1: a file the user wrote at a created path of a ${how} journal is left, and named`, () => {
+    const { proj, store } = sandbox();
+    try {
+      const { made, journal } = keptCreate(proj, store, how);
+      write(made, 'the user wrote this at the created path');
+      const rec = nextGauge(proj);
+      assert.strictEqual(rec.recovered, 'none', JSON.stringify(rec));
+      assert.deepStrictEqual(rec.refusedChanged, [made]);
+      assert.strictEqual(fs.readFileSync(made, 'utf8'), 'the user wrote this at the created path');
+      assert.ok(fs.existsSync(journal), 'the journal is kept');
+    } finally { clean(proj); }
+  });
+  test(`T-36B-L1: a link at a created path of a ${how} journal stops the replay, and is named`, () => {
+    const { proj, store } = sandbox();
+    try {
+      const { made, journal } = keptCreate(proj, store, how);
+      const dir = path.join(proj, 'elsewhere');
+      write(path.join(dir, 'keep.md'), 'keep');
+      fs.rmSync(made, { force: true });
+      fs.symlinkSync(dir, made, 'junction'); // a junction needs no privilege on Windows; the type is ignored elsewhere
+      const rec = nextGauge(proj);
+      assert.strictEqual(rec.recovered, 'none', JSON.stringify(rec));
+      assert.deepStrictEqual(rec.refusedChanged, [made]);
+      assert.ok(fs.lstatSync(made).isSymbolicLink(), 'the link is still there');
+      assert.strictEqual(fs.readFileSync(path.join(dir, 'keep.md'), 'utf8'), 'keep');
+      assert.ok(fs.existsSync(journal), 'the journal is kept');
+    } finally { clean(proj); }
+  });
+}
+
+// F2 + F4: "cannot be read" is not "seen holding something else". Injected: no portable real way makes a file unreadable and then readable.
+test('T-36B-L1: a target unreadable at keep time keeps its fingerprint; while unreadable it is refused as unreadable, then it replays', (t) => {
+  const { proj, store } = sandbox();
+  try {
+    const failing = failingRenames(t);
+    const unreadable = new Set();
+    const realOpen = fs.openSync;
+    t.mock.method(fs, 'openSync', (p, ...rest) => {
+      if (unreadable.has(p)) { const e = new Error('injected EACCES'); e.code = 'EACCES'; throw e; }
+      return realOpen.call(fs, p, ...rest);
+    });
+    // b's restore fails, and by the time the journal is kept b cannot be read
+    const { b } = keptPartial(proj, store, (n, p) => {
+      if (n === 'b') failing.add(p);
+      if (n === 'c') unreadable.add(path.join(store, 'b.md'));
+    });
+    failing.clear();
+    const held = nextGauge(proj);
+    assert.strictEqual(held.recovered, 'none', JSON.stringify(held));
+    assert.deepStrictEqual(held.refusedChanged, [b]);
+    assert.ok(held.error.includes(`${JSON.stringify(b)} (unverifiable: it cannot be read)`), held.error);
+    unreadable.clear();
+    assert.strictEqual(fs.readFileSync(b, 'utf8'), 'b washed', 'premise: b still holds what the run wrote');
+    const done = nextGauge(proj);
+    assert.strictEqual(done.recovered, 'rolled-back', JSON.stringify(done));
+    assert.strictEqual(fs.readFileSync(b, 'utf8'), 'b original');
+  } finally { clean(proj); }
+});
+
+// F3: the target did not change; it is the copy that cannot be judged.
+test('T-36B-L1: a snapshot copy that cannot be read is reported as that, not as a changed file', () => {
+  const { proj, store } = sandbox();
+  try {
+    const { a, b, journal } = keptPartial(proj, store, folderAtB);
+    removeTree(b);
+    write(b, 'b original');
+    const copy = path.join(JSON.parse(fs.readFileSync(journal, 'utf8')).snapDir, 'f0'); // a's copy
+    fs.rmSync(copy);
+    fs.mkdirSync(copy);
+    const rec = nextGauge(proj);
+    assert.strictEqual(rec.recovered, 'none', JSON.stringify(rec));
+    assert.deepStrictEqual(rec.refusedChanged, [a]);
+    assert.ok(rec.error.includes(`${JSON.stringify(a)} (unverifiable: its snapshot copy cannot be read)`), rec.error);
+    assert.ok(fs.existsSync(journal), 'the journal is kept');
+  } finally { clean(proj); }
+});
+
+// T-36H-G1: a new run refuses to start while a kept or unfinished journal stands. Its snapshot is the only record of the originals,
+// and a run's own journal would replace it (the loss T-36B-L1 closes for the replay). The kept journal is reached the way the
+// T-36B-L1 tests reach it: a real run, then a real refusal by gauge().
+function journalTree(dir) {
+  const out = [];
+  const walk = (d, rel) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true }).sort((x, y) => (x.name < y.name ? -1 : 1))) {
+      const abs = path.join(d, e.name); const r = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) { out.push(`D ${r}`); walk(abs, r); }
+      else out.push(`F ${r} ${createHash('sha256').update(fs.readFileSync(abs)).digest('hex')}`);
+    }
+  };
+  if (fs.existsSync(dir)) walk(dir, '');
+  return out.join('\n');
+}
+test('T-36H-G1: a new run on another file is refused while a kept journal stands, and writes nothing', (t) => {
+  const { proj, store } = sandbox();
+  try {
+    const { a, b, journal } = keptPartial(proj, store, folderAtB);
+    removeTree(b); write(b, 'b original'); // the obstruction is gone; a is edited by the user, so the gauge refuses
+    write(a, 'a: the user wrote this after the journal was kept');
+    const gauged = nextGauge(proj);
+    assert.strictEqual(gauged.recovered, 'none', 'premise: the gauge refuses the kept journal: ' + JSON.stringify(gauged));
+    const other = path.join(store, 'other.md');
+    write(other, 'other original');
+    const txBefore = journalTree(txDirFor(proj));
+    const r = apply(planFor(proj, store, [{ type: 'rewrite', path: other, content: 'other washed' }]));
+    assert.strictEqual(r.ok, false, 'a new run must be refused while the kept journal stands: ' + JSON.stringify(r));
+    assert.strictEqual(r.refusedDanglingJournal, true);
+    assert.match(String(r.error), /kept or unfinished journal stands/);
+    assert.strictEqual(fs.readFileSync(other, 'utf8'), 'other original', 'the other file is untouched');
+    assert.strictEqual(fs.readFileSync(a, 'utf8'), 'a: the user wrote this after the journal was kept', 'the edited file is untouched');
+    assert.ok(fs.existsSync(journal), 'the journal is kept');
+    assert.strictEqual(journalTree(txDirFor(proj)), txBefore, 'the journal and its snapshot are byte-for-byte as before');
+  } finally { clean(proj); }
+});
+
+test('T-36H-G1 control: with no journal, or only a terminal one, a new run applies as before', () => {
+  const { proj, store } = sandbox();
+  try {
+    const other = path.join(store, 'other.md');
+    write(other, 'other original');
+    const first = apply(planFor(proj, store, [{ type: 'rewrite', path: other, content: 'first' }]));
+    assert.strictEqual(first.ok, true, first.error);
+    write(path.join(txDirFor(proj), 'journal.json'), JSON.stringify({ version: 1, status: 'rolled-back', snapDir: path.join(txDirFor(proj), 'snap-0'), roots: [store], steps: [] }));
+    write(other, 'second original');
+    const second = apply(planFor(proj, store, [{ type: 'rewrite', path: other, content: 'second' }]));
+    assert.strictEqual(second.ok, true, 'a terminal journal does not block: ' + second.error);
+    assert.strictEqual(fs.readFileSync(other, 'utf8'), 'second');
+  } finally { clean(proj); }
+});
+
+test('T-36H-G1: a journal that cannot be read blocks a new run (fail closed), and is left as it is', () => {
+  const { proj, store } = sandbox();
+  try {
+    const journal = path.join(txDirFor(proj), 'journal.json');
+    write(journal, '{ not json');
+    const other = path.join(store, 'other.md');
+    write(other, 'other original');
+    const r = apply(planFor(proj, store, [{ type: 'rewrite', path: other, content: 'other washed' }]));
+    assert.strictEqual(r.refusedDanglingJournal, true, JSON.stringify(r));
+    assert.strictEqual(fs.readFileSync(other, 'utf8'), 'other original');
+    assert.strictEqual(fs.readFileSync(journal, 'utf8'), '{ not json');
+  } finally { clean(proj); }
 });
