@@ -281,3 +281,36 @@ test('N5-6: an unrecognized word reads the safest value quick, in either tier, a
   assert.strictEqual(mergeSafety({ quickVsFull: 'semantic' }, {}).quickVsFull, 'quick');
   assert.strictEqual(mergeSafety({ quickVsFull: ' Full ' }, {}).quickVsFull, 'full');
 });
+
+// --- T-36C-N4 (order 1089): `gauge --json` escapes the project root, and every other path it prints, like config-status ---------
+// The folder name is built from code points (RIGHT-TO-LEFT OVERRIDE, LINE SEPARATOR, PARAGRAPH SEPARATOR), never typed raw. The
+// CLI runs as a child with the zone's heap cap and a kill-timeout. The escaped form is JSON's own escape, so the parsed path is the
+// real path while the printed text carries none of the three characters raw.
+const BACKSLASH = String.fromCharCode(92);
+const N4_CHARS = [0x202e, 0x2028, 0x2029];
+const N4_FOLDER = `p${N4_CHARS.map((c) => String.fromCharCode(c)).join('')}x`;
+const runGaugeJson = (cwd, home) => finished(spawnSync(process.execPath, ['--max-old-space-size=2048', CLI, 'gauge', '--json'], { cwd, env: childEnv(home), encoding: 'utf8', timeout: SPAWN_TIMEOUT_MS, killSignal: 'SIGKILL' }), 'cli.mjs gauge --json');
+
+test('N4: gauge --json prints a project root named with U+202E, U+2028 and U+2029 escaped; the parsed root is the real path', (t) => {
+  let sb;
+  try { sb = sandbox(t, N4_FOLDER); } catch (e) { return t.skip(`this volume refuses the witness folder name (${e.code || e.message})`); }
+  const r = runGaugeJson(sb.proj, sb.home);
+  assert.strictEqual(r.status, 0, r.stderr);
+  for (const c of N4_CHARS) {
+    assert.ok(!r.stdout.includes(String.fromCharCode(c)), `raw U+${c.toString(16).toUpperCase()} in gauge --json stdout`);
+    assert.ok(r.stdout.includes(`${BACKSLASH}u${c.toString(16)}`), `the escape of U+${c.toString(16).toUpperCase()} is missing`);
+  }
+  assert.deepStrictEqual(rawLines(r.stdout), [], 'no raw Cc/Cf/Zl/Zp character on any printed line');
+  const doc = JSON.parse(r.stdout);
+  assert.strictEqual(doc.projectRoot, fs.realpathSync.native(sb.proj), 'the parsed projectRoot is the real folder');
+});
+
+test('N4 sweep: estate --json, the other report /coalwash:stats reads, prints the same folder with no raw character', (t) => {
+  let sb;
+  try { sb = sandbox(t, N4_FOLDER); } catch (e) { return t.skip(`this volume refuses the witness folder name (${e.code || e.message})`); }
+  const r = finished(spawnSync(process.execPath, ['--max-old-space-size=2048', CLI, 'estate', '--json'], { cwd: sb.proj, env: childEnv(sb.home), encoding: 'utf8', timeout: SPAWN_TIMEOUT_MS, killSignal: 'SIGKILL' }), 'cli.mjs estate --json');
+  assert.strictEqual(r.status, 0, r.stderr);
+  for (const c of N4_CHARS) assert.ok(!r.stdout.includes(String.fromCharCode(c)), `raw U+${c.toString(16).toUpperCase()} in estate --json stdout`);
+  assert.deepStrictEqual(rawLines(r.stdout), []);
+  JSON.parse(r.stdout);
+});

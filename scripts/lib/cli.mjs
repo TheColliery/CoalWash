@@ -502,7 +502,10 @@ function main() {
     if (!gaugeRoot) { console.error(PLATFORM_USAGE); process.exitCode = 1; return; }
     try {
       const g = gauge(gaugeRoot);
-      console.log(args.includes('--json') ? JSON.stringify(g, null, 1) : gaugeLine(g));
+      // T-36C-N4 (order 1089): the gauge prints paths from disk (projectRoot, the recovery's lock and journal notes, the measured entries), so
+      // both routes escape them as config-status does: the JSON text through escapeJsonText (the parsed values stay the real paths), the line
+      // through escapeRawControls.
+      console.log(args.includes('--json') ? escapeJsonText(JSON.stringify(g, null, 1)) : escapeRawControls(gaugeLine(g)));
     } catch (e) {
       console.error(`gauge failed: ${escapeRawControls(String(e.message))}`);
       process.exitCode = 1;
@@ -733,7 +736,9 @@ function main() {
       r.generationRefusals = readGenerationRefusals(archiveDir, ccProjectSlug(projectRoot));
       if (r.generationRefusals.count) r.text += `\n  generation-bound refusals (this project): ${r.generationRefusals.count} since ${r.generationRefusals.since} — times an estate run refused a session (one per session per run) because estate.maxGenerations was reached (cli.mjs estate-run names each)`;
       if (r.generationRefusals.unreadable) r.text += `\n  generation-bound refusals: the record in ${oneLine(archiveDir)} could not be read (${r.generationRefusals.unreadable})`;
-      console.log(args.includes('--json') ? JSON.stringify(r, null, 1) : r.text);
+      // T-36C-N4 sweep (order 1089): /coalwash:stats reads this --json too, and it carries paths and names from disk (the archive folder,
+      // session ids), so its text is escaped as gauge --json and config-status --json are.
+      console.log(args.includes('--json') ? escapeJsonText(JSON.stringify(r, null, 1)) : r.text);
     } catch (e) {
       console.error(`estate failed: ${escapeRawControls(String(e.message))}`);
       process.exitCode = 1;
