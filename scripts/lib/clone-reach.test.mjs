@@ -307,14 +307,30 @@ test('N4: gauge --json prints a project root named with U+202E, U+2028 and U+202
   assert.strictEqual(doc.projectRoot, fs.realpathSync.native(sb.proj), 'the parsed projectRoot is the real folder');
 });
 
-test('N4 sweep: estate --json, the other report /coalwash:stats reads, prints the same folder with no raw character', (t) => {
-  let sb;
-  try { sb = sandbox(t, N4_FOLDER); } catch (e) { return t.skip(`this volume refuses the witness folder name (${e.code || e.message})`); }
-  const r = finished(spawnSync(process.execPath, ['--max-old-space-size=2048', CLI, 'estate', '--json'], { cwd: sb.proj, env: childEnv(sb.home), encoding: 'utf8', timeout: SPAWN_TIMEOUT_MS, killSignal: 'SIGKILL' }), 'cli.mjs estate --json');
+// 1094 N2 (order 1095): the witness name must reach the report this row checks. estate --json serializes `orphans[]`, one entry per
+// slug folder under <home>/.claude/projects whose transcript's `cwd` names a path no longer on disk: `slug` is that folder's name and
+// `cwd` is the sniffed string, both names from disk. The fixture plants one such orphan in the sandbox HOME, both names built from
+// code points, so the row reads red when the estate route's escape is removed.
+test('N4 sweep: estate --json, the other report /coalwash:stats reads, prints an orphan slug folder and its cwd named with U+202E, U+2028 and U+2029 escaped; the parsed values are the real names', (t) => {
+  const { root, home, proj } = sandbox(t);
+  const tail = N4_CHARS.map((c) => String.fromCharCode(c)).join('');
+  const slug = `orphan${tail}x`;
+  const goneCwd = path.join(root, `gone${tail}x`);
+  try {
+    write(path.join(home, '.claude', 'projects', slug, 'one.jsonl'), `${JSON.stringify({ type: 'user', cwd: goneCwd })}\n`);
+  } catch (e) { return t.skip(`this volume refuses the witness folder name (${e.code || e.message})`); }
+  assert.ok(!fs.existsSync(goneCwd), 'the orphan cwd names a path that is not on disk');
+  const r = finished(spawnSync(process.execPath, ['--max-old-space-size=2048', CLI, 'estate', '--json'], { cwd: proj, env: childEnv(home), encoding: 'utf8', timeout: SPAWN_TIMEOUT_MS, killSignal: 'SIGKILL' }), 'cli.mjs estate --json');
   assert.strictEqual(r.status, 0, r.stderr);
-  for (const c of N4_CHARS) assert.ok(!r.stdout.includes(String.fromCharCode(c)), `raw U+${c.toString(16).toUpperCase()} in estate --json stdout`);
-  assert.deepStrictEqual(rawLines(r.stdout), []);
-  JSON.parse(r.stdout);
+  for (const c of N4_CHARS) {
+    assert.ok(!r.stdout.includes(String.fromCharCode(c)), `raw U+${c.toString(16).toUpperCase()} in estate --json stdout`);
+    assert.ok(r.stdout.includes(`${BACKSLASH}u${c.toString(16)}`), `the escape of U+${c.toString(16).toUpperCase()} is missing`);
+  }
+  assert.deepStrictEqual(rawLines(r.stdout), [], 'no raw Cc/Cf/Zl/Zp character on any printed line');
+  const doc = JSON.parse(r.stdout);
+  const hit = (doc.orphans || []).find((o) => o.slug === slug);
+  assert.ok(hit, 'the planted orphan slug folder is in the parsed report under its real name');
+  assert.strictEqual(hit.cwd, goneCwd, 'the parsed orphan cwd is the real string');
 });
 
 // --- 1091 F1 (order 1092): `retier-scan --json`, which the wizard's choice-4 bill prints VERBATIM (method.md), escapes the file
