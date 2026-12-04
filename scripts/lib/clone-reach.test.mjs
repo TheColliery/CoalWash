@@ -19,6 +19,8 @@ import { clampedRead, envelopeForConfig } from './config-schema.mjs';
 import { offRefusal } from './off-gate.mjs';
 import { removeTree } from './test-plan.mjs';
 
+delete process.env.CLAUDE_CONFIG_DIR; // hermetic: the real machine's CLAUDE_CONFIG_DIR must never leak into a global path (INSPECT 1091 F7, the CR-B class of 1025 F1)
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(here, '..', '..');
 const CLI = path.join(here, 'cli.mjs');
