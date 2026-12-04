@@ -1500,7 +1500,8 @@ test('UMB-174: a healthy or an ABSENT config reports NOTHING (silence on the ord
 
 // T-31A-P2 (ORDER 1037): an unreadable project reads FAIL CLOSED -- every safety key at its safest value (a malformed file
 // is never read as "nothing asked" that lets the other tier, or the schema default, run the tool).
-const UNREADABLE_SAFEST = { coalwashMode: 'off', updateMode: 'off', writeGuard: 'on', localOnly: true, scanEverything: false };
+// T-36C-N5 (order 1088), a named test change: quickVsFull joined the safety enums, so its safest value `quick` is in the set too.
+const UNREADABLE_SAFEST = { coalwashMode: 'off', updateMode: 'off', writeGuard: 'on', quickVsFull: 'quick', localOnly: true, scanEverything: false };
 
 test('UMB-174: every unusable body gets its reason -- the FALSY bodies (null, 0, false, "") are "not a JSON object", never an empty config', () => {
   const { home, proj } = rootedProject();

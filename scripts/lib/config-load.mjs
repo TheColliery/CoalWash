@@ -1015,6 +1015,8 @@ const SAFER_ENUM = {
   // repo may make it STRONGER but must never DISABLE the user's undo net (the
   // MED from the same audit — a project config could turn the airbag off).
   writeGuard: ['on', 'snapshot-only', 'off'],
+  // T-36C-N5 (order 1088): the default run tier. `full` is the paid semantic pass, so a cloned project may only lower it to `quick`.
+  quickVsFull: ['quick', 'full'],
 };
 const SAFER_TRUE = ['localOnly']; // a bool whose SAFE value is true (privacy opt-in)
 // CWK-057 -- the MIRROR of SAFER_TRUE, and the polarity is the whole point.

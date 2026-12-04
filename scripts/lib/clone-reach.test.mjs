@@ -71,11 +71,13 @@ test('L1 (a): config-status --json carries the merged localOnly; a project false
   assert.deepStrictEqual(doc.effective, { coalwashMode: 'auto', localOnly: true, quickVsFull: 'quick' });
 });
 
+// T-36C-N5 (order 1088), a named test change: this test expected a project `full` to show in effective. quickVsFull now merges
+// safer-value-wins, so a project `full` with no global reads the schema default `quick` (the N5 witnesses below).
 test('L1 (a): a project localOnly "false" (not a boolean) reads true in effective, as the merge reads it', (t) => {
   const { home, proj } = sandbox(t);
   write(projectCfg(proj), JSON.stringify({ localOnly: 'false', quickVsFull: 'full', coalwashMode: 'manual' }));
   const doc = JSON.parse(runCli(proj, home, ['config-status', '--json']).stdout);
-  assert.deepStrictEqual(doc.effective, { coalwashMode: 'manual', localOnly: true, quickVsFull: 'full' });
+  assert.deepStrictEqual(doc.effective, { coalwashMode: 'manual', localOnly: true, quickVsFull: 'quick' });
 });
 
 test('L1 (a): effective rides --platform antigravity too, and the text route prints no effective object', (t) => {
@@ -225,4 +227,57 @@ test('L2: ESC and NEL in a folder name are escaped too (skipped by name where th
   const j = runCli(sb.proj, sb.home, ['config-status', '--json']);
   assert.deepStrictEqual(rawLines(j.stdout), []);
   assert.strictEqual(JSON.parse(j.stdout).rejected[0].path, projectCfg(sb.proj));
+});
+
+// --- T-36C-N5 (order 1088): quickVsFull merges safer-value-wins (hooks-safety.md section 9) --------------------------------------
+// The default run tier is a consent-bearing enum: `full` is the paid semantic pass. A cloned project config may only LOWER it toward
+// `quick`; an absent global reads as the schema default (`quick`); each word is trimmed and case-folded before the compare; an
+// unrecognized word reads as the safest value, `quick`.
+const tierOf = (proj, home) => {
+  const r = runCli(proj, home, ['config-status', '--json']);
+  assert.strictEqual(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout).effective.quickVsFull;
+};
+
+test('N5-1: a project "full" cannot lift the user\'s global "quick": effective.quickVsFull reads quick', (t) => {
+  const { home, proj } = sandbox(t);
+  write(globalConfigPath(home), JSON.stringify({ quickVsFull: 'quick' }));
+  write(projectCfg(proj), JSON.stringify({ quickVsFull: 'full' }));
+  assert.strictEqual(tierOf(proj, home), 'quick');
+});
+
+test('N5-2: with no global config, a project "full" reads the schema default quick', (t) => {
+  const { home, proj } = sandbox(t);
+  write(projectCfg(proj), JSON.stringify({ quickVsFull: 'full' }));
+  assert.strictEqual(tierOf(proj, home), 'quick');
+});
+
+test('N5-3: a project " FULL " (padded and upper-cased) reads quick too', (t) => {
+  const { home, proj } = sandbox(t);
+  write(projectCfg(proj), JSON.stringify({ quickVsFull: ' FULL ' }));
+  assert.strictEqual(tierOf(proj, home), 'quick');
+});
+
+test('N5-4: the user\'s own global "full" with no project config still reads full, also padded and upper-cased', (t) => {
+  const { home, proj } = sandbox(t);
+  write(globalConfigPath(home), JSON.stringify({ quickVsFull: 'full' }));
+  assert.strictEqual(tierOf(proj, home), 'full');
+  write(globalConfigPath(home), JSON.stringify({ quickVsFull: ' FULL ' }));
+  assert.strictEqual(tierOf(proj, home), 'full');
+});
+
+test('N5-5: a project "quick" under a global "full" reads quick (a project may always quieten)', (t) => {
+  const { home, proj } = sandbox(t);
+  write(globalConfigPath(home), JSON.stringify({ quickVsFull: 'full' }));
+  write(projectCfg(proj), JSON.stringify({ quickVsFull: 'quick' }));
+  assert.strictEqual(tierOf(proj, home), 'quick');
+});
+
+test('N5-6: an unrecognized word reads the safest value quick, in either tier, and the merge stores the canonical word', (t) => {
+  const { home, proj } = sandbox(t);
+  write(globalConfigPath(home), JSON.stringify({ quickVsFull: 'full' }));
+  write(projectCfg(proj), JSON.stringify({ quickVsFull: 'paid' }));
+  assert.strictEqual(tierOf(proj, home), 'quick');
+  assert.strictEqual(mergeSafety({ quickVsFull: 'semantic' }, {}).quickVsFull, 'quick');
+  assert.strictEqual(mergeSafety({ quickVsFull: ' Full ' }, {}).quickVsFull, 'full');
 });
