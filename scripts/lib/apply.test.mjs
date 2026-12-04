@@ -5661,7 +5661,7 @@ test('site 3: a snapshot rollback into a folder swapped for a junction to a sibl
   } finally { clean(proj); }
 });
 
-test('site 2: a link at the target to a file inside the roots is replaced, and the file it names is untouched', (t) => {
+test('site 2: a link placed at the target, naming a file inside the roots, stops the replay: the link stays, the file is untouched', (t) => {
   const { proj } = sandbox();
   const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-l2-')));
   try {
@@ -5672,10 +5672,12 @@ test('site 2: a link at the target to a file inside the roots is replaced, and t
     danglingTx(proj, [{ target, before: 'SNAPSHOT bytes' }], [proj]);
     fs.unlinkSync(target);
     try { fs.symlinkSync(inside, target, 'file'); } catch (e) { if (e && ['EPERM', 'EACCES'].includes(e.code)) { t.skip(LINK_SKIP); return; } throw e; }
-    recoverDangling(proj, { home });
+    const r = recoverDangling(proj, { home });
+    assert.strictEqual(r.recovered, 'none', JSON.stringify(r));
+    assert.deepStrictEqual(r.refusedChanged, [target]);
     assert.strictEqual(fs.readFileSync(inside, 'utf8'), 'INSIDE bytes', 'the file the link names is untouched');
-    assert.ok(!fs.lstatSync(target).isSymbolicLink(), 'the target is a plain file');
-    assert.strictEqual(fs.readFileSync(target, 'utf8'), 'SNAPSHOT bytes', 'the target holds the snapshot bytes');
+    assert.ok(fs.lstatSync(target).isSymbolicLink(), 'the link is left in place');
+    assert.ok(fs.existsSync(path.join(proj, '.claude', 'coalwash', 'journal.json')), 'the journal is kept');
   } finally { clean(proj, home); }
 });
 
@@ -5773,8 +5775,9 @@ test('a persistent rename failure on a file whose bytes never changed does not t
 
 // ---------------------------------------------------------------------------
 // A link at an undo target that names a file OUTSIDE the roots. The check reads the folder and the literal last name, so the
-// link is not followed to the outside file: the restore replaces the link, and the file it named is left alone.
-test('site 2: a link at the target to a file OUTSIDE the roots is replaced, and the outside file is byte-identical', (t) => {
+// link is not followed to the outside file. A recovery refuses a link placed there since the journal was kept (T-36B-L1); a
+// rollback inside the run (site 3) replaces the link. Either way the file it named is left alone.
+test('site 2: a link placed at the target, naming a file OUTSIDE the roots, stops the replay: the link stays, the file is byte-identical', (t) => {
   const { proj } = sandbox();
   const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-home-')));
   const outDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-out-')));
@@ -5786,10 +5789,12 @@ test('site 2: a link at the target to a file OUTSIDE the roots is replaced, and 
     danglingTx(proj, [{ target, before: 'SNAPSHOT bytes' }], [proj]);
     fs.unlinkSync(target);
     try { fs.symlinkSync(outside, target, 'file'); } catch (e) { if (e && ['EPERM', 'EACCES'].includes(e.code)) { t.skip('no privilege to create a file symlink on this host'); return; } throw e; }
-    recoverDangling(proj, { home });
+    const r = recoverDangling(proj, { home });
+    assert.strictEqual(r.recovered, 'none', JSON.stringify(r));
+    assert.deepStrictEqual(r.refusedChanged, [target]);
     assert.strictEqual(fs.readFileSync(outside, 'utf8'), 'OUTSIDE bytes', 'the outside file is byte-identical');
-    assert.ok(!fs.lstatSync(target).isSymbolicLink(), 'the target is a plain file');
-    assert.strictEqual(fs.readFileSync(target, 'utf8'), 'SNAPSHOT bytes', 'the target holds the snapshot bytes');
+    assert.ok(fs.lstatSync(target).isSymbolicLink(), 'the link is left in place');
+    assert.ok(fs.existsSync(path.join(proj, '.claude', 'coalwash', 'journal.json')), 'the journal is kept');
   } finally { clean(proj, home, outDir); }
 });
 
