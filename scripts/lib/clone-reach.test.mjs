@@ -314,3 +314,48 @@ test('N4 sweep: estate --json, the other report /coalwash:stats reads, prints th
   assert.deepStrictEqual(rawLines(r.stdout), []);
   JSON.parse(r.stdout);
 });
+
+// --- 1091 F1 (order 1092): `retier-scan --json`, which the wizard's choice-4 bill prints VERBATIM (method.md), escapes the file
+// names a cloned repo ships in a role store (<project>/.claude/agent-memory/<role>/), the way gauge --json and estate --json do.
+// Shaped on the reviewer's witness scratchpad/36k-1091/w1091-retier.mjs; the name is built from code points, never typed raw.
+test('1091 F1: retier-scan --json prints a role-store file named with U+202E, U+2028 and U+2029 escaped; the parsed path is the real file', (t) => {
+  const { home, proj } = sandbox(t);
+  fs.mkdirSync(path.join(proj, '.git'));
+  const role = path.join(proj, '.claude', 'agent-memory', 'coder');
+  const evil = path.join(role, `evil${N4_CHARS.map((c) => String.fromCharCode(c)).join('')}dm.md`);
+  write(path.join(role, 'MEMORY.md'), '# coder\n\n- [note](note.md)\n');
+  write(path.join(role, 'note.md'), 'a note\n');
+  try { write(evil, 'an unreferenced topic\n'); } catch (e) { return t.skip(`this volume refuses the witness file name (${e.code || e.message})`); }
+  const r = finished(spawnSync(process.execPath, ['--max-old-space-size=2048', CLI, 'retier-scan', '--json'], { cwd: proj, env: childEnv(home), encoding: 'utf8', timeout: SPAWN_TIMEOUT_MS, killSignal: 'SIGKILL' }), 'cli.mjs retier-scan --json');
+  assert.strictEqual(r.status, 0, r.stderr);
+  for (const c of N4_CHARS) {
+    assert.ok(!r.stdout.includes(String.fromCharCode(c)), `raw U+${c.toString(16).toUpperCase()} in retier-scan --json stdout`);
+    assert.ok(r.stdout.includes(`${BACKSLASH}u${c.toString(16)}`), `the escape of U+${c.toString(16).toUpperCase()} is missing`);
+  }
+  assert.deepStrictEqual(rawLines(r.stdout), [], 'no raw Cc/Cf/Zl/Zp character on any printed line');
+  const doc = JSON.parse(r.stdout);
+  const paths = doc.stores.flatMap((s) => s.items.map((i) => i.path));
+  assert.ok(paths.includes(fs.realpathSync.native(evil)), 'the parsed item path is the real file');
+});
+
+// 1091 F1 sweep (order 1092): `dig-gauge --json`, which method.md's dig-gauge line names ("--json for the rail"), prints the
+// candidate paths it measured (`largestFile`, `skipped[]`), and a search over a cloned repo hands it that repo's file names.
+test('1091 F1 sweep: dig-gauge --json prints candidate paths named with U+202E, U+2028 and U+2029 escaped; the parsed path is the real file', (t) => {
+  const { root, home, proj } = sandbox(t);
+  const name = `evil${N4_CHARS.map((c) => String.fromCharCode(c)).join('')}dm.jsonl`;
+  const found = path.join(proj, name);
+  const gone = path.join(proj, `gone-${name}`);
+  try { write(found, '{"a":1}\n'); } catch (e) { return t.skip(`this volume refuses the witness file name (${e.code || e.message})`); }
+  const list = path.join(root, 'candidates.txt');
+  write(list, `${found}\n${gone}\n`);
+  const r = finished(spawnSync(process.execPath, ['--max-old-space-size=2048', CLI, 'dig-gauge', '--from', list, '--json'], { cwd: proj, env: childEnv(home), encoding: 'utf8', timeout: SPAWN_TIMEOUT_MS, killSignal: 'SIGKILL' }), 'cli.mjs dig-gauge --json');
+  assert.strictEqual(r.status, 0, r.stderr);
+  for (const c of N4_CHARS) {
+    assert.ok(!r.stdout.includes(String.fromCharCode(c)), `raw U+${c.toString(16).toUpperCase()} in dig-gauge --json stdout`);
+    assert.ok(r.stdout.includes(`${BACKSLASH}u${c.toString(16)}`), `the escape of U+${c.toString(16).toUpperCase()} is missing`);
+  }
+  assert.deepStrictEqual(rawLines(r.stdout), [], 'no raw Cc/Cf/Zl/Zp character on any printed line');
+  const doc = JSON.parse(r.stdout);
+  assert.strictEqual(doc.largestFile, found, 'the parsed largestFile is the real path');
+  assert.deepStrictEqual(doc.skipped, [gone], 'the parsed skipped path is the real path');
+});

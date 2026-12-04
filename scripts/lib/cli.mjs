@@ -813,7 +813,9 @@ function main() {
       const home = os.homedir();
       const cfg = loadMergedConfig({ cwd: process.cwd(), home });
       const scan = retierScan({ projectRoot: findProjectRoot(process.cwd(), home), home, retier: clampedRead(cfg, 'retier') });
-      console.log(args.includes('--json') ? JSON.stringify(scan, null, 1) : retierScanLines(scan));
+      // 1091 F1 (order 1092): the wizard's choice-4 bill prints this --json VERBATIM (method.md), and its stores carry role-store
+      // file names a cloned repo ships, so its text is escaped as gauge --json and estate --json are (the parsed values stay real).
+      console.log(args.includes('--json') ? escapeJsonText(JSON.stringify(scan, null, 1)) : retierScanLines(scan));
     } catch (e) {
       console.error(`retier-scan failed: ${escapeRawControls(String(e.message))}`);
       process.exitCode = 1;
@@ -917,7 +919,9 @@ function main() {
       if (arm.applied === false) console.error('[CoalWash] the once-per-session mark for this offer was NOT saved, so it may show again this session');
       else if (arm.reconciled === false) console.error("[CoalWash] the once-per-session mark for this offer was saved; a state record beside it changed during the save and was kept unread; the next load keeps the record with the higher save counter (this save's on a tie) and drops the other record's changes"); // M3a, E1 t401 #2
       if (args.includes('--json')) {
-        console.log(JSON.stringify({ ...verdict, surface, offer: surface ? digGaugeOffer(verdict) : null }, null, 1));
+        // 1091 F1 sweep (order 1092): method.md names this --json route, and largestFile and skipped[] carry candidate paths from a
+        // search over the repo, so its text is escaped as gauge --json is (the parsed values stay the real paths).
+        console.log(escapeJsonText(JSON.stringify({ ...verdict, surface, offer: surface ? digGaugeOffer(verdict) : null }, null, 1)));
       } else {
         console.log(digGaugeLine(verdict));
         if (surface) console.log(digGaugeOffer(verdict));
