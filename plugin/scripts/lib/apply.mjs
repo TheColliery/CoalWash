@@ -2240,7 +2240,8 @@ function recoverDanglingHeld(projectRoot, opts, held) {
       const before = snap ? copy && digest(copy) : 'absent';
       const reason = !step || typeof step.post !== 'string' ? 'unverifiable: the journal records no fingerprint for it'
         : now === null ? 'unverifiable: it cannot be read'
-        : now !== before && now !== step.post ? 'changed since the journal was kept'
+        // a copy that cannot be read proves nothing about the target, so the reason names the copy, never a change (INSPECT 1079 F3)
+        : now !== before && now !== step.post ? (snap && !copy ? 'unverifiable: its snapshot copy cannot be read' : 'changed since the journal was kept')
         : null;
       if (reason) { changed.push(p); reasons.push(`${JSON.stringify(p)} (${reason})`); }
     }

@@ -6241,3 +6241,104 @@ test('T-36B-L1: a kept journal over an untouched delete and an untouched create 
     assert.strictEqual(fs.existsSync(made), false);
   } finally { clean(proj); }
 });
+
+// lane INSPECT 1079 F1: the create half of the judgement. Undoing a create removes whatever sits at the path, so a path that
+// changed since the journal was kept must stop the replay first. A real run creates made.md and rewrites b; step 2 fails.
+//   kept: the rollback cannot restore b (a folder at its name), so the journal stays; the rollback has removed made.
+//   crash-left: the engine's own journal as it stood at step 2 is put back, with made as the run wrote it.
+function keptCreate(proj, store, how) {
+  const made = path.join(store, 'made.md');
+  const b = path.join(store, 'b.md');
+  const journal = path.join(txDirFor(proj), 'journal.json');
+  write(b, 'b original');
+  let left = null;
+  __testHooks.onFence = (where) => {
+    if (where.startsWith('step 2 of')) { left = fs.readFileSync(journal); throw new Error('injected step failure'); }
+    if (how === 'kept' && where.startsWith(`restoring ${b} `)) folderAtB('b', b);
+  };
+  let r;
+  try {
+    r = apply(planFor(proj, store, [{ type: 'create', path: made, content: 'made by the run' }, { type: 'rewrite', path: b, content: 'b washed' }]));
+  } finally { __testHooks.onFence = null; }
+  assert.strictEqual(r.rolledBack, how === 'kept' ? 'partial' : true, JSON.stringify(r));
+  assert.strictEqual(fs.existsSync(made), false, 'premise: the rollback removed the created file');
+  if (how === 'kept') { removeTree(b); write(b, 'b original'); } else { fs.writeFileSync(journal, left); write(made, 'made by the run'); }
+  return { made, journal };
+}
+for (const how of ['kept', 'crash-left']) {
+  test(`T-36B-L1: a file the user wrote at a created path of a ${how} journal is left, and named`, () => {
+    const { proj, store } = sandbox();
+    try {
+      const { made, journal } = keptCreate(proj, store, how);
+      write(made, 'the user wrote this at the created path');
+      const rec = nextGauge(proj);
+      assert.strictEqual(rec.recovered, 'none', JSON.stringify(rec));
+      assert.deepStrictEqual(rec.refusedChanged, [made]);
+      assert.strictEqual(fs.readFileSync(made, 'utf8'), 'the user wrote this at the created path');
+      assert.ok(fs.existsSync(journal), 'the journal is kept');
+    } finally { clean(proj); }
+  });
+  test(`T-36B-L1: a link at a created path of a ${how} journal stops the replay, and is named`, () => {
+    const { proj, store } = sandbox();
+    try {
+      const { made, journal } = keptCreate(proj, store, how);
+      const dir = path.join(proj, 'elsewhere');
+      write(path.join(dir, 'keep.md'), 'keep');
+      fs.rmSync(made, { force: true });
+      fs.symlinkSync(dir, made, 'junction'); // a junction needs no privilege on Windows; the type is ignored elsewhere
+      const rec = nextGauge(proj);
+      assert.strictEqual(rec.recovered, 'none', JSON.stringify(rec));
+      assert.deepStrictEqual(rec.refusedChanged, [made]);
+      assert.ok(fs.lstatSync(made).isSymbolicLink(), 'the link is still there');
+      assert.strictEqual(fs.readFileSync(path.join(dir, 'keep.md'), 'utf8'), 'keep');
+      assert.ok(fs.existsSync(journal), 'the journal is kept');
+    } finally { clean(proj); }
+  });
+}
+
+// F2 + F4: "cannot be read" is not "seen holding something else". Injected: no portable real way makes a file unreadable and then readable.
+test('T-36B-L1: a target unreadable at keep time keeps its fingerprint; while unreadable it is refused as unreadable, then it replays', (t) => {
+  const { proj, store } = sandbox();
+  try {
+    const failing = failingRenames(t);
+    const unreadable = new Set();
+    const realOpen = fs.openSync;
+    t.mock.method(fs, 'openSync', (p, ...rest) => {
+      if (unreadable.has(p)) { const e = new Error('injected EACCES'); e.code = 'EACCES'; throw e; }
+      return realOpen.call(fs, p, ...rest);
+    });
+    // b's restore fails, and by the time the journal is kept b cannot be read
+    const { b } = keptPartial(proj, store, (n, p) => {
+      if (n === 'b') failing.add(p);
+      if (n === 'c') unreadable.add(path.join(store, 'b.md'));
+    });
+    failing.clear();
+    const held = nextGauge(proj);
+    assert.strictEqual(held.recovered, 'none', JSON.stringify(held));
+    assert.deepStrictEqual(held.refusedChanged, [b]);
+    assert.ok(held.error.includes(`${JSON.stringify(b)} (unverifiable: it cannot be read)`), held.error);
+    unreadable.clear();
+    assert.strictEqual(fs.readFileSync(b, 'utf8'), 'b washed', 'premise: b still holds what the run wrote');
+    const done = nextGauge(proj);
+    assert.strictEqual(done.recovered, 'rolled-back', JSON.stringify(done));
+    assert.strictEqual(fs.readFileSync(b, 'utf8'), 'b original');
+  } finally { clean(proj); }
+});
+
+// F3: the target did not change; it is the copy that cannot be judged.
+test('T-36B-L1: a snapshot copy that cannot be read is reported as that, not as a changed file', () => {
+  const { proj, store } = sandbox();
+  try {
+    const { a, b, journal } = keptPartial(proj, store, folderAtB);
+    removeTree(b);
+    write(b, 'b original');
+    const copy = path.join(JSON.parse(fs.readFileSync(journal, 'utf8')).snapDir, 'f0'); // a's copy
+    fs.rmSync(copy);
+    fs.mkdirSync(copy);
+    const rec = nextGauge(proj);
+    assert.strictEqual(rec.recovered, 'none', JSON.stringify(rec));
+    assert.deepStrictEqual(rec.refusedChanged, [a]);
+    assert.ok(rec.error.includes(`${JSON.stringify(a)} (unverifiable: its snapshot copy cannot be read)`), rec.error);
+    assert.ok(fs.existsSync(journal), 'the journal is kept');
+  } finally { clean(proj); }
+});
