@@ -6347,3 +6347,69 @@ test('T-36B-L1: a snapshot copy that cannot be read is reported as that, not as 
     assert.ok(fs.existsSync(journal), 'the journal is kept');
   } finally { clean(proj); }
 });
+
+// T-36H-G1: a new run refuses to start while a kept or unfinished journal stands. Its snapshot is the only record of the originals,
+// and a run's own journal would replace it (the loss T-36B-L1 closes for the replay). The kept journal is reached the way the
+// T-36B-L1 tests reach it: a real run, then a real refusal by gauge().
+function journalTree(dir) {
+  const out = [];
+  const walk = (d, rel) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true }).sort((x, y) => (x.name < y.name ? -1 : 1))) {
+      const abs = path.join(d, e.name); const r = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) { out.push(`D ${r}`); walk(abs, r); }
+      else out.push(`F ${r} ${createHash('sha256').update(fs.readFileSync(abs)).digest('hex')}`);
+    }
+  };
+  if (fs.existsSync(dir)) walk(dir, '');
+  return out.join('\n');
+}
+test('T-36H-G1: a new run on another file is refused while a kept journal stands, and writes nothing', (t) => {
+  const { proj, store } = sandbox();
+  try {
+    const { a, b, journal } = keptPartial(proj, store, folderAtB);
+    removeTree(b); write(b, 'b original'); // the obstruction is gone; a is edited by the user, so the gauge refuses
+    write(a, 'a: the user wrote this after the journal was kept');
+    const gauged = nextGauge(proj);
+    assert.strictEqual(gauged.recovered, 'none', 'premise: the gauge refuses the kept journal: ' + JSON.stringify(gauged));
+    const other = path.join(store, 'other.md');
+    write(other, 'other original');
+    const txBefore = journalTree(txDirFor(proj));
+    const r = apply(planFor(proj, store, [{ type: 'rewrite', path: other, content: 'other washed' }]));
+    assert.strictEqual(r.ok, false, 'a new run must be refused while the kept journal stands: ' + JSON.stringify(r));
+    assert.strictEqual(r.refusedDanglingJournal, true);
+    assert.match(String(r.error), /kept or unfinished journal stands/);
+    assert.strictEqual(fs.readFileSync(other, 'utf8'), 'other original', 'the other file is untouched');
+    assert.strictEqual(fs.readFileSync(a, 'utf8'), 'a: the user wrote this after the journal was kept', 'the edited file is untouched');
+    assert.ok(fs.existsSync(journal), 'the journal is kept');
+    assert.strictEqual(journalTree(txDirFor(proj)), txBefore, 'the journal and its snapshot are byte-for-byte as before');
+  } finally { clean(proj); }
+});
+
+test('T-36H-G1 control: with no journal, or only a terminal one, a new run applies as before', () => {
+  const { proj, store } = sandbox();
+  try {
+    const other = path.join(store, 'other.md');
+    write(other, 'other original');
+    const first = apply(planFor(proj, store, [{ type: 'rewrite', path: other, content: 'first' }]));
+    assert.strictEqual(first.ok, true, first.error);
+    write(path.join(txDirFor(proj), 'journal.json'), JSON.stringify({ version: 1, status: 'rolled-back', snapDir: path.join(txDirFor(proj), 'snap-0'), roots: [store], steps: [] }));
+    write(other, 'second original');
+    const second = apply(planFor(proj, store, [{ type: 'rewrite', path: other, content: 'second' }]));
+    assert.strictEqual(second.ok, true, 'a terminal journal does not block: ' + second.error);
+    assert.strictEqual(fs.readFileSync(other, 'utf8'), 'second');
+  } finally { clean(proj); }
+});
+
+test('T-36H-G1: a journal that cannot be read blocks a new run (fail closed), and is left as it is', () => {
+  const { proj, store } = sandbox();
+  try {
+    const journal = path.join(txDirFor(proj), 'journal.json');
+    write(journal, '{ not json');
+    const other = path.join(store, 'other.md');
+    write(other, 'other original');
+    const r = apply(planFor(proj, store, [{ type: 'rewrite', path: other, content: 'other washed' }]));
+    assert.strictEqual(r.refusedDanglingJournal, true, JSON.stringify(r));
+    assert.strictEqual(fs.readFileSync(other, 'utf8'), 'other original');
+    assert.strictEqual(fs.readFileSync(journal, 'utf8'), '{ not json');
+  } finally { clean(proj); }
+});

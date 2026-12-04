@@ -1560,8 +1560,17 @@ export function applyPlan(plan, opts = {}) {
       // runs leave snapshot dirs the commit-time sweep never reaches; reap
       // them here, inside the lock. Fail-silent housekeeping; sweepSnapshots
       // itself protects a dangling txn's snapshot (recovery owns it).
+      // ---- T-36H-G1: a new run refuses to start while a kept or unfinished journal stands. Its snapshot is the only record of the
+      // originals an interrupted run left, and this run's own journal would replace it (the loss T-36B-L1 closes for the replay).
+      // Refused here, before the first snapshot or journal write, with the journal and its snapshot left as they are; the recovery
+      // (gauge) settles a journal, never this run. The read is the one the sweep below uses (readTxJournal).
+      const pending = readTxJournal(txDir);
+      if (pending.kind === 'dangling' || pending.kind === 'unreadable') {
+        const state = pending.kind === 'dangling' ? `status '${pending.status}'` : `unreadable (${pending.why})`;
+        return { ok: false, refusedDanglingJournal: true, error: `a kept or unfinished journal stands at ${journalPath} (${state}): this run is refused and wrote nothing; the journal and its snapshot are left as they are. Run the recovery (gauge) to settle them, or read them by hand` };
+      }
       fence('the preflight snapshot retention');
-      sweepSnapshots(txDir, opts.keepSnapshots == null ? KEEP_SNAPSHOTS : opts.keepSnapshots);
+      sweepSnapshots(txDir, opts.keepSnapshots == null ? KEEP_SNAPSHOTS : opts.keepSnapshots, pending);
       // ---- bin retention (beta.12 item 4; 0i adds the size cap; P5/P8 fix
       // rebases the budget) — the SAME piggyback touchpoint: every real wash
       // run is a natural, already-existing place to age out bin items past
@@ -2017,21 +2026,27 @@ export function verifySnapshot(snapDir, manifest) {
 // thin-pool port's one hard rule). Fail direction: an unreadable or
 // newer-schema journal freezes the whole sweep — keeping too much is safe,
 // deleting a needed restore source is not.
-export function sweepSnapshots(txDir, keep = KEEP_SNAPSHOTS) {
+// THE ONE READ OF THE TRANSACTION JOURNAL (T-36H-G1). applyPlan's preflight gate and sweepSnapshots both use it; nothing else reads it here.
+// kind: 'absent' (no journal) · 'terminal' (committed or rolled-back) · 'dangling' (any other status: a kept, applying or pending journal,
+// whose snapshot is still the only record of the originals) · 'unreadable' (a link, a special file, over the bound, not JSON, or a newer
+// schema: what it references cannot be known).
+function readTxJournal(txDir) {
+  // CWK-137: the journal lives in the directory a cloned repo can commit, so it is read bounded + kind-gated. Absent means no journal;
+  // ANY other refusal is "cannot know". E2-4: contained to txDir ITSELF.
+  const jo = repoReadOutcome(path.join(txDir, JOURNAL_NAME), txDir, MAX_DOC_BYTES);
+  if (jo.why && jo.why !== 'absent') return { kind: 'unreadable', why: jo.why };
+  if (!jo.buf) return { kind: 'absent' };
+  let j = null;
+  try { j = JSON.parse(jo.buf.toString('utf8')); } catch { return { kind: 'unreadable', why: 'not JSON' }; }
+  if (!j || typeof j !== 'object' || Number(j.version) > 1) return { kind: 'unreadable', why: 'not a version-1 journal' };
+  if (j.status === 'committed' || j.status === 'rolled-back') return { kind: 'terminal', status: j.status };
+  return { kind: 'dangling', status: String(j.status), snapDir: String(j.snapDir || '') };
+}
+export function sweepSnapshots(txDir, keep = KEEP_SNAPSHOTS, known = null) {
   try {
-    let protect = null;
-    const jp = path.join(txDir, JOURNAL_NAME);
-    // CWK-137: the journal lives in the directory a cloned repo can commit, so it is read bounded + kind-gated. Absent
-    // means no journal; ANY other refusal (a link, a special file, over the bound) is "cannot know" and freezes the sweep.
-    // E2-4: contained to txDir ITSELF -- a journal that resolves anywhere else is that refusal.
-    const jo = repoReadOutcome(jp, txDir, MAX_DOC_BYTES);
-    if (jo.why && jo.why !== 'absent') return;
-    if (jo.buf) {
-      let j = null;
-      try { j = JSON.parse(jo.buf.toString('utf8')); } catch { /* unreadable -> freeze below */ }
-      if (!j || typeof j !== 'object' || Number(j.version) > 1) return; // cannot know what it references -> sweep nothing
-      if (j.status !== 'committed' && j.status !== 'rolled-back') protect = path.basename(String(j.snapDir || ''));
-    }
+    const t = known || readTxJournal(txDir); // the preflight passes the read its gate already made (T-36H-G1)
+    if (t.kind === 'unreadable') return; // cannot know what it references -> sweep nothing
+    const protect = t.kind === 'dangling' ? path.basename(t.snapDir) : null;
     const snaps = fs.readdirSync(txDir)
       .filter((n) => /^snap-\d+$/.test(n) && n !== protect)
       .sort((a, b) => Number(b.slice(5)) - Number(a.slice(5)));
