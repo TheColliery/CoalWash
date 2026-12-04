@@ -612,7 +612,7 @@ test('measureOnly: writes NOTHING even with a dangling journal present — the t
     fs.writeFileSync(path.join(snapDir, 'snap.complete'), '4242');
     fs.writeFileSync(path.join(txDir, 'journal.json'), JSON.stringify({
       version: 1, status: 'applying', snapDir, roots: [proj],
-      steps: [{ i: 0, type: 'rewrite', path: target, status: 'done' }],
+      steps: [{ i: 0, type: 'rewrite', path: target, status: 'done', post: crypto.createHash('sha256').update(fs.readFileSync(target)).digest('hex') }], // post: T-36B-L1, the target as the journal was kept
     }));
 
     const beforeProj = treeSnapshot(proj);

@@ -240,7 +240,7 @@ test('the stats gauge under "off" still rolls back a dangling run (the owner kep
     fs.writeFileSync(path.join(snapDir, 'snap.complete'), '4242');
     fs.writeFileSync(path.join(txDir, 'journal.json'), JSON.stringify({
       version: 1, status: 'applying', snapDir, roots: [proj],
-      steps: [{ i: 0, type: 'rewrite', path: target, status: 'done' }],
+      steps: [{ i: 0, type: 'rewrite', path: target, status: 'done', post: crypto.createHash('sha256').update('HALF-WRITTEN BY AN INTERRUPTED RUN').digest('hex') }], // post: T-36B-L1
     }));
     const g = gauge({ cwd: proj, home });
     assert.strictEqual(g.recover.recovered, 'rolled-back', JSON.stringify(g.recover));

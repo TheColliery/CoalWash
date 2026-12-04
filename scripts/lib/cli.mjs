@@ -184,7 +184,9 @@ export function measureOnly({ cwd = process.cwd(), home = os.homedir(), platform
 // the creates it added — or, for a terminal/never-started journal, deletes the
 // journal file. With NO journal present it writes nothing. It refuses (and still
 // writes nothing) when the journal is unreadable, schema-newer, has no verifiable
-// roots, names a snapDir outside the tx dir, when no trusted root resolves, or —
+// roots, names a snapDir outside the tx dir, when a target changed since the
+// journal was kept (T-36B-L1; a replay that stays partial rewrites the journal),
+// when no trusted root resolves, or —
 // the two ANCHOR-GATE refusals, which fire BEFORE the journal is even read —
 // when the project anchor is the home dir or an ancestor of it, or sits inside
 // (or contains) the Claude configuration directory. Those two are the reason a
