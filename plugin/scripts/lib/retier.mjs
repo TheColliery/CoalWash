@@ -858,7 +858,7 @@ export function rollbackFromSnapshot(snapshotDir, createdPaths = [], trustedRoot
   }
   for (const p of createdPaths) {
     const pp = physicalForCreate(p);
-    if (pp && containedIn(pp, roots)) { try { fs.rmSync(p, { force: true }); } catch { if (fs.existsSync(p)) failed++; } } // never rm outside a trusted root
+    if (pp && containedIn(pp, roots)) { try { fs.rmSync(p, { force: true }); } catch { let gone = false; try { fs.lstatSync(p); } catch (e) { gone = !!e && e.code === 'ENOENT'; } if (!gone) failed++; } } // never rm outside a trusted root; F-1106-1: counted unless lstat says ENOENT
   }
   return failed;
 }

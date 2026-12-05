@@ -1698,8 +1698,8 @@ export function applyPlan(plan, opts = {}) {
         // or cloud-sync holding a no-FILE_SHARE_DELETE handle, the win32 hazard) so
         // the status below is honestly rollback-failed, never a clean
         // rolledBack:true over a lingering file. force:true never throws on a
-        // missing target, so a throw here means a real removal failure; the
-        // existsSync belt counts it ONLY if it lingers.
+        // missing target, so a throw here means a real removal failure. A metadata read (lstat)
+        // counts it unless that read answers ENOENT, by err.code; existsSync never decides it.
         //
         // U7: the companion per-action `<phys>.coalwash-tmp` sweep is GONE, not
         // forgotten. Two reasons, and the second is the one that matters: (1) the
@@ -1712,7 +1712,7 @@ export function applyPlan(plan, opts = {}) {
         // temp is cosmetic litter beside an UNTOUCHED target, and a process crash
         // skipped the old sweep just as completely.
         if (createdPaths.length) fence(`removing the created file(s) (the rollback after: ${cause})`, midway());
-        for (const p of createdPaths) { try { fs.rmSync(p, { force: true }); } catch { if (fs.existsSync(p)) failed++; } }
+        for (const p of createdPaths) { try { fs.rmSync(p, { force: true }); } catch { let gone = false; try { fs.lstatSync(p); } catch (e) { gone = !!e && e.code === 'ENOENT'; } if (!gone) failed++; } } // F-1106-1: counted unless lstat says ENOENT
         // A PARTIAL rollback must NOT be marked terminal-clean, or a cold-start
         // recoverDangling would clear the journal over a mixed on-disk state.
         journal.status = failed ? 'rollback-failed' : 'rolled-back';
@@ -2377,7 +2377,8 @@ function recoverDanglingHeld(projectRoot, opts, held) {
         // path a second time (THE PROVENANCE RULE's fourth clause); the restore
         // loop above was fixed for this and this line was written after the rule.
         // T-31A-Civ-1: a create that lingers is a mixed state, counted like the in-process rollback's; the journal stays.
-        try { fs.rmSync(p, { force: true }); } catch { if (fs.existsSync(p)) failed++; }
+        // F-1106-1: counted unless a metadata read says the path is gone (ENOENT), never by existsSync.
+        try { fs.rmSync(p, { force: true }); } catch { let gone = false; try { fs.lstatSync(p); } catch (e) { gone = !!e && e.code === 'ENOENT'; } if (!gone) failed++; }
       }
     }
     // Only clear the WAL when the recovery was CLEAN. A partial/refused replay keeps

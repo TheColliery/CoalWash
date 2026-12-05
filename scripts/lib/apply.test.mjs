@@ -6413,3 +6413,182 @@ test('T-36H-G1: a journal that cannot be read blocks a new run (fail closed), an
     assert.strictEqual(fs.readFileSync(journal, 'utf8'), '{ not json');
   } finally { clean(proj); }
 });
+
+// ORDER 1117 (F-1106-1): the same class at the two applyPlan / recoverDangling sites. A failed removal is counted unless
+// lstat says ENOENT; the existence check is stubbed to answer "not there" while the file really stands.
+test('F-1106-1 in-process rollback: a created file whose removal failed is COUNTED while it still stands, even when existsSync answers false', () => {
+  const { proj, store } = sandbox();
+  const created = path.join(store, 'created.md');
+  const f1 = path.join(store, 'f1.md');
+  const f2 = path.join(store, 'f2.md');
+  write(f1, 'f1 original');
+  write(f2, 'f2 original');
+  const origRm = fs.rmSync; const origEx = fs.existsSync;
+  fs.rmSync = (p, ...rest) => {
+    if (String(p) === created) { const e = new Error('EPERM: operation not permitted'); e.code = 'EPERM'; throw e; }
+    if (String(p) === f2) { const e = new Error('ENOENT: no such file or directory'); e.code = 'ENOENT'; throw e; }
+    return origRm.call(fs, p, ...rest);
+  };
+  fs.existsSync = (p) => (String(p) === created ? false : origEx.call(fs, p));
+  let r;
+  try {
+    r = apply(planFor(proj, store, [
+      { type: 'create', path: created, content: 'partial creation' },
+      { type: 'delete', path: f1 },
+      { type: 'delete', path: f2 },
+    ]));
+  } finally { fs.rmSync = origRm; fs.existsSync = origEx; }
+  try {
+    assert.strictEqual(origEx(created), true, 'the created file really stands');
+    assert.ok(r.restoreFailures >= 1, 'the un-removable created file is counted, though existsSync said it was gone');
+    assert.notStrictEqual(r.rolledBack, true, 'a lingering created file must NOT claim a clean rolledBack:true');
+  } finally { clean(proj); }
+});
+
+test('F-1106-1 control in-process rollback: a removal that throws AFTER the created file is gone is not counted (lstat says ENOENT)', () => {
+  const { proj, store } = sandbox();
+  const created = path.join(store, 'created.md');
+  const f1 = path.join(store, 'f1.md');
+  const f2 = path.join(store, 'f2.md');
+  write(f1, 'f1 original');
+  write(f2, 'f2 original');
+  const origRm = fs.rmSync;
+  fs.rmSync = (p, ...rest) => {
+    if (String(p) === created) { origRm.call(fs, p, ...rest); const e = new Error('EPERM: injected after the unlink'); e.code = 'EPERM'; throw e; }
+    if (String(p) === f2) { const e = new Error('ENOENT: no such file or directory'); e.code = 'ENOENT'; throw e; }
+    return origRm.call(fs, p, ...rest);
+  };
+  let r;
+  try {
+    r = apply(planFor(proj, store, [
+      { type: 'create', path: created, content: 'partial creation' },
+      { type: 'delete', path: f1 },
+      { type: 'delete', path: f2 },
+    ]));
+  } finally { fs.rmSync = origRm; }
+  try {
+    assert.strictEqual(fs.existsSync(created), false, 'the created file is gone');
+    assert.ok(!r.restoreFailures, 'a created file that is gone is a removal that happened');
+    assert.strictEqual(r.rolledBack, true, 'the rollback is clean when nothing lingers');
+  } finally { clean(proj); }
+});
+
+test('F-1106-1 recovery replay: a failed create-removal is COUNTED while the file still stands, even when existsSync answers false', () => {
+  const { proj, store } = sandbox();
+  try {
+    const created = path.join(store, 'half-created.md');
+    write(created, 'partial');
+    const txDir = txDirFor(proj);
+    const snapDir = path.join(txDir, 'snap-1117');
+    fs.mkdirSync(snapDir, { recursive: true });
+    fs.writeFileSync(path.join(snapDir, 'manifest.json'), JSON.stringify([]));
+    fs.writeFileSync(path.join(snapDir, 'snap.complete'), '1117');
+    fs.writeFileSync(path.join(txDir, 'journal.json'), JSON.stringify({
+      version: 1, status: 'applying', snapDir, roots: [store],
+      steps: [{ i: 0, type: 'create', path: created, status: 'pending' }],
+    }));
+    fingerprint(txDir);
+    const origRm = fs.rmSync; const origEx = fs.existsSync; let seen = 0;
+    fs.rmSync = (p, ...rest) => { if (String(p) === created) { const e = new Error('EIO: injected removal failure'); e.code = 'EIO'; throw e; } return origRm.call(fs, p, ...rest); };
+    fs.existsSync = (p) => { if (String(p) === created) { seen++; return seen === 1; } return origEx.call(fs, p); };
+    let r;
+    try { r = recoverDangling(proj); } finally { fs.rmSync = origRm; fs.existsSync = origEx; }
+    assert.strictEqual(fs.existsSync(created), true, 'the created file really stands');
+    assert.strictEqual(r.recovered, 'partial', `a removal that failed with the file still there is a partial recovery (got ${JSON.stringify(r)})`);
+    assert.ok(r.restoreFailures >= 1);
+  } finally { clean(proj); }
+});
+
+test('F-1106-1 control recovery replay: a create-removal that throws AFTER the file is gone is not counted (lstat says ENOENT)', () => {
+  const { proj, store } = sandbox();
+  try {
+    const created = path.join(store, 'half-created.md');
+    write(created, 'partial');
+    const txDir = txDirFor(proj);
+    const snapDir = path.join(txDir, 'snap-1117c');
+    fs.mkdirSync(snapDir, { recursive: true });
+    fs.writeFileSync(path.join(snapDir, 'manifest.json'), JSON.stringify([]));
+    fs.writeFileSync(path.join(snapDir, 'snap.complete'), '1117');
+    fs.writeFileSync(path.join(txDir, 'journal.json'), JSON.stringify({
+      version: 1, status: 'applying', snapDir, roots: [store],
+      steps: [{ i: 0, type: 'create', path: created, status: 'pending' }],
+    }));
+    fingerprint(txDir);
+    const origRm = fs.rmSync;
+    fs.rmSync = (p, ...rest) => {
+      if (String(p) === created) { origRm.call(fs, p, ...rest); const e = new Error('EIO: injected after the unlink'); e.code = 'EIO'; throw e; }
+      return origRm.call(fs, p, ...rest);
+    };
+    let r;
+    try { r = recoverDangling(proj); } finally { fs.rmSync = origRm; }
+    assert.strictEqual(fs.existsSync(created), false, 'the created file is gone');
+    assert.strictEqual(r.recovered, 'rolled-back', `a file that is gone is a removal that happened (got ${JSON.stringify(r)})`);
+  } finally { clean(proj); }
+});
+
+// ORDER 1125 (N2): the metadata read after a failed removal counts the removal as failed for ANY error except ENOENT.
+test('F-1106-1 N2 in-process rollback: a metadata read that fails with EACCES counts the created file as not removed', () => {
+  const { proj, store } = sandbox();
+  const created = path.join(store, 'created.md');
+  const f1 = path.join(store, 'f1.md');
+  const f2 = path.join(store, 'f2.md');
+  write(f1, 'f1 original');
+  write(f2, 'f2 original');
+  const origRm = fs.rmSync; const origLs = fs.lstatSync;
+  let removalFailed = false;
+  fs.rmSync = (p, ...rest) => {
+    if (String(p) === created) { removalFailed = true; const e = new Error('EPERM: operation not permitted'); e.code = 'EPERM'; throw e; }
+    if (String(p) === f2) { const e = new Error('ENOENT: no such file or directory'); e.code = 'ENOENT'; throw e; }
+    return origRm.call(fs, p, ...rest);
+  };
+  fs.lstatSync = (p, ...rest) => {
+    if (removalFailed && String(p) === created) { const e = new Error('EACCES: permission denied'); e.code = 'EACCES'; throw e; }
+    return origLs.call(fs, p, ...rest);
+  };
+  let r;
+  try {
+    r = apply(planFor(proj, store, [
+      { type: 'create', path: created, content: 'partial creation' },
+      { type: 'delete', path: f1 },
+      { type: 'delete', path: f2 },
+    ]));
+  } finally { fs.rmSync = origRm; fs.lstatSync = origLs; }
+  try {
+    assert.strictEqual(fs.existsSync(created), true, 'the created file really stands');
+    assert.ok(r.restoreFailures >= 1, `a metadata read that is not ENOENT counts the created file as not removed (got ${JSON.stringify(r.restoreFailures)})`);
+    assert.notStrictEqual(r.rolledBack, true, 'the rollback must not claim a clean rolledBack:true');
+  } finally { clean(proj); }
+});
+
+test('F-1106-1 N2 recovery replay: a metadata read that fails with EACCES counts the create removal as failed', () => {
+  const { proj, store } = sandbox();
+  try {
+    const created = path.join(store, 'half-created.md');
+    write(created, 'partial');
+    const txDir = txDirFor(proj);
+    const snapDir = path.join(txDir, 'snap-1125');
+    fs.mkdirSync(snapDir, { recursive: true });
+    fs.writeFileSync(path.join(snapDir, 'manifest.json'), JSON.stringify([]));
+    fs.writeFileSync(path.join(snapDir, 'snap.complete'), '1125');
+    fs.writeFileSync(path.join(txDir, 'journal.json'), JSON.stringify({
+      version: 1, status: 'applying', snapDir, roots: [store],
+      steps: [{ i: 0, type: 'create', path: created, status: 'pending' }],
+    }));
+    fingerprint(txDir);
+    const origRm = fs.rmSync; const origLs = fs.lstatSync;
+    let removalFailed = false;
+    fs.rmSync = (p, ...rest) => {
+      if (String(p) === created) { removalFailed = true; const e = new Error('EIO: injected removal failure'); e.code = 'EIO'; throw e; }
+      return origRm.call(fs, p, ...rest);
+    };
+    fs.lstatSync = (p, ...rest) => {
+      if (removalFailed && String(p) === created) { const e = new Error('EACCES: permission denied'); e.code = 'EACCES'; throw e; }
+      return origLs.call(fs, p, ...rest);
+    };
+    let r;
+    try { r = recoverDangling(proj); } finally { fs.rmSync = origRm; fs.lstatSync = origLs; }
+    assert.strictEqual(fs.existsSync(created), true, 'the created file really stands');
+    assert.strictEqual(r.recovered, 'partial', `a metadata read that is not ENOENT leaves the replay partial (got ${JSON.stringify(r)})`);
+    assert.ok(r.restoreFailures >= 1);
+  } finally { clean(proj); }
+});

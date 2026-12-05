@@ -548,8 +548,11 @@ function sweepBinLocked(dir, horizonMs, now, budgetBytes, lock) {
   const gone = new Set(); // ids whose blob this pass verified destroyed
   for (const item of destroy) {
     const p = path.join(dir, item.id);
-    try { fs.rmSync(p, { force: true }); } catch { /* leftover dust waits for the next pass */ }
-    if (!fs.existsSync(p)) {
+    // F-1106-1 (the fifth site of the class): a removal that threw is a death only when a metadata read answers ENOENT; existsSync
+    // is no verdict there. A removal that did not throw keeps the still-present check.
+    let destroyed;
+    try { fs.rmSync(p, { force: true }); destroyed = !fs.existsSync(p); } catch { let vanished = false; try { fs.lstatSync(p); } catch (e) { vanished = !!e && e.code === 'ENOENT'; } destroyed = vanished; /* leftover dust waits for the next pass */ }
+    if (destroyed) {
       const ageDays = Math.round((now - item.at) / 86400000);
       // name/age/rule — the full certificate this module's header always promised (the P8 audit finding). The source
       // filename and the axis that fired live in the certificate itself, so they survive the index entry's deletion.

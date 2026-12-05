@@ -1938,3 +1938,67 @@ test('T-31A-Civ-2: rollbackFromSnapshot counts a created file it cannot remove',
     assert.strictEqual(fs.existsSync(created), true);
   } finally { clean(home, proj); }
 });
+
+// ORDER 1117 (F-1106-1): a removal that throws is counted as failed unless a metadata read of the path says it is gone (ENOENT).
+// The existence check is stubbed to answer "not there" the way a failed access check does; the file really stands.
+test('F-1106-1 retier rollback: a failed created-file removal is COUNTED while the file still stands, even when existsSync answers false', () => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'f1106-retier-')));
+  const origRm = fs.rmSync; const origEx = fs.existsSync;
+  try {
+    const store = path.join(root, 'memory'); fs.mkdirSync(store);
+    const snap = path.join(store, '.tx', 'snap-1'); fs.mkdirSync(snap, { recursive: true });
+    fs.writeFileSync(path.join(snap, 'manifest.json'), '[]');
+    const created = path.join(store, 'MEMORY-overflow.md'); fs.writeFileSync(created, 'CREATED BY THE RUN');
+    fs.rmSync = (p, ...rest) => { if (String(p) === created) { const e = new Error('EIO: injected removal failure'); e.code = 'EIO'; throw e; } return origRm.call(fs, p, ...rest); };
+    fs.existsSync = (p) => (String(p) === created ? false : origEx.call(fs, p));
+    let failed;
+    try { failed = rollbackFromSnapshot(snap, [created], [store]); } finally { fs.rmSync = origRm; fs.existsSync = origEx; }
+    assert.strictEqual(origEx(created), true, 'the created file really stands');
+    assert.strictEqual(failed, 1, 'a removal that failed with the file still there is one failed restore, not a clean rollback');
+  } finally { origRm.call(fs, root, { recursive: true, force: true }); }
+});
+
+test('F-1106-1 control retier rollback: a removal that throws AFTER the file is gone is not counted (lstat says ENOENT)', () => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'f1106-retier-ctl-')));
+  const origRm = fs.rmSync; const origEx = fs.existsSync;
+  try {
+    const store = path.join(root, 'memory'); fs.mkdirSync(store);
+    const snap = path.join(store, '.tx', 'snap-1'); fs.mkdirSync(snap, { recursive: true });
+    fs.writeFileSync(path.join(snap, 'manifest.json'), '[]');
+    const created = path.join(store, 'MEMORY-overflow.md'); fs.writeFileSync(created, 'CREATED BY THE RUN');
+    fs.rmSync = (p, ...rest) => {
+      if (String(p) === created) { origRm.call(fs, p, ...rest); const e = new Error('EIO: injected after the unlink'); e.code = 'EIO'; throw e; }
+      return origRm.call(fs, p, ...rest);
+    };
+    let failed;
+    try { failed = rollbackFromSnapshot(snap, [created], [store]); } finally { fs.rmSync = origRm; fs.existsSync = origEx; }
+    assert.strictEqual(origEx(created), false, 'the created file is gone');
+    assert.strictEqual(failed, 0, 'a file that is gone is a removal that happened, whatever the throw said');
+  } finally { origRm.call(fs, root, { recursive: true, force: true }); }
+});
+
+// ORDER 1125 (N2): the metadata read after a failed removal must count the removal as failed for ANY error except ENOENT.
+// The lstat fault is armed only after the removal has thrown, so every earlier read of the path runs for real.
+test('F-1106-1 N2 retier rollback: a metadata read that fails with EACCES counts the removal as failed, never as gone', () => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'f1106-n2-retier-')));
+  const origRm = fs.rmSync; const origLs = fs.lstatSync;
+  try {
+    const store = path.join(root, 'memory'); fs.mkdirSync(store);
+    const snap = path.join(store, '.tx', 'snap-1'); fs.mkdirSync(snap, { recursive: true });
+    fs.writeFileSync(path.join(snap, 'manifest.json'), '[]');
+    const created = path.join(store, 'MEMORY-overflow.md'); fs.writeFileSync(created, 'CREATED BY THE RUN');
+    let removalFailed = false;
+    fs.rmSync = (p, ...rest) => {
+      if (String(p) === created) { removalFailed = true; const e = new Error('EIO: injected removal failure'); e.code = 'EIO'; throw e; }
+      return origRm.call(fs, p, ...rest);
+    };
+    fs.lstatSync = (p, ...rest) => {
+      if (removalFailed && String(p) === created) { const e = new Error('EACCES: permission denied'); e.code = 'EACCES'; throw e; }
+      return origLs.call(fs, p, ...rest);
+    };
+    let failed;
+    try { failed = rollbackFromSnapshot(snap, [created], [store]); } finally { fs.rmSync = origRm; fs.lstatSync = origLs; }
+    assert.strictEqual(fs.existsSync(created), true, 'the created file really stands');
+    assert.strictEqual(failed, 1, 'a metadata read that is not ENOENT leaves the removal counted as failed');
+  } finally { origRm.call(fs, root, { recursive: true, force: true }); }
+});
