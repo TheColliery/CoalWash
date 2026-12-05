@@ -2,7 +2,7 @@
 
 All notable changes to CoalWash are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/) (the version lives in `.claude-plugin/plugin.json`).
 
-## [1.22.0] - 2026-12-04
+## [1.22.0] - 2026-12-05
 
 A cloned project's config cannot raise the default run tier, and a kept rollback journal is replayed only over files that have not changed
 
