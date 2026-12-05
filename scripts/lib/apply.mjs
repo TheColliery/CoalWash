@@ -1698,8 +1698,8 @@ export function applyPlan(plan, opts = {}) {
         // or cloud-sync holding a no-FILE_SHARE_DELETE handle, the win32 hazard) so
         // the status below is honestly rollback-failed, never a clean
         // rolledBack:true over a lingering file. force:true never throws on a
-        // missing target, so a throw here means a real removal failure; the
-        // existsSync belt counts it ONLY if it lingers.
+        // missing target, so a throw here means a real removal failure. A metadata read (lstat)
+        // counts it unless that read answers ENOENT, by err.code; existsSync never decides it.
         //
         // U7: the companion per-action `<phys>.coalwash-tmp` sweep is GONE, not
         // forgotten. Two reasons, and the second is the one that matters: (1) the

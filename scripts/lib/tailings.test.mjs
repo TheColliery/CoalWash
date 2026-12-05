@@ -1300,3 +1300,69 @@ test('T-RD-BININDEX: a sweep whose index.json read fails EPERM never replaces th
   assert.strictEqual(fs.readFileSync(idx, 'utf8'), before, 'the index is byte for byte unchanged');
   assert.ok(fs.existsSync(path.join(dir, id)), 'the item stands');
 });
+
+// ORDER 1132 (the fifth site of the F-1106-1 class): a bin item whose removal THREW is destroyed only when a metadata read
+// says the item is gone (ENOENT). existsSync answering "not there" on a failed access check is no verdict.
+test('F-1106-1 fifth site: a bin item whose removal threw, still standing, is NOT certified destroyed (existsSync false is no verdict)', () => {
+  const proj = sandbox();
+  const origRm = fs.rmSync; const origEx = fs.existsSync;
+  try {
+    const now = Date.now();
+    const id = recordBinItem(proj, FAT_BIN_NAME, { content: 'old cut', original: 'notes/old.md', now: now - (HORIZON_MS.fat + 86400000) });
+    let rmThrew = false;
+    fs.rmSync = (p, ...rest) => {
+      if (path.basename(String(p)) === id) { rmThrew = true; const e = new Error('EIO: injected removal failure'); e.code = 'EIO'; throw e; }
+      return origRm.call(fs, p, ...rest);
+    };
+    fs.existsSync = (p) => (rmThrew && path.basename(String(p)) === id ? false : origEx.call(fs, p));
+    let r;
+    try { r = sweepFatBin(proj, { now }); } finally { fs.rmSync = origRm; fs.existsSync = origEx; }
+    assert.ok(rmThrew, 'the removal was attempted');
+    assert.strictEqual(r.destroyed, 0, 'a removal that failed with the item still standing destroys nothing');
+    assert.ok(!readDeathLog(proj, FAT_BIN_NAME).includes(id), 'no death certificate names the id');
+    assert.strictEqual(listBin(proj, FAT_BIN_NAME).length, 1, 'the row stays in the index for the next pass');
+    assert.notStrictEqual(binText(proj, FAT_BIN_NAME, id), null, 'the item still stands');
+  } finally { fs.rmSync = origRm; fs.existsSync = origEx; clean(proj); }
+});
+
+test('F-1106-1 fifth site: a removal that threw and a metadata read that fails with EACCES do NOT destroy the item', () => {
+  const proj = sandbox();
+  const origRm = fs.rmSync; const origLs = fs.lstatSync;
+  try {
+    const now = Date.now();
+    const id = recordBinItem(proj, FAT_BIN_NAME, { content: 'old cut', original: 'notes/old.md', now: now - (HORIZON_MS.fat + 86400000) });
+    let rmThrew = false;
+    fs.rmSync = (p, ...rest) => {
+      if (path.basename(String(p)) === id) { rmThrew = true; const e = new Error('EIO: injected removal failure'); e.code = 'EIO'; throw e; }
+      return origRm.call(fs, p, ...rest);
+    };
+    fs.lstatSync = (p, ...rest) => {
+      if (rmThrew && path.basename(String(p)) === id) { const e = new Error('EACCES: permission denied'); e.code = 'EACCES'; throw e; }
+      return origLs.call(fs, p, ...rest);
+    };
+    let r;
+    try { r = sweepFatBin(proj, { now }); } finally { fs.rmSync = origRm; fs.lstatSync = origLs; }
+    assert.ok(rmThrew, 'the removal was attempted');
+    assert.strictEqual(r.destroyed, 0, 'a metadata read that is not ENOENT is not a proof of death');
+    assert.ok(!readDeathLog(proj, FAT_BIN_NAME).includes(id), 'no death certificate names the id');
+    assert.strictEqual(listBin(proj, FAT_BIN_NAME).length, 1, 'the row stays in the index');
+  } finally { fs.rmSync = origRm; fs.lstatSync = origLs; clean(proj); }
+});
+
+test('F-1106-1 fifth site control: a removal that threw AFTER the item was really gone is destroyed (lstat says ENOENT)', () => {
+  const proj = sandbox();
+  const origRm = fs.rmSync;
+  try {
+    const now = Date.now();
+    const id = recordBinItem(proj, FAT_BIN_NAME, { content: 'old cut', original: 'notes/old.md', now: now - (HORIZON_MS.fat + 86400000) });
+    fs.rmSync = (p, ...rest) => {
+      if (path.basename(String(p)) === id) { origRm.call(fs, p, ...rest); const e = new Error('EIO: injected after the unlink'); e.code = 'EIO'; throw e; }
+      return origRm.call(fs, p, ...rest);
+    };
+    let r;
+    try { r = sweepFatBin(proj, { now }); } finally { fs.rmSync = origRm; }
+    assert.deepStrictEqual(r, { destroyed: 1, kept: 0 }, 'a file that is gone is a death, whatever the throw said');
+    assert.ok(readDeathLog(proj, FAT_BIN_NAME).includes(id), 'the death certificate names the id');
+    assert.strictEqual(binText(proj, FAT_BIN_NAME, id), null, 'the item is gone');
+  } finally { fs.rmSync = origRm; clean(proj); }
+});
