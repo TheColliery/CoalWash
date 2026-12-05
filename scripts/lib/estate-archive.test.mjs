@@ -1806,3 +1806,68 @@ test('T-31A-Cv-2: an interrupted key-resolved marker write keeps the marker that
     assert.deepStrictEqual(fs.readdirSync(dir).filter((n) => n.startsWith('estate-cleanup-key.json') && n !== 'estate-cleanup-key.json'), [], 'no temp is left beside the marker');
   } finally { clean(home, proj); }
 });
+
+// F-1106-1, fourth site (archiveSession's delete loop). A failed removal is counted as deleted only when a metadata read
+// says the path is gone (lstat throws ENOENT). fs.existsSync answers "not there" on ANY failed access, so these tests stub
+// it to answer false while the original really stands. The control removes the file for real before throwing.
+function deleteLoopSession(t) {
+  const { home, proj } = sandbox();
+  t.after(() => clean(home, proj));
+  const files = seedSession(home, proj, 'sess-warm', 30);
+  const c = classifySessions({ projectRoot: proj, home, estate: estateCfg() });
+  const sess = c.sessions.find((s) => s.id === 'sess-warm');
+  return { files, sess, slug: c.slug, archiveDir: path.join(home, 'arch') };
+}
+
+test('F-1106-1 delete loop: a removal that throws while the original STANDS is reported failed, even when existsSync answers false', (t) => {
+  const { files, sess, slug, archiveDir } = deleteLoopSession(t);
+  const origRm = fs.rmSync; const origEx = fs.existsSync;
+  fs.rmSync = (p, ...rest) => {
+    if (String(p) === files.jsonl) { const e = new Error('EIO: i/o error'); e.code = 'EIO'; throw e; }
+    return origRm.call(fs, p, ...rest);
+  };
+  fs.existsSync = (p) => (String(p) === files.jsonl ? false : origEx.call(fs, p));
+  let r;
+  try { r = archiveSession(sess, { slug, archiveDir, gzip: zlib.gzipSync }); } finally { fs.rmSync = origRm; fs.existsSync = origEx; }
+  assert.strictEqual(r.ok, true, r.reason);
+  assert.ok(fs.existsSync(files.jsonl), 'the original still stands on disk');
+  assert.ok(r.deleteFailed.some((rel) => rel.endsWith('sess-warm.jsonl')), `failed delete reported: ${JSON.stringify(r.deleteFailed)}`);
+  assert.strictEqual(r.deleted, 2, 'the two other originals are counted as deleted; the stuck one is not');
+});
+
+test('F-1106-1 delete loop: a removal that throws and whose lstat fails with a code other than ENOENT is reported failed', (t) => {
+  const { files, sess, slug, archiveDir } = deleteLoopSession(t);
+  const origRm = fs.rmSync; const origEx = fs.existsSync; const origLs = fs.lstatSync;
+  fs.rmSync = (p, ...rest) => {
+    if (String(p) === files.jsonl) { const e = new Error('EIO: i/o error'); e.code = 'EIO'; throw e; }
+    return origRm.call(fs, p, ...rest);
+  };
+  fs.existsSync = (p) => (String(p) === files.jsonl ? false : origEx.call(fs, p));
+  fs.lstatSync = (p, ...rest) => {
+    if (String(p) === files.jsonl) { const e = new Error('EACCES: permission denied'); e.code = 'EACCES'; throw e; }
+    return origLs.call(fs, p, ...rest);
+  };
+  let r;
+  try { r = archiveSession(sess, { slug, archiveDir, gzip: zlib.gzipSync }); } finally { fs.rmSync = origRm; fs.existsSync = origEx; fs.lstatSync = origLs; }
+  assert.strictEqual(r.ok, true, r.reason);
+  assert.ok(r.deleteFailed.some((rel) => rel.endsWith('sess-warm.jsonl')), `an lstat error other than ENOENT counts as not removed: ${JSON.stringify(r.deleteFailed)}`);
+  assert.strictEqual(r.deleted, 2);
+});
+
+test('F-1106-1 delete loop control: a removal that throws AFTER the file is gone is counted as deleted (lstat ENOENT)', (t) => {
+  const { files, sess, slug, archiveDir } = deleteLoopSession(t);
+  const origRm = fs.rmSync;
+  fs.rmSync = (p, ...rest) => {
+    if (String(p) === files.jsonl) {
+      origRm.call(fs, p, ...rest);
+      const e = new Error('EIO: reported after the unlink'); e.code = 'EIO'; throw e;
+    }
+    return origRm.call(fs, p, ...rest);
+  };
+  let r;
+  try { r = archiveSession(sess, { slug, archiveDir, gzip: zlib.gzipSync }); } finally { fs.rmSync = origRm; }
+  assert.strictEqual(r.ok, true, r.reason);
+  assert.strictEqual(fs.existsSync(files.jsonl), false, 'the original really is gone');
+  assert.ok(!r.deleteFailed.some((rel) => rel.endsWith('sess-warm.jsonl')), 'a gone file is not reported failed');
+  assert.strictEqual(r.deleted, 3);
+});
