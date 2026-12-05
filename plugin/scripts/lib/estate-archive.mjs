@@ -840,8 +840,12 @@ export function archiveSession(sess, { slug, archiveDir, now = Date.now(), cold 
   for (const [i, o] of originals.entries()) {
     const robbedRm = stolen(`deleting ${o.rel}`, `every file of this session was archived and verified; ${i} original(s) had been deleted (or tried) and the other ${originals.length - i} stay beside their archive copies`);
     if (robbedRm) return robbedRm;
-    try { fs.rmSync(o.path, { force: true }); } catch {}
-    if (fs.existsSync(o.path)) deleteFailed.push(o.rel); else deleted++;
+    try { fs.rmSync(o.path, { force: true }); } catch {} // the lstat below decides, throw or not
+    // F-1106-1 (fourth site): counted as deleted only when a metadata read says the path is gone (ENOENT). fs.existsSync answers
+    // "not there" on any failed access, so a stuck original was reported as removed. The key is err.code, never the message.
+    let gone = false;
+    try { fs.lstatSync(o.path); } catch (e) { gone = !!e && e.code === 'ENOENT'; }
+    if (gone) deleted++; else deleteFailed.push(o.rel);
   }
   // Drop the <sid>/ overflow container — delete_scope == verified_set (loss
   // class #56). Only now-EMPTY directories are swept (bottom-up); any FILE still
