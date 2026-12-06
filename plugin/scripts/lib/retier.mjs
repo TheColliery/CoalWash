@@ -857,8 +857,15 @@ export function rollbackFromSnapshot(snapshotDir, createdPaths = [], trustedRoot
     } catch { failed++; }
   }
   for (const p of createdPaths) {
-    const pp = physicalForCreate(p);
-    if (pp && containedIn(pp, roots)) { try { fs.rmSync(p, { force: true }); } catch { let gone = false; try { fs.lstatSync(p); } catch (e) { gone = !!e && e.code === 'ENOENT'; } if (!gone) failed++; } } // never rm outside a trusted root; F-1106-1: counted unless lstat says ENOENT
+    // F-36U-1: the folder is resolved and the literal name reattached (the restore loop's shape). The created FILE is never
+    // resolved: a file whose own ACL denies DELETE cannot be resolved, and the old skip counted nothing.
+    const lit = path.resolve(p);
+    const litFolder = physicalForCreate(path.dirname(lit));
+    const dstPhys = litFolder && path.join(litFolder, path.basename(lit));
+    if (dstPhys && containedIn(dstPhys, roots)) { try { fs.rmSync(lit, { force: true }); continue; } catch { /* the lstat read below decides */ } }
+    // Never rm outside a trusted root (a refusal removes nothing). A path that did not go is counted unless a metadata read answers ENOENT.
+    let gone = false; try { fs.lstatSync(lit); } catch (e) { gone = !!e && e.code === 'ENOENT'; }
+    if (!gone) failed++;
   }
   return failed;
 }
