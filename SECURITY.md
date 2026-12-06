@@ -27,7 +27,7 @@ A second scan runs on each pull request as an advisory check: `.github/workflows
 
 ## Independent Scanning—NVIDIA SkillSpector
 
-Last scan: CoalWash **v1.22.0** dist (the plugin folder), **2026-12-05 06:10:26 UTC** (the report's `scanned_at`), with [NVIDIA SkillSpector](https://github.com/NVIDIA/skillspector) **v2.13.4**, pinned at commit `5482446`, static stage. Score **100/100 (CRITICAL)**, DO_NOT_INSTALL, **59 issues**. Coverage: **22 of 40 components** fully inspected (55%, status partial). Against the previous report (`skillspector-20261203T155847Z.json`, 2026-12-03 15:58:47 UTC, 59 issues): 58 identical by match fingerprint and file, 0 new, 0 gone.
+Last scan: CoalWash **v1.22.0** dist (the plugin folder), **2026-12-05 06:10:26 UTC** (the report's `scanned_at`), with [NVIDIA SkillSpector](https://github.com/NVIDIA/skillspector) **v2.13.4**, pinned at commit `5482446`, static stage. Score **100/100 (CRITICAL)**, DO_NOT_INSTALL, **59 issues**. Coverage: **22 of 40 components** fully inspected (55%, status partial). Against the previous report (`skillspector-20261203T155847Z.json`, 2026-12-03 16:06:18 UTC, 59 issues): 58 identical by match fingerprint and file, and one RA2 at `scripts/lib/cli.mjs:54` whose fingerprint changed at the same file, line and text; 0 new, 0 gone.
 
 - **RA2 ×23** (MEDIUM): a word in a source comment, refusal message or reference document. Text, not logic.
 - **RA1 ×10** (HIGH): "self-update". The hook only schedules a check; the agent offers `claude plugin update` and never installs.
