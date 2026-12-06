@@ -91,7 +91,7 @@ async function observe(t, label, build, mode) {
   const s = spy(sc.watch, sc.swap || null);
   let out; let threw = null;
   try { out = await sc.run(); } catch (e) { threw = e; } finally { s.stop(); }
-  const r = { listed: sum(s.hits, LISTS), read: sum(s.hits, READS), written: sum(s.hits, WRITES), printed: printedNames(out, sc.tokens || []), sites: [...s.sites].sort(), swapped: sc.swap ? s.swapped() : null, threw: threw ? String(threw && threw.message) : null };
+  const r = { listed: sum(s.hits, LISTS), read: sum(s.hits, READS), written: sum(s.hits, WRITES), printed: printedNames(out, sc.tokens || []), sites: [...s.sites].sort(), swapped: sc.swap ? s.swapped() : null, threw: threw ? String(threw.message) : null };
   t.diagnostic(`${label} [${mode}] listed=${r.listed} read=${r.read} written=${r.written} printed=${JSON.stringify(r.printed)}${sc.swap ? ` swapped=${r.swapped}` : ''}${r.threw ? ` threw=${r.threw}` : ''} sites=${JSON.stringify(r.sites)}`);
   return r;
 }

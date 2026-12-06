@@ -6169,7 +6169,8 @@ for (const [label, change] of [
     fs.rmSync(a);
     const dir = path.join(proj, 'elsewhere');
     fs.mkdirSync(dir);
-    fs.symlinkSync(dir, a, 'junction'); // a junction needs no privilege on Windows; the type is ignored elsewhere
+    // false = this volume cannot make the link; the test then skips visibly
+    try { fs.symlinkSync(dir, a, 'junction'); return true; } catch { return false; } // a junction needs no privilege on Windows; the type is ignored elsewhere
   }],
 ]) {
   for (const restoredBy of ['the run that kept the journal', 'a recovery that stayed partial']) {
@@ -6186,7 +6187,7 @@ for (const [label, change] of [
         }
         assert.strictEqual(fs.readFileSync(a, 'utf8'), 'a original', 'premise: a was restored');
         failing.clear();
-        change(a, proj);
+        if (change(a, proj) === false) { t.skip('this volume cannot make a directory link'); return; }
         const rec = nextGauge(proj);
         assert.strictEqual(rec.recovered, 'none', JSON.stringify(rec));
         assert.deepStrictEqual(rec.refusedChanged, [a]);
@@ -6283,14 +6284,14 @@ for (const how of ['kept', 'crash-left']) {
       assert.ok(fs.existsSync(journal), 'the journal is kept');
     } finally { clean(proj); }
   });
-  test(`T-36B-L1: a link at a created path of a ${how} journal stops the replay, and is named`, () => {
+  test(`T-36B-L1: a link at a created path of a ${how} journal stops the replay, and is named`, (t) => {
     const { proj, store } = sandbox();
     try {
       const { made, journal } = keptCreate(proj, store, how);
       const dir = path.join(proj, 'elsewhere');
       write(path.join(dir, 'keep.md'), 'keep');
       fs.rmSync(made, { force: true });
-      fs.symlinkSync(dir, made, 'junction'); // a junction needs no privilege on Windows; the type is ignored elsewhere
+      try { fs.symlinkSync(dir, made, 'junction'); } catch { t.skip('this volume cannot make a directory link'); return; } // a junction needs no privilege on Windows; the type is ignored elsewhere
       const rec = nextGauge(proj);
       assert.strictEqual(rec.recovered, 'none', JSON.stringify(rec));
       assert.deepStrictEqual(rec.refusedChanged, [made]);
