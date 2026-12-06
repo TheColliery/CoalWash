@@ -880,7 +880,9 @@ export function archiveSession(sess, { slug, archiveDir, now = Date.now(), cold 
     row.replacedGeneration = replaced;
     if (tGen !== null && priorTranscriptSha) row.replacedTranscriptGzSha256 = priorTranscriptSha;
   }
-  if (cold) {
+  // F1 (order 1134): a destroyed record is written only when every original is gone. A stuck original stands, so nothing is destroyed;
+  // the run that finally removes it writes the record then.
+  if (cold && !deleteFailed.length) {
     const robbedCert = stolen('the death-log record', `${afterDeletes}; the death-log record and the index row were not written`);
     if (robbedCert) return robbedCert;
     const ageDays = Math.round((now - sess.newestMtimeMs) / DAY_MS);
@@ -1248,6 +1250,14 @@ export function runEstate({ projectRoot = process.cwd(), home = os.homedir(), no
       bytesFreed: 0, indexRows: 0, budgetDeferred: 0, budgetReached: false,
     };
     const budget = c.cfg.runBudget;
+    let budgetBytes = 0; // the runBudget's byte count: every archived session's bytes, as before
+    res.notDeleted = [];
+    // F1 (order 1134): a session with an original that stands is not freed; the report names it NOT-DELETED instead.
+    const note = (r, id) => {
+      budgetBytes += r.bytes;
+      if (r.deleteFailed && r.deleteFailed.length) { res.notDeleted.push({ id, count: r.deleteFailed.length }); return 0; }
+      return r.bytes;
+    };
     let undecodable = []; // fire 785 (lab 1.19.2 K-E): the repair's does-not-decompress entries, dropped below for a session this run re-archives
     const indexedNow = new Set();
     if (c.cfg.indexEnabled) {
@@ -1277,7 +1287,7 @@ export function runEstate({ projectRoot = process.cwd(), home = os.homedir(), no
       // between them leaves ZERO partial). Count the remainder as budget-deferred
       // + report N/M; a second run continues where this one stopped. (Cold-listed
       // + active are cheap report/skip — they still run, never budget-gated.)
-      if (res.archived.length >= budget.maxSessionsPerRun || res.bytesFreed >= budget.maxBytesPerRun) {
+      if (res.archived.length >= budget.maxSessionsPerRun || budgetBytes >= budget.maxBytesPerRun) {
         res.budgetDeferred++;
         continue;
       }
@@ -1299,13 +1309,13 @@ export function runEstate({ projectRoot = process.cwd(), home = os.homedir(), no
         res.ok = false; res.robbed = 'global'; res.lockLost = s.state === 'unreadable' ? 'unreadable' : 'stolen';
         res.error = `${lockLostHead(s, { run: 'ULTRA run', file: globalLockPath(home), where: `the index row of session ${sess.id}`, after: 'with no clean-up' })} The session was archived and verified and its originals deleted; its index row was not appended (estate-restore reads the archive itself, so it stays restorable)`;
         res.archived.push({ id: sess.id, bytes: r.bytes, files: r.files, cold, deleteFailed: r.deleteFailed, unpruned: r.unpruned, generation: r.generation, kept: r.kept });
-        res.bytesFreed += r.bytes;
+        res.bytesFreed += note(r, sess.id);
         break;
       }
       if (c.cfg.indexEnabled && !appendIndexRow(archiveDir, r.row)) res.failed.push({ id: sess.id, reason: 'index append failed (bytes archived + originals deleted — restore unaffected; the next run adds the row)' });
       else if (c.cfg.indexEnabled) { res.indexRows++; indexedNow.add(sess.id); }
       res.archived.push({ id: sess.id, bytes: r.bytes, files: r.files, cold, deleteFailed: r.deleteFailed, unpruned: r.unpruned, generation: r.generation, kept: r.kept });
-      res.bytesFreed += r.bytes;
+      res.bytesFreed += note(r, sess.id);
     }
     const asides = listAsides(path.join(archiveDir, c.slug), physicalOrNull(archiveDir)); // F950-1: the archive root, from the global config
     if (asides.length) res.asideFiles = asides;
@@ -1383,6 +1393,8 @@ export function runEstateReport(res) {
     lines.push(`  BUDGET: archived ${res.archived.length}/${total} eligible session(s) this run — per-run work-limit reached; ${res.budgetDeferred} deferred, run ULTRA again for the rest (zero partial — each unit is its own copy-verify-delete tx)`);
   }
   for (const f of res.failed) lines.push(`  KEPT ${escapeRawControls(String(f.id))}: ${escapeRawControls(String(f.reason))}`);
+  // F1 (order 1134): a session whose original could not be removed. Its archive copy is verified and kept; the original stays on disk.
+  for (const n of res.notDeleted || []) lines.push(`  NOT-DELETED ${escapeRawControls(String(n.id))}: ${n.count} original(s) could not be removed and stay beside their archive copies (not counted as freed); the next estate-run tries again`);
   // #56: a session whose <sid>/ still held un-enumerated files was archived +
   // its container LEFT in place (never rm -rf'd) — surface the survivors.
   for (const a of res.archived) {

@@ -1871,3 +1871,70 @@ test('F-1106-1 delete loop control: a removal that throws AFTER the file is gone
   assert.ok(!r.deleteFailed.some((rel) => rel.endsWith('sess-warm.jsonl')), 'a gone file is not reported failed');
   assert.strictEqual(r.deleted, 3);
 });
+
+// F1 (order 1134): a session whose original could not be removed is NAMED in the estate report, is not counted as freed,
+// and (cold) gets no destroyed-cold record while the original stands. A later run finishes the job. The removal is stubbed to
+// throw EIO for the transcript only; lstat stays real, so the file really stands after the failed removal.
+function stuckRun({ age = 40, deleteCold = false, stuck = true, extra = null } = {}) {
+  const { home, proj } = sandbox();
+  const files = seedSession(home, proj, 'sess-stuck', age);
+  if (extra) seedSession(home, proj, 'sess-ok', extra);
+  const origRm = fs.rmSync;
+  if (stuck) {
+    fs.rmSync = (p, ...rest) => {
+      if (String(p) === files.jsonl) { const e = new Error('EIO: i/o error'); e.code = 'EIO'; throw e; }
+      return origRm.call(fs, p, ...rest);
+    };
+  }
+  let res;
+  try { res = runEstate({ projectRoot: proj, home, estate: estateCfg({ deleteCold }) }); } finally { fs.rmSync = origRm; }
+  return { home, proj, files, res, deathLog: path.join(res.archiveDir, ccProjectSlug(proj), 'death.log') };
+}
+
+test('F1 report: a warm session whose original could not be removed is named as NOT-DELETED, not counted as freed', (t) => {
+  const { home, proj, files, res } = stuckRun();
+  t.after(() => clean(home, proj));
+  assert.strictEqual(res.ok, true, JSON.stringify(res));
+  assert.ok(fs.existsSync(files.jsonl), 'the stuck original still stands on disk');
+  const rep = runEstateReport(res);
+  assert.ok(rep.includes('NOT-DELETED sess-stuck: 1 original(s) could not be removed'), rep);
+  assert.strictEqual(res.bytesFreed, 0, 'a session with a stuck original adds nothing to freed');
+});
+
+test('F1 report: a cold session (deleteCold) whose original stands writes NO destroyed-cold record and is named NOT-DELETED', (t) => {
+  const { home, proj, files, res, deathLog } = stuckRun({ age: 200, deleteCold: true });
+  t.after(() => clean(home, proj));
+  assert.ok(fs.existsSync(files.jsonl), 'the stuck original still stands on disk');
+  const rep = runEstateReport(res);
+  assert.ok(rep.includes('NOT-DELETED sess-stuck'), rep);
+  const log = fs.existsSync(deathLog) ? fs.readFileSync(deathLog, 'utf8') : '';
+  assert.ok(!log.includes('destroyed-cold sess-stuck'), `no destroyed record while the original stands: ${log}`);
+  assert.strictEqual(res.bytesFreed, 0);
+});
+
+test('F1 report: two sessions, one stuck: the other is freed as before and only the stuck one is named', (t) => {
+  const { home, proj, files, res } = stuckRun({ extra: 41 });
+  t.after(() => clean(home, proj));
+  const ok = res.archived.find((a) => a.id === 'sess-ok');
+  assert.ok(ok, JSON.stringify(res.archived.map((a) => a.id)));
+  assert.strictEqual(res.bytesFreed, ok.bytes, 'freed counts only the session whose originals all went');
+  const rep = runEstateReport(res);
+  assert.ok(rep.includes('NOT-DELETED sess-stuck'), rep);
+  assert.ok(!rep.includes('NOT-DELETED sess-ok'), rep);
+  assert.ok(fs.existsSync(files.jsonl), 'the stuck original stands');
+});
+
+test('F1 later run: the next estate-run retries a stuck cold original, deletes it, and only then writes destroyed-cold', (t) => {
+  const first = stuckRun({ age: 200, deleteCold: true });
+  const { home, proj, files, deathLog } = first;
+  t.after(() => clean(home, proj));
+  assert.ok(fs.existsSync(files.jsonl), 'run 1 left the original standing');
+  assert.ok(!fs.existsSync(deathLog) || !fs.readFileSync(deathLog, 'utf8').includes('destroyed-cold sess-stuck'), 'run 1 wrote no destroyed record');
+  const res2 = runEstate({ projectRoot: proj, home, estate: estateCfg({ deleteCold: true }) });
+  assert.strictEqual(res2.ok, true, JSON.stringify(res2));
+  assert.ok(!fs.existsSync(files.jsonl), 'run 2 removed the original');
+  assert.ok(!runEstateReport(res2).includes('NOT-DELETED'), 'run 2 reports no leftover');
+  assert.ok(res2.bytesFreed > 0, 'run 2 counts the freed bytes');
+  const log = fs.readFileSync(deathLog, 'utf8');
+  assert.ok(log.includes('destroyed-cold sess-stuck'), 'the destroyed record is written by the run that destroyed it');
+});
