@@ -2,6 +2,20 @@
 
 All notable changes to CoalWash are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/) (the version lives in `.claude-plugin/plugin.json`).
 
+## [1.22.1] - 2026-12-06
+
+A failed removal is no longer read as a clean one, and an estate report names each session it could not finish
+
+### Changed
+
+- README: the file-copy install names the `git clone` that fetches the files and says how a clone or a copy updates (pull `main`, then copy again). The engine's `scripts/lib/` folder carries 65 `*.test.mjs` files, which the copy also brings; the README now says so.
+
+### Fixed
+
+- A rollback or recovery that could not remove a file it had created reported a clean result while the file still stood, and the next run went ahead. It now reports a partial rollback, keeps the journal, and refuses new runs until a gauge clears the leftover. The case is both the removal and the existence check failing: a failed access check had been read as "not there". — test: `scripts/lib/apply.test.mjs`, `scripts/lib/retier.test.mjs`
+- A bin sweep whose removal of a bin item failed recorded that item as destroyed on the same failed check. It now records destruction only when the file is confirmed gone. — test: `scripts/lib/tailings.test.mjs`
+- The estate report names a session whose original could not be removed as `NOT-DELETED`, leaves that session's bytes out of "freed from the live tree", and writes no destroyed record while an original stands. The next estate-run tries again when the file that stayed is the session's transcript. When only other files of the session stayed, a later run does not try them again: each has a verified archive copy, and each can be removed by hand. — test: `scripts/lib/estate-archive.test.mjs`
+
 ## [1.22.0] - 2026-12-05
 
 A cloned project's config cannot raise the default run tier, and a kept rollback journal is replayed only over files that have not changed

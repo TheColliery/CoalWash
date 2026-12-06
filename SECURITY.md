@@ -27,16 +27,16 @@ A second scan runs on each pull request as an advisory check: `.github/workflows
 
 ## Independent Scanning—NVIDIA SkillSpector
 
-Last scan: CoalWash **v1.19.7** dist (the plugin folder), **2026-11-20 05:00:29 UTC** (the report's `scanned_at`), with [NVIDIA SkillSpector](https://github.com/NVIDIA/skillspector) **v2.13.4**, pinned at commit `5482446`, static stage. Score **100/100 (CRITICAL)**, DO_NOT_INSTALL, **58 issues**. Coverage: **21 of 39 components** fully inspected (53.8%, status partial). Against the previous report (2026-11-19 23:03 UTC, 58 issues): 58 identical by match fingerprint and file, 0 new, 0 gone.
+Last scan: CoalWash **v1.22.0** dist (the plugin folder), **2026-12-05 06:10:26 UTC** (the report's `scanned_at`), with [NVIDIA SkillSpector](https://github.com/NVIDIA/skillspector) **v2.13.4**, pinned at commit `5482446`, static stage. Score **100/100 (CRITICAL)**, DO_NOT_INSTALL, **59 issues**. Coverage: **22 of 40 components** fully inspected (55%, status partial). Against the previous report (`skillspector-20261203T155847Z.json`, 2026-12-03 15:58:47 UTC, 59 issues): 58 identical by match fingerprint and file, 0 new, 0 gone.
 
-- **RA2 ×22** (MEDIUM): a word in a source comment, refusal message or reference document. Text, not logic.
+- **RA2 ×23** (MEDIUM): a word in a source comment, refusal message or reference document. Text, not logic.
 - **RA1 ×10** (HIGH): "self-update". The hook only schedules a check; the agent offers `claude plugin update` and never installs.
 - **TM1 ×7** (HIGH): a deletion word at a line end in a comment or refusal text.
 - **AS1 ×7** (HIGH): a word in a comment or refusal text.
 - **PE3 ×3** (HIGH): a comment naming credential files as examples of what is refused.
 - **EA2 ×3** (MEDIUM): by design. A delete in the adjudicated plan is its own authorization, with snapshot and undo. The warm-tier estate archive deletes an original after copy-verify, with no consent gate.
 - **OH3 ×2** (MEDIUM): a constant or comment naming an input bound, not an output.
-- **TM3 ×2** (MEDIUM): the `world-readable` finding at `scripts/lib/repo-fs.mjs:180` and `mode = 0o666` at `scripts/lib/repo-fs.mjs:188`, the default of `writeOwnTemp`, both carried from the last scan (the second first appeared in 1.19.4). The second is answered REJECTED, no change: every caller passes the mode it passed before the port, and the umask narrows it on POSIX.
+- **TM3 ×2** (MEDIUM): the `world-readable` finding at `scripts/lib/repo-fs.mjs:191` and `mode = 0o666` at `scripts/lib/repo-fs.mjs:199`, the default of `writeOwnTemp`, both carried from the last scan (the second first appeared in 1.19.4). The second is answered REJECTED, no change: every caller passes the mode it passed before the port, and the umask narrows it on POSIX.
 - **BH1 ×1** (MEDIUM): notice that `hooks/hooks.json` registers lifecycle hooks.
 - **AS3 ×1** (MEDIUM): a word in a comment or refusal text.
 
