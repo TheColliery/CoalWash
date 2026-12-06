@@ -2002,3 +2002,132 @@ test('F-1106-1 N2 retier rollback: a metadata read that fails with EACCES counts
     assert.strictEqual(failed, 1, 'a metadata read that is not ENOENT leaves the removal counted as failed');
   } finally { origRm.call(fs, root, { recursive: true, force: true }); }
 });
+
+// ORDER 1144 (F-36U-1): the create loop used to resolve the created FILE itself. A file whose own resolution fails (an ACL that
+// denies DELETE, the lab's DFILE shape) was skipped with nothing counted, so the rollback read clean with the file standing.
+// The folder is resolved and the literal name reattached, as the restore loop does. Each case stubs the file's own resolution to
+// EPERM (emulating the ACL on any OS), and names what must hold afterwards.
+const f36uStub = (t, target, { removal }) => {
+  const realNative = fs.realpathSync.native;
+  t.mock.method(fs.realpathSync, 'native', (p, ...rest) => {
+    if (String(p) === target) { const e = new Error('EPERM: injected resolve denial'); e.code = 'EPERM'; throw e; }
+    return realNative(p, ...rest);
+  });
+  const realRm = fs.rmSync;
+  let rmCalls = 0;
+  t.mock.method(fs, 'rmSync', (p, ...rest) => {
+    if (String(p) !== target) return realRm.call(fs, p, ...rest);
+    rmCalls++;
+    if (removal === 'deny') { const e = new Error('EPERM: injected delete denial'); e.code = 'EPERM'; throw e; }
+    return realRm.call(fs, p, ...rest);
+  });
+  return { rmCalls: () => rmCalls };
+};
+function f36uStore(prefix) {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  const store = path.join(root, 'memory'); fs.mkdirSync(store);
+  const snap = path.join(store, '.tx', 'snap-1'); fs.mkdirSync(snap, { recursive: true });
+  fs.writeFileSync(path.join(snap, 'manifest.json'), '[]');
+  return { root, store, snap };
+}
+
+test('F-36U-1 retier rollback: a created file whose own resolve AND removal both fail is COUNTED while it stands', (t) => {
+  const { root, store, snap } = f36uStore('f36u-deny-');
+  try {
+    const created = path.join(store, 'MEMORY-acl.md'); fs.writeFileSync(created, 'CREATED BY THE RUN');
+    f36uStub(t, created, { removal: 'deny' });
+    const failed = rollbackFromSnapshot(snap, [created], [store]);
+    t.mock.restoreAll();
+    assert.strictEqual(fs.existsSync(created), true, 'the created file really stands');
+    assert.strictEqual(failed, 1, 'a created file that could not be resolved and could not be removed is a failed restore, not a clean rollback');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('F-36U-1 retier rollback: a created file whose own resolve fails is still REMOVED when its folder is contained and the delete works', (t) => {
+  const { root, store, snap } = f36uStore('f36u-remove-');
+  try {
+    const created = path.join(store, 'MEMORY-unresolved.md'); fs.writeFileSync(created, 'CREATED BY THE RUN');
+    const stub = f36uStub(t, created, { removal: 'ok' });
+    const failed = rollbackFromSnapshot(snap, [created], [store]);
+    t.mock.restoreAll();
+    assert.strictEqual(stub.rmCalls(), 1, 'the contained folder lets the removal run on the literal name');
+    assert.strictEqual(fs.existsSync(created), false, 'the created file is removed by the rollback');
+    assert.strictEqual(failed, 0, 'a removal that happened is not a failure');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('F-36U-1 control retier rollback: a created path that is already gone counts nothing', () => {
+  const { root, store, snap } = f36uStore('f36u-gone-');
+  try {
+    const created = path.join(store, 'MEMORY-never-there.md');
+    assert.strictEqual(rollbackFromSnapshot(snap, [created], [store]), 0, 'a path that is not there is not a failed removal');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('F-36U-1 retier rollback: a standing created file OUTSIDE the trusted roots is never removed, and it is COUNTED', (t) => {
+  const { root, store, snap } = f36uStore('f36u-outside-');
+  try {
+    const outsideDir = path.join(root, 'elsewhere'); fs.mkdirSync(outsideDir);
+    const created = path.join(outsideDir, 'stray.md'); fs.writeFileSync(created, 'NOT OURS TO REMOVE');
+    const stub = f36uStub(t, created, { removal: 'ok' });
+    const failed = rollbackFromSnapshot(snap, [created], [store]);
+    t.mock.restoreAll();
+    assert.strictEqual(stub.rmCalls(), 0, 'a containment refusal removes nothing');
+    assert.strictEqual(fs.existsSync(created), true, 'the outside file stands');
+    assert.strictEqual(failed, 1, 'a standing created path the rollback refused is a failure, not a clean rollback');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+// F-36U-1 N2: the metadata read after the failed removal decides, and only ENOENT says gone. The lstat fault is armed after the
+// removal has thrown, so every earlier read of the path runs for real. Killer of the mutant "any lstat error counts as gone".
+const f36uLstatFault = (t, target) => {
+  const realLs = fs.lstatSync;
+  let armed = false;
+  t.mock.method(fs, 'lstatSync', (p, ...rest) => {
+    if (armed && String(p) === target) { const e = new Error('EACCES: injected metadata denial'); e.code = 'EACCES'; throw e; }
+    return realLs.call(fs, p, ...rest);
+  });
+  return { arm: () => { armed = true; } };
+};
+
+test('F-36U-1 N2 retier rollback: an unresolvable created file whose removal AND metadata read both fail with EACCES is COUNTED', (t) => {
+  const { root, store, snap } = f36uStore('f36u-n2-contained-');
+  try {
+    const created = path.join(store, 'MEMORY-n2.md'); fs.writeFileSync(created, 'CREATED BY THE RUN');
+    const realNative = fs.realpathSync.native;
+    t.mock.method(fs.realpathSync, 'native', (p, ...rest) => {
+      if (String(p) === created) { const e = new Error('EPERM: injected resolve denial'); e.code = 'EPERM'; throw e; }
+      return realNative(p, ...rest);
+    });
+    const realRm = fs.rmSync;
+    const fault = f36uLstatFault(t, created);
+    t.mock.method(fs, 'rmSync', (p, ...rest) => {
+      if (String(p) !== created) return realRm.call(fs, p, ...rest);
+      fault.arm();
+      const e = new Error('EPERM: injected delete denial'); e.code = 'EPERM'; throw e;
+    });
+    const failed = rollbackFromSnapshot(snap, [created], [store]);
+    t.mock.restoreAll();
+    assert.strictEqual(fs.existsSync(created), true, 'the created file really stands');
+    assert.strictEqual(failed, 1, 'a metadata read that is not ENOENT leaves the standing file counted as failed');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('F-36U-1 N2 retier rollback: a refused created file outside the roots whose metadata read fails with EACCES is COUNTED', (t) => {
+  const { root, store, snap } = f36uStore('f36u-n2-outside-');
+  try {
+    const outsideDir = path.join(root, 'elsewhere'); fs.mkdirSync(outsideDir);
+    const created = path.join(outsideDir, 'stray-n2.md'); fs.writeFileSync(created, 'NOT OURS TO REMOVE');
+    const fault = f36uLstatFault(t, created);
+    const realRm = fs.rmSync;
+    t.mock.method(fs, 'rmSync', (p, ...rest) => {
+      if (String(p) !== created) return realRm.call(fs, p, ...rest);
+      throw new Error('a refused path must never reach rmSync');
+    });
+    fault.arm();
+    const failed = rollbackFromSnapshot(snap, [created], [store]);
+    t.mock.restoreAll();
+    assert.strictEqual(fs.existsSync(created), true, 'the outside file stands');
+    assert.strictEqual(failed, 1, 'a metadata read that is not ENOENT is not proof the refused file is gone');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
