@@ -2307,7 +2307,11 @@ function recoverDanglingHeld(projectRoot, opts, held) {
       // rewrite added `pinned: true` cannot be rolled back automatically —
       // partial + journal kept, a human resolves; over-refusal is the safe
       // direction on a destroying door.
-      if (fs.existsSync(origPhys) && isPinned(origPhys)) { refusedPinned++; continue; }
+      // X1151 (T-36WB-N1, the second site): "gone" is lstat's ENOENT, never existsSync's false. existsSync answers false on any failed
+      // access, so a pinned file behind an ACL read as absent and was restored over. A target lstat cannot prove absent goes to the pin
+      // probe, which fails closed on a read error.
+      let absentTarget = false; try { fs.lstatSync(origPhys); } catch (e) { absentTarget = !!e && e.code === 'ENOENT'; }
+      if (!absentTarget && isPinned(origPhys)) { refusedPinned++; continue; }
       // The write goes to the literal target `lit`, not to `origPhys`. restoreFile proves the literal folder equals its own
       // resolution, so `lit` and the checked folder are one spelling, or the write is refused. Passing the resolved path back in
       // would follow a link at the file: the rename would land where the link points. Do not change this to origPhys.
@@ -2326,7 +2330,11 @@ function recoverDanglingHeld(projectRoot, opts, held) {
     // removing every create in a dangling txn cannot orphan one.
     for (const step of journal.steps || []) {
       if (step.type === 'create') {
-        if (!fs.existsSync(step.path)) continue; // never written (or already gone) = nothing to undo
+        // X1151 (T-36WB-N1): an existence check answers false on any failed access, so a file that stands behind an ACL read as absent
+        // and was skipped uncounted. Only lstat's ENOENT says the file is gone (nothing to undo). Any other answer means it may stand,
+        // and it goes through the guards below, each of which counts: never a silent skip.
+        let standing = true; try { fs.lstatSync(step.path); } catch (e) { standing = !(e && e.code === 'ENOENT'); }
+        if (!standing) continue; // never written, or already gone: nothing to undo
         const p = physicalOrNull(step.path);
         if (!p || !containedIn(p, trustedRoots) || !containedIn(p, jroots)) { refused++; continue; } // exists but out-of-(trusted∩journal)-root = refuse
         if (inGitDir(p, trustedRoots)) { refusedGit++; continue; } // CWK-162 B9: banking then removing a hook or a config is still a delete of it

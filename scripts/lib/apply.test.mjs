@@ -6593,3 +6593,113 @@ test('F-1106-1 N2 recovery replay: a metadata read that fails with EACCES counts
     assert.ok(r.restoreFailures >= 1);
   } finally { clean(proj); }
 });
+
+// ORDER 1151 (T-36WB-N1): the replay's create loop skipped a created file whenever existsSync answered false, and existsSync
+// answers false on ANY failed access. A file that stands behind such an answer was skipped uncounted, and the replay reported
+// rolled-back and removed the journal. The lstat read decides whether the file may stand; only ENOENT says it is gone.
+// The existence check below is stubbed to answer "not there" for that one path on EVERY call, as the lab's ACL fault does.
+test('X1151 replay: a create step whose file stands while existsSync answers false is COUNTED, never rolled back clean', () => {
+  const { proj, store } = sandbox();
+  try {
+    const created = path.join(store, 'half-created.md');
+    write(created, 'partial');
+    const txDir = txDirFor(proj);
+    const snapDir = path.join(txDir, 'snap-1151a');
+    fs.mkdirSync(snapDir, { recursive: true });
+    fs.writeFileSync(path.join(snapDir, 'manifest.json'), JSON.stringify([]));
+    fs.writeFileSync(path.join(snapDir, 'snap.complete'), '1151');
+    const jp = path.join(txDir, 'journal.json');
+    fs.writeFileSync(jp, JSON.stringify({
+      version: 1, status: 'applying', snapDir, roots: [store],
+      steps: [{ i: 0, type: 'create', path: created, status: 'pending' }],
+    }));
+    fingerprint(txDir);
+    const origRm = fs.rmSync; const origEx = fs.existsSync;
+    fs.rmSync = (p, ...rest) => { if (String(p) === created) { const e = new Error('EPERM: injected delete denial'); e.code = 'EPERM'; throw e; } return origRm.call(fs, p, ...rest); };
+    fs.existsSync = (p) => (String(p) === created ? false : origEx.call(fs, p));
+    let r;
+    try { r = recoverDangling(proj); } finally { fs.rmSync = origRm; fs.existsSync = origEx; }
+    assert.strictEqual(fs.existsSync(created), true, 'the created file really stands');
+    assert.notStrictEqual(r.recovered, 'rolled-back', `a standing created file is never reported rolled back clean (got ${JSON.stringify(r)})`);
+    assert.strictEqual(r.recovered, 'partial', `the standing file is counted, so the replay is partial (got ${JSON.stringify(r)})`);
+    assert.strictEqual(fs.existsSync(jp), true, 'the journal is kept, so the leftover is named');
+  } finally { clean(proj); }
+});
+
+test('X1151 control replay: a create step whose file is genuinely gone is a clean no-op (lstat says ENOENT), journal cleared', () => {
+  const { proj, store } = sandbox();
+  try {
+    const created = path.join(store, 'never-written.md');
+    const txDir = txDirFor(proj);
+    const snapDir = path.join(txDir, 'snap-1151b');
+    fs.mkdirSync(snapDir, { recursive: true });
+    fs.writeFileSync(path.join(snapDir, 'manifest.json'), JSON.stringify([]));
+    fs.writeFileSync(path.join(snapDir, 'snap.complete'), '1151');
+    fs.writeFileSync(path.join(txDir, 'journal.json'), JSON.stringify({
+      version: 1, status: 'applying', snapDir, roots: [store],
+      steps: [{ i: 0, type: 'create', path: created, status: 'pending' }],
+    }));
+    fingerprint(txDir);
+    const r = recoverDangling(proj);
+    assert.strictEqual(r.recovered, 'rolled-back', `a create whose file was never written is nothing to undo (got ${JSON.stringify(r)})`);
+    assert.strictEqual(fs.existsSync(path.join(txDir, 'journal.json')), false, 'the journal is cleared');
+  } finally { clean(proj); }
+});
+
+test('X1151 N2 replay: a create step whose metadata read fails with EACCES while the file stands is COUNTED, not skipped', () => {
+  const { proj, store } = sandbox();
+  try {
+    const created = path.join(store, 'half-created-n2.md');
+    write(created, 'partial');
+    const txDir = txDirFor(proj);
+    const snapDir = path.join(txDir, 'snap-1151c');
+    fs.mkdirSync(snapDir, { recursive: true });
+    fs.writeFileSync(path.join(snapDir, 'manifest.json'), JSON.stringify([]));
+    fs.writeFileSync(path.join(snapDir, 'snap.complete'), '1151');
+    fs.writeFileSync(path.join(txDir, 'journal.json'), JSON.stringify({
+      version: 1, status: 'applying', snapDir, roots: [store],
+      steps: [{ i: 0, type: 'create', path: created, status: 'pending' }],
+    }));
+    fingerprint(txDir);
+    const origRm = fs.rmSync; const origLs = fs.lstatSync;
+    fs.rmSync = (p, ...rest) => { if (String(p) === created) { const e = new Error('EPERM: injected delete denial'); e.code = 'EPERM'; throw e; } return origRm.call(fs, p, ...rest); };
+    // The judging pass reads the path too (replayState, and repoReadOutcome under it), and an EACCES there refuses the replay before the
+    // create loop is reached. So the fault is limited to reads that do NOT come from the judging pass: the create loop's own guard read.
+    fs.lstatSync = (p, ...rest) => {
+      if (String(p) === created && !/\b(replayState|repoReadOutcome)\b/.test(new Error().stack)) { const e = new Error('EACCES: injected metadata denial'); e.code = 'EACCES'; throw e; }
+      return origLs.call(fs, p, ...rest);
+    };
+    let r;
+    try { r = recoverDangling(proj); } finally { fs.rmSync = origRm; fs.lstatSync = origLs; }
+    assert.strictEqual(fs.existsSync(created), true, 'the created file really stands');
+    assert.notStrictEqual(r.recovered, 'rolled-back', `a metadata read that is not ENOENT never reads as gone (got ${JSON.stringify(r)})`);
+    assert.strictEqual(r.recovered, 'partial', `the standing file is counted, so the replay is partial (got ${JSON.stringify(r)})`);
+  } finally { clean(proj); }
+});
+
+// ORDER 1151, the second site of the same class (the restore loop's pin check): `existsSync(origPhys) && isPinned(origPhys)` skipped
+// the pin probe whenever existsSync answered false on a file that stands, so a pinned file was restored over. The pin probe now runs
+// unless lstat says the target is ENOENT; isPinned fails closed on a read error, so a standing file it cannot read is refused.
+test('X1151 pin: a pinned file that stands while existsSync answers false is NOT restored over, and is counted as refused', () => {
+  const { proj, store } = sandbox();
+  try {
+    const f = path.join(store, 'pinned-note.md');
+    const CURRENT = '---\npinned: true\n---\nCURRENT, the user\'s newest instruction';
+    write(f, CURRENT);
+    const txDir = txDirFor(proj);
+    const snapDir = path.join(txDir, 'snap-1151d');
+    fs.mkdirSync(snapDir, { recursive: true });
+    fs.writeFileSync(path.join(snapDir, 'snap.md'), '---\n---\nOLD, the pre-transaction text');
+    fs.writeFileSync(path.join(snapDir, 'manifest.json'), JSON.stringify([{ original: f, snap: 'snap.md' }]));
+    fs.writeFileSync(path.join(snapDir, 'snap.complete'), '1151');
+    fs.writeFileSync(path.join(txDir, 'journal.json'), JSON.stringify({ version: 1, status: 'applying', snapDir, roots: [store], steps: [] }));
+    fingerprint(txDir);
+    const origEx = fs.existsSync;
+    fs.existsSync = (p) => (String(p) === f ? false : origEx.call(fs, p));
+    let r;
+    try { r = recoverDangling(proj); } finally { fs.existsSync = origEx; }
+    assert.strictEqual(fs.readFileSync(f, 'utf8'), CURRENT, 'the pinned file is not overwritten by the snapshot');
+    assert.notStrictEqual(r.recovered, 'rolled-back', `a pinned file that stands is never reported restored clean (got ${JSON.stringify(r)})`);
+    assert.ok(r.refusedPinned >= 1, `a pinned file is counted as refused (got ${JSON.stringify(r)})`);
+  } finally { clean(proj); }
+});
