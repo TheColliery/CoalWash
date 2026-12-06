@@ -1255,7 +1255,11 @@ export function runEstate({ projectRoot = process.cwd(), home = os.homedir(), no
     // F1 (order 1134): a session with an original that stands is not freed; the report names it NOT-DELETED instead.
     const note = (r, id) => {
       budgetBytes += r.bytes;
-      if (r.deleteFailed && r.deleteFailed.length) { res.notDeleted.push({ id, count: r.deleteFailed.length }); return 0; }
+      if (r.deleteFailed && r.deleteFailed.length) {
+        // F-A (order 1140): a later run finds a session by its transcript only, so a retry is promised only when the transcript stands.
+        res.notDeleted.push({ id, count: r.deleteFailed.length, transcriptStuck: r.deleteFailed.includes(`${id}.jsonl`) });
+        return 0;
+      }
       return r.bytes;
     };
     let undecodable = []; // fire 785 (lab 1.19.2 K-E): the repair's does-not-decompress entries, dropped below for a session this run re-archives
@@ -1394,7 +1398,13 @@ export function runEstateReport(res) {
   }
   for (const f of res.failed) lines.push(`  KEPT ${escapeRawControls(String(f.id))}: ${escapeRawControls(String(f.reason))}`);
   // F1 (order 1134): a session whose original could not be removed. Its archive copy is verified and kept; the original stays on disk.
-  for (const n of res.notDeleted || []) lines.push(`  NOT-DELETED ${escapeRawControls(String(n.id))}: ${n.count} original(s) could not be removed and stay beside their archive copies (not counted as freed); the next estate-run tries again`);
+  for (const n of res.notDeleted || []) {
+    // F-A (order 1140): the retry is promised only when the transcript stands, since a later run lists a session by its transcript.
+    const next = n.transcriptStuck
+      ? 'the next estate-run tries again'
+      : 'a later estate-run will not retry them, because the transcript is already gone; each has a verified archive copy and can be removed by hand';
+    lines.push(`  NOT-DELETED ${escapeRawControls(String(n.id))}: ${n.count} original(s) could not be removed and stay beside their archive copies (not counted as freed); ${next}`);
+  }
   // #56: a session whose <sid>/ still held un-enumerated files was archived +
   // its container LEFT in place (never rm -rf'd) — surface the survivors.
   for (const a of res.archived) {

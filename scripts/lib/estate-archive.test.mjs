@@ -1898,6 +1898,7 @@ test('F1 report: a warm session whose original could not be removed is named as 
   assert.ok(fs.existsSync(files.jsonl), 'the stuck original still stands on disk');
   const rep = runEstateReport(res);
   assert.ok(rep.includes('NOT-DELETED sess-stuck: 1 original(s) could not be removed'), rep);
+  assert.ok(rep.includes('the next estate-run tries again'), `the transcript stands, so a retry is promised: ${rep}`);
   assert.strictEqual(res.bytesFreed, 0, 'a session with a stuck original adds nothing to freed');
 });
 
@@ -1922,6 +1923,47 @@ test('F1 report: two sessions, one stuck: the other is freed as before and only 
   assert.ok(rep.includes('NOT-DELETED sess-stuck'), rep);
   assert.ok(!rep.includes('NOT-DELETED sess-ok'), rep);
   assert.ok(fs.existsSync(files.jsonl), 'the stuck original stands');
+});
+
+// F-A (order 1140): the transcript is the one thing a later run lists a session by. A stuck original that is NOT the transcript is
+// left behind when the transcript is removed, so the line must not promise a retry for it; it says so and says it can be removed by hand.
+test('F-A words: a stuck original that is not the transcript is not promised a retry; the line says it stays and can be removed by hand', (t) => {
+  const { home, proj } = sandbox();
+  t.after(() => clean(home, proj));
+  const files = seedSession(home, proj, 'sess-meta', 40);
+  const origRm = fs.rmSync;
+  fs.rmSync = (p, ...rest) => {
+    if (String(p) === files.meta) { const e = new Error('EIO: i/o error'); e.code = 'EIO'; throw e; }
+    return origRm.call(fs, p, ...rest);
+  };
+  let res;
+  try { res = runEstate({ projectRoot: proj, home, estate: estateCfg() }); } finally { fs.rmSync = origRm; }
+  assert.strictEqual(res.ok, true, JSON.stringify(res));
+  assert.strictEqual(fs.existsSync(files.jsonl), false, 'the transcript was removed');
+  assert.ok(fs.existsSync(files.meta), 'the metadata file stands');
+  const rep = runEstateReport(res);
+  assert.ok(rep.includes('NOT-DELETED sess-meta: 1 original(s) could not be removed'), rep);
+  assert.ok(!rep.includes('tries again'), `the line must not promise a retry a later run will not make: ${rep}`);
+  assert.ok(rep.includes('will not retry') && rep.includes('by hand'), rep);
+});
+
+// F-C (order 1140): the run budget counts every archived session's bytes, stuck or not. A stuck session adds 0 to freed, so a
+// budget on freed bytes would let the next session through; this test pins the budget on what the run processed.
+test('F-C budget: a stuck session still counts its bytes against maxBytesPerRun, so the next session is deferred', (t) => {
+  const { home, proj } = sandbox();
+  t.after(() => clean(home, proj));
+  const a = seedSession(home, proj, 'sess-b1', 40);
+  const b = seedSession(home, proj, 'sess-b2', 40);
+  const origRm = fs.rmSync;
+  fs.rmSync = (p, ...rest) => {
+    if (String(p) === a.jsonl || String(p) === b.jsonl) { const e = new Error('EIO: i/o error'); e.code = 'EIO'; throw e; }
+    return origRm.call(fs, p, ...rest);
+  };
+  let res;
+  try { res = runEstate({ projectRoot: proj, home, estate: estateCfg({ runBudget: { maxSessionsPerRun: 100000, maxBytesPerRun: 1 } }) }); } finally { fs.rmSync = origRm; }
+  assert.strictEqual(res.archived.length, 1, 'one unit before the byte budget bites, stuck or not');
+  assert.strictEqual(res.budgetDeferred, 1, 'the second session is deferred');
+  assert.strictEqual(res.budgetReached, true);
 });
 
 test('F1 later run: the next estate-run retries a stuck cold original, deletes it, and only then writes destroyed-cold', (t) => {
