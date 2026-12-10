@@ -4705,7 +4705,7 @@ test('fire 119: every fence of a committing transaction stops a robbed run on th
 });
 
 // The rollback path: step 3 meets an external writer, the rollback starts, and the theft lands at each of its fences.
-test('fire 119: a rollback robbed of its lock stops too, before its next restore, removal or journal record (4 fences)', () => {
+test('fire 119: a rollback robbed of its lock stops too, before its next restore, removal or journal record (3 fences; ORDER 1192: the unreached d is not restored)', () => {
   const fixture = () => {
     const { proj, store } = sandbox();
     const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-f119r-')));
@@ -4718,7 +4718,8 @@ test('fire 119: a rollback robbed of its lock stops too, before its next restore
       { type: 'rewrite', path: a, content: 'alpha\n' }, { type: 'create', path: c, content: 'gamma\n' }, { type: 'rewrite', path: d, content: 'delta\n' },
     ]) };
   };
-  const prefixes = (fx) => [`restoring ${fx.a} (the rollback after: external writer`, `restoring ${fx.d} (the rollback after: external writer`, 'removing the created file(s) (the rollback after: external writer', "the rollback's journal record (the rollback after: external writer"];
+  // ORDER 1192 (CW-157): d is the third step, never written before the abort, so the rollback no longer restores it and passes no fence for it.
+  const prefixes = (fx) => [`restoring ${fx.a} (the rollback after: external writer`, 'removing the created file(s) (the rollback after: external writer', "the rollback's journal record (the rollback after: external writer"];
   const tamper = (fx) => (w) => { if (w === `the journal record of step 2 of 3 (create ${fx.c})`) write(fx.d, 'FOREIGN'); };
   const ctl = fixture();
   const seen = [];
@@ -4726,12 +4727,16 @@ test('fire 119: a rollback robbed of its lock stops too, before its next restore
   __testHooks.onFence = (w) => { tCtl(w); seen.push(w); };
   try {
     const r = apply(ctl.plan, { home: ctl.home });
-    assert.strictEqual(r.rolledBack, true, JSON.stringify(r));
+    // ORDER 1192 (CW-157): d is the in-flight step the external-writer guard refused; it holds the foreign text, which is neither
+    // what the run wrote nor the snapshot, so the rollback leaves it and names it (the old code clobbered that text).
+    assert.strictEqual(r.rolledBack, 'partial', JSON.stringify(r));
+    assert.ok(Array.isArray(r.leftFiles) && r.leftFiles.some((f) => f.path === ctl.d), `d is named as left: ${JSON.stringify(r.leftFiles)}`);
     const tail = seen.slice(seen.indexOf(`the journal record of step 2 of 3 (create ${ctl.c})`) + 1);
-    assert.strictEqual(tail.length, 4, `the rollback passed 4 fences (${JSON.stringify(tail)})`);
+    assert.strictEqual(tail.length, 3, `the rollback passed 3 fences (${JSON.stringify(tail)})`);
     prefixes(ctl).forEach((p, i) => assert.ok(tail[i].startsWith(p), `${tail[i]} starts with ${p}`));
+    assert.strictEqual(fs.readFileSync(ctl.d, 'utf8'), 'FOREIGN', 'the run never wrote d: the rollback leaves the foreign text');
   } finally { __testHooks.onFence = null; clean(ctl.proj, ctl.home); }
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 3; i++) {
     const fx = fixture();
     const t = tamper(fx);
     let shot = null;
@@ -5522,7 +5527,9 @@ test('site 1: an in-run rollback over a hard link at a rewritten file replaces t
     if (!hardlinkCapable()) { t.skip('no hard links on this volume'); return; }
     write(f1, 'f1 original');
     write(f2, 'f2 original');
-    write(other, 'other bytes');
+    // ORDER 1192 (CW-157): the link now holds this run's own text ('f1 new'), so the file is still the run's to put back.
+    // A link holding other bytes is another writer's state and is left (see the CW-157 rows).
+    write(other, 'f1 new');
     const origRm = fs.rmSync;
     fs.rmSync = (p, ...rest) => {
       if (String(p) === f2) {
@@ -5536,7 +5543,7 @@ test('site 1: an in-run rollback over a hard link at a rewritten file replaces t
     let r;
     try { r = apply(planFor(proj, store, [{ type: 'rewrite', path: f1, content: 'f1 new' }, { type: 'delete', path: f2 }]), { home }); } finally { fs.rmSync = origRm; }
     assert.strictEqual(r.ok, false, 'the run fails and rolls back');
-    assert.strictEqual(fs.readFileSync(other, 'utf8'), 'other bytes', 'the other name keeps its bytes');
+    assert.strictEqual(fs.readFileSync(other, 'utf8'), 'f1 new', 'the other name keeps its bytes');
     assert.strictEqual(fs.readFileSync(f1, 'utf8'), 'f1 original', 'the rollback restored f1');
   } finally { clean(proj, home); }
 });
@@ -6107,8 +6114,9 @@ function keptPartial(proj, store, onRestore) {
   const c = path.join(store, 'c.md');
   for (const [p, n] of [[a, 'a'], [b, 'b'], [c, 'c']]) write(p, `${n} original`);
   __testHooks.onFence = (where) => {
-    if (where.startsWith('step 3 of')) throw new Error('injected step failure');
-    for (const [n, p] of [['a', a], ['b', b], ['c', c]]) if (where.startsWith(`restoring ${p} `)) onRestore(n, p);
+    // ORDER 1192 (CW-157): step 3 (c) is in flight and never written, so the rollback never restores c; its hook runs at the step instead.
+    if (where.startsWith('step 3 of')) { onRestore('c', c); throw new Error('injected step failure'); }
+    for (const [n, p] of [['a', a], ['b', b]]) if (where.startsWith(`restoring ${p} `)) onRestore(n, p);
   };
   let r;
   try {
@@ -6259,8 +6267,8 @@ function keptCreate(proj, store, how) {
   write(b, 'b original');
   let left = null;
   __testHooks.onFence = (where) => {
-    if (where.startsWith('step 2 of')) { left = fs.readFileSync(journal); throw new Error('injected step failure'); }
-    if (how === 'kept' && where.startsWith(`restoring ${b} `)) folderAtB('b', b);
+    // ORDER 1192 (CW-157): the rollback restores only what the run wrote, and b's write never landed, so the folder goes in before the step.
+    if (where.startsWith('step 2 of')) { left = fs.readFileSync(journal); if (how === 'kept') folderAtB('b', b); throw new Error('injected step failure'); }
   };
   let r;
   try {
@@ -6783,3 +6791,95 @@ test('T-36W-F1 class: a .git folder whose HEAD cannot be read is still a reposit
     assert.strictEqual(found, true, 'a HEAD that cannot be read is not read as absent: the folder stays a repository marker');
   } finally { clean(proj); }
 });
+
+// ---------------------------------------------------------------------------
+// ORDER 1192, CW-157 (the lab's F-47D-1): an abort's rollback puts back only the files this run wrote and still finds as it left them.
+// A save another writer made meanwhile is kept, the file is left and named with its snapshot, and the journal is kept. Seam: onFence.
+// ---------------------------------------------------------------------------
+const cw157 = (fn) => { const { proj, store } = sandbox(); try { return fn(proj, store); } finally { __testHooks.onFence = null; clean(proj); } };
+const cw157Abort = (proj, store, actions, during) => {
+  __testHooks.onFence = (w) => { if (w.startsWith('the journal record of step 1 of')) { during(); throw new Error('injected abort after step 1'); } };
+  return apply(planFor(proj, store, actions));
+};
+const cw157Left = (r, p) => Array.isArray(r.leftFiles) && r.leftFiles.some((f) => f && f.path === p && typeof f.snapshot === 'string' && typeof f.reason === 'string');
+
+test('ORDER 1192 CW-157 one file: a save made to a rewritten file after its write survives the abort; the file is left and named with its snapshot; the journal is kept', () => cw157((proj, store) => {
+  const a = path.join(store, 'a.md'); write(a, 'a original');
+  const SAVE = 'a REWRITTEN, then USER SAVED THIS LINE';
+  const r = cw157Abort(proj, store, [{ type: 'rewrite', path: a, content: 'a REWRITTEN', expectedOrig: 'a original' }], () => fs.writeFileSync(a, SAVE));
+  assert.notStrictEqual(r.rolledBack, true, JSON.stringify(r));
+  assert.strictEqual(fs.readFileSync(a, 'utf8'), SAVE, 'the save stays');
+  assert.ok(cw157Left(r, a), `the file is named with its snapshot: ${JSON.stringify(r.leftFiles)}`);
+  const kept = JSON.parse(fs.readFileSync(path.join(txDirFor(proj), 'journal.json'), 'utf8'));
+  assert.strictEqual(kept.status, 'rollback-failed', 'the journal is KEPT as a rollback that left a file: its record says so');
+}));
+
+test('ORDER 1192 CW-157 untouched: a file the run never reached is saved by another writer and holds the save after the abort', () => cw157((proj, store) => {
+  const a = path.join(store, 'a.md'); const b = path.join(store, 'b.md');
+  write(a, 'a original'); write(b, 'b original');
+  const SAVE = 'b original + USER SAVED THIS LINE';
+  const r = cw157Abort(proj, store, [{ type: 'rewrite', path: a, content: 'a REWRITTEN', expectedOrig: 'a original' }, { type: 'rewrite', path: b, content: 'b REWRITTEN', expectedOrig: 'b original' }], () => fs.writeFileSync(b, SAVE));
+  assert.strictEqual(fs.readFileSync(b, 'utf8'), SAVE, 'the run never wrote b: it is not touched and holds the save');
+  assert.strictEqual(fs.readFileSync(a, 'utf8'), 'a original', 'the file the run wrote is put back');
+  assert.strictEqual(r.rolledBack, true, JSON.stringify(r));
+}));
+
+test('ORDER 1192 CW-157 deleted by another writer: a rewritten file another writer deletes stays absent and is named', () => cw157((proj, store) => {
+  const a = path.join(store, 'a.md'); const b = path.join(store, 'b.md');
+  write(a, 'a original'); write(b, 'b original');
+  const r = cw157Abort(proj, store, [{ type: 'rewrite', path: a, content: 'a REWRITTEN', expectedOrig: 'a original' }, { type: 'rewrite', path: b, content: 'b REWRITTEN', expectedOrig: 'b original' }], () => fs.rmSync(a));
+  assert.strictEqual(fs.existsSync(a), false, 'the deleted file stays absent');
+  assert.ok(cw157Left(r, a), `named: ${JSON.stringify(r.leftFiles)}`);
+}));
+
+test('ORDER 1192 CW-157 re-created by another writer: a file the run deleted, re-created by another writer, stays and is named', () => cw157((proj, store) => {
+  const a = path.join(store, 'a.md'); write(a, 'a original');
+  const USER = 'USER re-created this file';
+  const r = cw157Abort(proj, store, [{ type: 'delete', path: a, expectedOrig: 'a original' }], () => fs.writeFileSync(a, USER));
+  assert.strictEqual(fs.readFileSync(a, 'utf8'), USER, 'the re-created file is not overwritten by the snapshot');
+  assert.ok(cw157Left(r, a), `named: ${JSON.stringify(r.leftFiles)}`);
+}));
+
+test('ORDER 1192 CW-157 save equal to the old text: nothing to restore, the file holds that text, no error, no name', () => cw157((proj, store) => {
+  const a = path.join(store, 'a.md'); write(a, 'a original');
+  const r = cw157Abort(proj, store, [{ type: 'rewrite', path: a, content: 'a REWRITTEN', expectedOrig: 'a original' }], () => fs.writeFileSync(a, 'a original'));
+  assert.strictEqual(fs.readFileSync(a, 'utf8'), 'a original');
+  assert.strictEqual(r.rolledBack, true, JSON.stringify(r));
+  assert.ok(!Array.isArray(r.leftFiles) || r.leftFiles.length === 0, 'nothing is named');
+}));
+
+test('ORDER 1192 CW-157 unreadable at the rollback: the target is left, named, never taken for this run\'s and never overwritten', () => cw157((proj, store) => {
+  const a = path.join(store, 'a.md'); write(a, 'a original');
+  const origLstat = fs.lstatSync;
+  let r;
+  try {
+    r = cw157Abort(proj, store, [{ type: 'rewrite', path: a, content: 'a REWRITTEN', expectedOrig: 'a original' }], () => {
+      fs.lstatSync = (p, ...rest) => { if (String(p) === a) { const e = new Error('EACCES: injected metadata denial'); e.code = 'EACCES'; throw e; } return origLstat.call(fs, p, ...rest); };
+    });
+  } finally { fs.lstatSync = origLstat; }
+  assert.strictEqual(fs.readFileSync(a, 'utf8'), 'a REWRITTEN', 'the unreadable target is not overwritten by the rollback');
+  assert.ok(cw157Left(r, a), `named: ${JSON.stringify(r.leftFiles)}`);
+  assert.notStrictEqual(r.rolledBack, true, JSON.stringify(r));
+}));
+
+test('ORDER 1192 CW-157 control: an abort with no other writer restores every file, reports rolledBack true and names nothing', () => cw157((proj, store) => {
+  const a = path.join(store, 'a.md'); write(a, 'a original');
+  const r = cw157Abort(proj, store, [{ type: 'rewrite', path: a, content: 'a REWRITTEN', expectedOrig: 'a original' }], () => {});
+  assert.strictEqual(fs.readFileSync(a, 'utf8'), 'a original');
+  assert.strictEqual(r.rolledBack, true, JSON.stringify(r));
+  assert.ok(!Array.isArray(r.leftFiles) || r.leftFiles.length === 0, 'nothing is named');
+}));
+
+test('ORDER 1192 CW-157 twin: after a rollback that left a file, the gauge refuses to replay and names it, and a new run refuses to start', () => cw157((proj, store) => {
+  const a = path.join(store, 'a.md'); write(a, 'a original');
+  const SAVE = 'a REWRITTEN, then USER SAVED THIS LINE';
+  const r = cw157Abort(proj, store, [{ type: 'rewrite', path: a, content: 'a REWRITTEN', expectedOrig: 'a original' }], () => fs.writeFileSync(a, SAVE));
+  __testHooks.onFence = null;
+  assert.ok(cw157Left(r, a), 'premise: the file is left');
+  const rec = nextGauge(proj);
+  assert.notStrictEqual(rec.recovered, 'rolled-back', JSON.stringify(rec));
+  assert.ok(String(rec.error || '').includes(JSON.stringify(a)), `the gauge names the file: ${rec.error}`);
+  const r2 = apply(planFor(proj, store, [{ type: 'rewrite', path: a, content: 'a NEW RUN', expectedOrig: SAVE }]));
+  assert.strictEqual(r2.ok, false, `a new run refuses to start: ${JSON.stringify(r2)}`);
+  assert.strictEqual(fs.readFileSync(a, 'utf8'), SAVE, 'the save is still there');
+}));

@@ -47,6 +47,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import zlib from 'node:zlib';
+import crypto from 'node:crypto';
 import { ccProjectSlug, ccMemoryDir, physicalOrNull, containedIn, physicalForCreate, detectPlatform, UNKNOWN_PLATFORM_FLAG, heldPath } from './class-b.mjs';
 import { tokensEst, postWashSnapshot, restorePostWashSnapshot } from './caliper.mjs';
 import { claudeBaseDir, readRepoFileBounded, repoReadOutcome, MAX_DOC_BYTES, pathExists, repoEntryKind } from './config-load.mjs';
@@ -826,7 +827,29 @@ export function moveVerify({ origIndex, indexNew, overflowText, movedLines }) {
 // through physicalForCreate (deepest-existing-ancestor realpath + tail —
 // symlink-safe). trustedRoots empty => every target refused (fail-closed, the
 // safe direction: a failed rollback beats a write outside the stores).
-export function rollbackFromSnapshot(snapshotDir, createdPaths = [], trustedRoots = []) {
+// ORDER 1192, CW-157: a rollback judges each target before it touches it, by what this run WROTE (its post) and what the snapshot holds.
+// The key of a target is its physical folder plus its literal name, the same key the restore writes to.
+function targetKeyOf(p) { const lit = path.resolve(p); const f = physicalForCreate(path.dirname(lit)); return f && path.join(f, path.basename(lit)); }
+function digestOf(buf) { return crypto.createHash('sha256').update(buf).digest('hex'); }
+// 'absent' | 'link' | 'not-a-file' | the sha256 of a plain file | null when it cannot be read (the apply replay's own reading)
+function targetStateOf(p) {
+  let st;
+  try { st = fs.lstatSync(p); } catch (e) { return e && (e.code === 'ENOENT' || e.code === 'ENOTDIR') ? 'absent' : null; }
+  if (st.isSymbolicLink()) return 'link';
+  if (!st.isFile()) return 'not-a-file';
+  const o = repoReadOutcome(p, null, MAX_DOC_BYTES).buf;
+  return o ? digestOf(o) : null;
+}
+// The post of each target this RE-TIER transaction wrote: its new text's digest, or 'absent' for a delete.
+export function postsOfActions(actions) {
+  const posts = new Map();
+  for (const a of Array.isArray(actions) ? actions : []) {
+    const k = a && typeof a.path === 'string' ? targetKeyOf(a.path) : null;
+    if (k) posts.set(k, a.type === 'delete' ? 'absent' : digestOf(Buffer.from(String(a.content ?? ''), 'utf8')));
+  }
+  return posts;
+}
+export function rollbackFromSnapshot(snapshotDir, createdPaths = [], trustedRoots = [], posts = null, leftOut = null) {
   let manifest;
   // R46-2: bounded and contained to the folder the snapshot sits in, like recoverDangling's twin read (a link out reads as none).
   try { manifest = JSON.parse(readRepoFileBounded(path.join(snapshotDir, 'manifest.json'), path.dirname(snapshotDir), MAX_DOC_BYTES) ?? ''); } catch { return -1; }
@@ -848,11 +871,25 @@ export function rollbackFromSnapshot(snapshotDir, createdPaths = [], trustedRoot
       const lit = path.resolve(m.original);
       const litFolder = physicalForCreate(path.dirname(lit));
       const dstPhys = litFolder && path.join(litFolder, path.basename(lit));
+      // ORDER 1192: a target this run never wrote is not touched, whatever it holds now.
+      if (posts && dstPhys && !posts.has(dstPhys)) continue;
       if (!snapPhys || !srcPhys || !containedIn(srcPhys, [snapPhys]) || !dstPhys || !containedIn(dstPhys, roots)) { failed++; continue; }
       // The write goes to the literal target `lit`, not to `dstPhys`: restoreFile proves the literal folder equals its own
       // resolution, or refuses. Passing the resolved path back in would follow a link at the file. Do not change this to dstPhys.
       // the snapshot is read contained and bounded, then restored the forward path's way (a link at the target is replaced).
       const snapOut = repoReadOutcome(src, snapPhys, MAX_DOC_BYTES);
+      // ORDER 1192, CW-157: put back only what this run wrote and still finds as it left it. A target already holding the snapshot text needs
+      // nothing; any other state, or one that cannot be read, is left as it is, named with its snapshot, and counted.
+      if (posts) {
+        const before = snapOut.buf ? digestOf(snapOut.buf) : null;
+        const now = targetStateOf(lit);
+        if (now !== null && now === before) continue;
+        if (now === null || now !== posts.get(dstPhys)) {
+          if (leftOut) leftOut.push({ path: m.original, reason: now === null ? 'it cannot be read at the rollback' : (now === 'absent' ? 'it was deleted after this run wrote it' : 'it was changed after this run wrote it'), snapshot: src });
+          failed++;
+          continue;
+        }
+      }
       if (!snapOut.buf) { failed++; continue; }
       restoreFile(lit, snapOut.buf, src, roots);
     } catch { failed++; }
@@ -1125,12 +1162,14 @@ export function runRetier({
     } catch (e) {
       const robbedThrow = stolen('the rollback', afterCommit(`the top-anchor survival probe threw (${e.message})`));
       if (robbedThrow) return robbedThrow;
-      const failed = rollbackFromSnapshot(r.snapshotDir, createdPaths, roots);
+      const leftFiles = [];
+      const failed = rollbackFromSnapshot(r.snapshotDir, createdPaths, roots, postsOfActions(actions), leftFiles); // ORDER 1192: the files left as they are
       restorePostWashSnapshot(home, projectRoot, washSnap); // 29fd 696: a rolled-back run records nothing
       rmGz();
       return {
         ok: false,
         rolledBack: failed === 0 ? true : 'partial',
+        ...(leftFiles.length ? { leftFiles } : {}),
         error: `top-anchor survival probe THREW (${e.message}) — run rolled back${failed ? ` (${failed} restore or removal failure(s) — check snapshot ${r.snapshotDir})` : ''}`,
         // grad7 ruling Root D: applyPlan's own per-file refusals (e.g. a
         // bin-stash failure) describe what happened during the now-rolled-
@@ -1145,13 +1184,15 @@ export function runRetier({
       // them, so they pass the H1 containment while a tampered manifest can't.
       const robbedMiss = stolen('the rollback', afterCommit(`the top-anchor survival probe missed ${misses.length} of ${anchors.length} anchor(s)`));
       if (robbedMiss) return { ...robbedMiss, anchorMisses: misses };
-      const failed = rollbackFromSnapshot(r.snapshotDir, createdPaths, roots);
+      const leftFiles = [];
+      const failed = rollbackFromSnapshot(r.snapshotDir, createdPaths, roots, postsOfActions(actions), leftFiles); // ORDER 1192: the files left as they are
       restorePostWashSnapshot(home, projectRoot, washSnap); // 29fd 696: a rolled-back run records nothing
       rmGz();
       return {
         ok: false,
         rolledBack: failed === 0 ? true : 'partial',
         anchorMisses: misses,
+        ...(leftFiles.length ? { leftFiles } : {}),
         error: `top-anchor survival probe FAILED (${misses.length} of ${anchors.length} anchors unresolved) — run rolled back${failed ? ` (${failed} restore or removal failure(s) — check snapshot ${r.snapshotDir})` : ''}`,
         flagged: r.flagged || [], // grad7 ruling Root D — see the sibling throw-path return above
       };

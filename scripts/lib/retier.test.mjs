@@ -2158,3 +2158,114 @@ test('T-36W-F1 class: an archive copy target the run cannot read is never replac
     assert.ok(fs.existsSync(path.join(dir, 'zeta-old.md')), `the topic stays in the live tree (run result ${JSON.stringify({ ok: res.ok, refused: res.refused })})`);
   } finally { fs.lstatSync = origLstat; clean(home, proj); }
 });
+
+// ORDER 1192, CW-157 (RE-TIER's post-commit rollback, the same class): a save made to a rewritten topic after the commit, before the
+// closing probe misses, is kept; the file is left and named with its snapshot. Built on BREAK-3h's genuine-miss fixture.
+test('ORDER 1192 CW-157 RE-TIER: a save made to a rewritten topic after the commit survives a probe-miss rollback; the file is left and named', () => {
+  const { home, proj } = sandbox();
+  const now = Date.now();
+  try {
+    const dir = memDir(home, proj);
+    write(path.join(dir, 'MEMORY.md'), bigIndex());
+    write(path.join(dir, 'alpha-topic.md'), 'ALPHA referenced by the index.\n');
+    let a = '# topicA\n\n';
+    for (let i = 0; i < 20; i++) a += `- [[a${i}]] co-anchor\n- [[a${i}]] again\n`;
+    a += '- [[split anchor]] here\n- [[split anchor]] again\n';
+    write(path.join(dir, 'topic-a.md'), a);
+    let b = '# topicB\n\n';
+    for (let i = 0; i < 20; i++) b += `- [[b${i}]] co-anchor\n- [[b${i}]] again\n`;
+    b += '- [[split anchor]] once\n';
+    write(path.join(dir, 'topic-b.md'), b);
+    const aPath = path.join(dir, 'MEMORY.md'); // the index is rewritten by the demotion; the topics are archived (deleted)
+    let SAVE = null; // the save is appended to the POST-commit text (the split anchor stays absent, so the probe still misses)
+    applyHooks.onFence = (w) => { if (w === 'removing the committed journal') { SAVE = fs.readFileSync(aPath, 'utf8') + '\nUSER SAVED THIS LINE AFTER THE COMMIT\n'; fs.writeFileSync(aPath, SAVE); } };
+    let res;
+    try {
+      res = runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home, { indexEnabled: true }), now });
+    } finally { applyHooks.onFence = null; }
+    assert.strictEqual(res.ok, false, runRetierReport(res));
+    assert.notStrictEqual(res.rolledBack, true, runRetierReport(res));
+    assert.strictEqual(fs.readFileSync(aPath, 'utf8'), SAVE, 'the save made after the commit stays');
+    assert.ok(Array.isArray(res.leftFiles) && res.leftFiles.some((f) => f.path === aPath && typeof f.snapshot === 'string'), `the index is named as left with its snapshot: ${JSON.stringify(res.leftFiles)}`);
+  } finally { clean(home, proj); }
+});
+
+// ORDER 1194, CONTROL (the RE-TIER twin of apply's control rows): a probe MISS with no other writer. Every file this run
+// wrote is still as the run left it, so the rollback puts every one back from its snapshot: rolledBack true, nothing
+// left, and each store file holds its pre-run bytes. Red on the staged ORDER 1192 judge (the posts of RE-TIER's own
+// actions did not match what was written), green once the judge recognises the run's own text.
+test('ORDER 1194 CONTROL RE-TIER: a probe miss with no other writer rolls back every file byte-exact, rolledBack true, nothing left', () => {
+  const { home, proj } = sandbox();
+  const now = Date.now();
+  try {
+    const dir = memDir(home, proj);
+    const memPath = path.join(dir, 'MEMORY.md');
+    const aPath = path.join(dir, 'topic-a.md');
+    const bPath = path.join(dir, 'topic-b.md');
+    write(memPath, bigIndex());
+    write(path.join(dir, 'alpha-topic.md'), 'ALPHA referenced by the index.\n');
+    let a = '# topicA\n\n';
+    for (let i = 0; i < 20; i++) a += `- [[a${i}]] co-anchor\n- [[a${i}]] again\n`;
+    a += '- [[split anchor]] here\n- [[split anchor]] again\n';
+    write(aPath, a);
+    let b = '# topicB\n\n';
+    for (let i = 0; i < 20; i++) b += `- [[b${i}]] co-anchor\n- [[b${i}]] again\n`;
+    b += '- [[split anchor]] once\n';
+    write(bPath, b);
+    const before = new Map([[memPath, fs.readFileSync(memPath, 'utf8')], [aPath, a], [bPath, b]]);
+    const res = runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home, { indexEnabled: true }), now });
+    assert.strictEqual(res.ok, false, runRetierReport(res));
+    assert.strictEqual(res.rolledBack, true, `every file this run wrote is put back: ${runRetierReport(res)}`);
+    assert.ok(!res.leftFiles || res.leftFiles.length === 0, `nothing is left: ${JSON.stringify(res.leftFiles)}`);
+    for (const [p, text] of before) assert.strictEqual(fs.readFileSync(p, 'utf8'), text, `${path.basename(p)} holds its pre-run bytes`);
+  } finally { clean(home, proj); }
+});
+// ORDER 1195, ruling (2): the RE-TIER site of the CW-157 unreadable rule. The store is one this run wrote and still holds RE-TIER's
+// text, but a post-commit read fault (every read-only open of the store after the commit) blinds the rollback's judge, which then
+// cannot prove the bytes are its own. The contract: the store is LEFT as it is, named with its snapshot, the result is not
+// rolledBack true, and nothing is written over it. The topics this run archived read as absent and are put back from the snapshot.
+test('ORDER 1195 RE-TIER unreadable rule: a store the run wrote and cannot be read at the rollback is left, named with its snapshot; not rolledBack true; nothing written over it', () => {
+  const { home, proj } = sandbox();
+  const now = Date.now();
+  const realRm = fs.rmSync;
+  const realOpen = fs.openSync;
+  let committed = false;
+  let POST = null;
+  try {
+    const dir = memDir(home, proj);
+    const memPath = path.join(dir, 'MEMORY.md');
+    const aPath = path.join(dir, 'topic-a.md');
+    const bPath = path.join(dir, 'topic-b.md');
+    write(memPath, bigIndex());
+    write(path.join(dir, 'alpha-topic.md'), 'ALPHA referenced by the index.\n');
+    let a = '# topicA\n\n';
+    for (let i = 0; i < 20; i++) a += '- [[a' + i + ']] co-anchor\n- [[a' + i + ']] again\n';
+    a += '- [[split anchor]] here\n- [[split anchor]] again\n';
+    write(aPath, a);
+    let b = '# topicB\n\n';
+    for (let i = 0; i < 20; i++) b += '- [[b' + i + ']] co-anchor\n- [[b' + i + ']] again\n';
+    b += '- [[split anchor]] once\n';
+    write(bPath, b);
+    const before = new Map([[aPath, a], [bPath, b]]);
+    // the fence fires before the committed journal is removed, so the store is still readable here: POST is what the run left.
+    applyHooks.onFence = (w) => { if (w === 'removing the committed journal') POST = fs.readFileSync(memPath, 'utf8'); };
+    fs.rmSync = (p, ...rest) => { if (String(p).endsWith('journal.json')) committed = true; return realRm(p, ...rest); };
+    fs.openSync = (p, flags, ...rest) => {
+      const writeBits = fs.constants.O_WRONLY | fs.constants.O_RDWR;
+      const readOnly = flags === undefined || flags === 'r' || flags === 'rs' || (typeof flags === 'number' && (flags & writeBits) === 0);
+      if (committed && String(p).startsWith(dir) && readOnly) { const e = new Error('ENOENT: injected post-commit read fault'); e.code = 'ENOENT'; throw e; }
+      return realOpen(p, flags, ...rest);
+    };
+    let res;
+    try {
+      res = runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home, { indexEnabled: true }), now });
+    } finally { applyHooks.onFence = null; fs.rmSync = realRm; fs.openSync = realOpen; }
+    assert.ok(POST !== null, 'setup sanity: the run reached its commit, and the store was read as the run left it');
+    assert.strictEqual(res.ok, false, runRetierReport(res));
+    assert.notStrictEqual(res.rolledBack, true, 'an unreadable store is left, so the run is not a clean rollback: ' + runRetierReport(res));
+    const left = (res.leftFiles || []).find((f) => path.basename(f.path).toLowerCase() === 'memory.md');
+    assert.ok(left && typeof left.snapshot === 'string' && left.snapshot.length > 0, 'the store is named as left, with its snapshot path: ' + JSON.stringify(res.leftFiles));
+    assert.strictEqual(fs.readFileSync(memPath, 'utf8'), POST, 'nothing is written over the left store: it holds the bytes the run left');
+    for (const [p, text] of before) assert.strictEqual(fs.readFileSync(p, 'utf8'), text, path.basename(p) + ' is put back from its snapshot');
+  } finally { applyHooks.onFence = null; fs.rmSync = realRm; fs.openSync = realOpen; clean(home, proj); }
+});

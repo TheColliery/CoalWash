@@ -183,15 +183,26 @@ test('control (d): a RE-TIER run rolled back after its commit records nothing, a
   const realOpen = fs.openSync;
   let committed = false;
   fs.rmSync = (p, ...rest) => { if (String(p).endsWith('journal.json')) committed = true; return realRm(p, ...rest); };
-  fs.openSync = (p, flags, ...rest) => {
-    // a read-only open: a string flag 'r'/'rs', or a numeric flag with no write bit (repo-fs opens with O_RDONLY | O_NOFOLLOW)
-    const writeBits = fs.constants.O_WRONLY | fs.constants.O_RDWR;
-    const readOnly = flags === undefined || flags === 'r' || flags === 'rs' || (typeof flags === 'number' && (flags & writeBits) === 0);
-    if (committed && String(p).startsWith(storeDir) && readOnly) {
-      const e = new Error('ENOENT: injected post-commit loss of the store index'); e.code = 'ENOENT'; throw e;
-    }
-    return realOpen(p, flags, ...rest);
-  };
+  // ORDER 1195 (ruling (c)): the fault is narrowed to the PROBE's reads, the reads collectStores makes for the post-pass
+    // top-anchor probe (retier.mjs, collectStores and its addStore closure). Before, it also failed every read-only open of the
+    // store, which blinded the rollback's own judge too: an unreadable store is left under CW-157, so this test's subject (the
+    // probe miss, and what the gauge records after it) was not what decided the outcome. The rollback's reads are the real ones.
+    const probeReadFrame = () => {
+      const limit = Error.stackTraceLimit;
+      Error.stackTraceLimit = 60;
+      const stack = new Error().stack || '';
+      Error.stackTraceLimit = limit;
+      return /\b(collectStores|addStore)\b/.test(stack);
+    };
+    fs.openSync = (p, flags, ...rest) => {
+      // a read-only open: a string flag 'r'/'rs', or a numeric flag with no write bit (repo-fs opens with O_RDONLY | O_NOFOLLOW)
+      const writeBits = fs.constants.O_WRONLY | fs.constants.O_RDWR;
+      const readOnly = flags === undefined || flags === 'r' || flags === 'rs' || (typeof flags === 'number' && (flags & writeBits) === 0);
+      if (committed && String(p).startsWith(storeDir) && readOnly && probeReadFrame()) {
+        const e = new Error('ENOENT: injected post-commit loss of the store index'); e.code = 'ENOENT'; throw e;
+      }
+      return realOpen(p, flags, ...rest);
+    };
   let res;
   try {
     res = runRetier({ projectRoot: c.proj, home: c.home, retier: RT_R, estate: rtEstate(c.home), now: Date.now() });

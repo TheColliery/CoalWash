@@ -1676,6 +1676,9 @@ export function applyPlan(plan, opts = {}) {
 
       // ---- execute ----
       const createdPaths = [];
+      // ORDER 1192, CW-157: the steps this run WROTE (done, or in flight when the run stopped). The rollback touches only these.
+      const attemptedSteps = new Set();
+      let leftFiles = []; // ORDER 1192: the targets the rollback left as they are, each named with its snapshot
       // Returns the count of snapshot restores that FAILED — a non-zero count
       // means the rollback was PARTIAL (some originals could not be restored),
       // which the caller must surface honestly instead of claiming "wholesale".
@@ -1685,15 +1688,31 @@ export function applyPlan(plan, opts = {}) {
         let tried = 0;
         // fire 119: a rollback that finds its lock stolen stops too; past the first restore the refusal says how far it got.
         const midway = () => (tried ? `the rollback had tried ${tried} of ${manifest.length} restore(s) from ${snapDir} when it stopped; the journal on disk is this run's unless another run has since written its own over it` : null);
+        const stepOfTarget = new Map(journal.steps.filter((s) => s.type !== 'create').map((s) => [s.path, s])); // ORDER 1192: a row's step
+        leftFiles = [];
         for (const m of manifest) {
+          // ORDER 1192, CW-157: a target this run never wrote is not touched, whatever it holds now.
+          const step = stepOfTarget.get(m.original);
+          if (!step || !attemptedSteps.has(step.i)) continue;
+          const snapPath = path.join(snapDir, m.snap);
+          // ORDER 1192: put back only what this run wrote and still finds as it left it (the step's post). A target already holding
+          // the snapshot text needs nothing. Anything else, or a target that cannot be read, is left as it is, named, and counted.
+          const now = replayState(m.original, step.type);
+          const copyNow = repoReadOutcome(snapPath, txDir, MAX_DOC_BYTES).buf;
+          if (now !== null && copyNow && now === digest(copyNow)) continue;
+          if (now === null || now !== step.post) {
+            leftFiles.push({ path: m.original, reason: now === null ? 'it cannot be read at the rollback' : (now === 'absent' ? 'it was deleted after this run wrote it' : 'it was changed after this run wrote it'), snapshot: snapPath });
+            failed++;
+            continue;
+          }
           fence(`restoring ${m.original} (the rollback after: ${cause})`, midway());
           tried++;
           // R46-2: the copy is read contained to the tx dir and bounded, like verifySnapshot's read of the same file a moment
           // earlier (so a legitimate run's copy always fits); a copy swapped for a link out is one failed restore, never copied.
           try {
-            const o = repoReadOutcome(path.join(snapDir, m.snap), txDir, MAX_DOC_BYTES);
+            const o = repoReadOutcome(snapPath, txDir, MAX_DOC_BYTES);
             if (!o.buf) { failed++; continue; }
-            restoreFile(m.original, o.buf, path.join(snapDir, m.snap), trustedRoots); // replaces a link at the target, never writes through it
+            restoreFile(m.original, o.buf, snapPath, trustedRoots); // replaces a link at the target, never writes through it
           } catch { failed++; /* keep restoring the rest */ }
         }
         // A created file the rollback CANNOT remove LINGERS in the store = a mixed
@@ -1729,6 +1748,7 @@ export function applyPlan(plan, opts = {}) {
 
       try {
         for (const step of journal.steps) {
+          attemptedSteps.add(step.i); // ORDER 1192: a step in flight counts as this run's, as the rollback judges it
           const a = ordered[step.i];
           // ---- external-writer guard (ports the WHS KB946676 stale-commit /
           // dedup-co-writer class + the owner's live cloud-sync hazard):
@@ -1774,7 +1794,9 @@ export function applyPlan(plan, opts = {}) {
       } catch (e) {
         if (e && e.robbed) throw e; // a robbed run never rolls back (the fence's comment says why)
         const failed = rollback(e.message);
-        const res = failed ? { ok: false, rolledBack: 'partial', restoreFailures: failed, error: `apply failed AND rollback left ${failed} item(s) in a mixed state (an original that could not be restored, a created file that could not be removed, or a stranded tmp) — memory may be mixed; snapshot kept at ${snapDir}: ${e.message}` }
+        // ORDER 1192: the files the rollback left as they are, named with their snapshot; a result that names any is never rolledBack: true.
+        const leftNote = leftFiles.length ? ` Left as they are, each with its snapshot: ${leftFiles.map((f) => `${JSON.stringify(f.path)} (${f.reason}; snapshot ${JSON.stringify(f.snapshot)})`).join('; ')}.` : '';
+        const res = failed ? { ok: false, rolledBack: 'partial', restoreFailures: failed, ...(leftFiles.length ? { leftFiles } : {}), error: `apply failed AND rollback left ${failed} item(s) in a mixed state (an original that could not be restored, a created file that could not be removed, or a stranded tmp) — memory may be mixed; snapshot kept at ${snapDir}: ${e.message}${leftNote}` }
           : { ok: false, rolledBack: true, error: `apply failed at a step — snapshot restored: ${e.message}` };
         return journalUnrecorded ? { ...res, journalUnrecorded, error: withSentence(res.error, journalUnrecorded) } : res;
       }
