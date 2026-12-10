@@ -67,12 +67,13 @@ function nowStamp() {
 
 // Pure CPU burner, spawned via `node -e` — no extra file on disk, no
 // scripts/lib/ litter (the exact class CWK-012 site 4 already fixed once).
-const BURNER_SRC = "let x=0;const end=Date.now()+3600000;while(Date.now()<end){for(let i=0;i<5000000;i++)x+=Math.sqrt(i)%7;}";
+// CW-153: it ends by itself after lifeMs, so a batch that is killed leaves no burner for good. A fixed hour stood here, shorter than the runs may now take.
+const burnerSrc = (lifeMs) => `let x=0;const end=Date.now()+${lifeMs};while(Date.now()<end){for(let i=0;i<5000000;i++)x+=Math.sqrt(i)%7;}`;
 
-function startContention(k) {
+function startContention(k, lifeMs) {
   const children = [];
   for (let i = 0; i < k; i++) {
-    const child = spawn(process.execPath, ['-e', BURNER_SRC], { stdio: 'ignore' });
+    const child = spawn(process.execPath, ['-e', burnerSrc(lifeMs)], { stdio: 'ignore' });
     child.on('error', () => { /* best-effort — a burner failing to spawn does not abort the batch */ });
     children.push(child);
   }
@@ -166,7 +167,8 @@ async function main() {
   let burners = [];
   if (args.contention > 0) {
     console.log(`[batch] starting ${args.contention}-way CPU contention (background, reaped at the end)`);
-    burners = startContention(args.contention);
+    // every run at its full deadline, and one deadline more for the time between the runs
+    burners = startContention(args.contention, (args.runs + 1) * SUITE_RUN_DEADLINE_MS);
   }
 
   const results = [];

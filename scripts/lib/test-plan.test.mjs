@@ -103,8 +103,8 @@ test('the per-test bound and the file clock each clear the slower of the two dec
 
 // CW-153 (order 1176): the whole-run deadline is chosen by where the run is. Every test below hands runDeadlineMs its env: the suite itself runs on CI
 // with GITHUB_ACTIONS=true, so a test that read the ambient env would test one branch there and the other one here.
-const OLD_MARGIN = 1.8; // the margin RUN_TIMEOUT_MS always had over its own basis (600 s over 333 s)
-const MAX_HOLD_MS = 45 * 60000; // a stuck run never holds a local commit longer than this
+const OLD_MARGIN = 1.8; // the least margin a whole-run deadline keeps over its own basis, the one it was first set with (CWK-154)
+const MAX_HOLD_MS = 45 * 60000; // the kill of a stuck run is never sent later than this, on CI or off it
 
 // The run of 2026-12-10 09:04 was killed at 600 s with one of 83 files left: under this bound it ends by itself.
 test('off CI the whole-run deadline clears the projected loaded run by the old 1.8x margin (CW-153)', () => {
@@ -127,6 +127,14 @@ test('a hang still dies: for every shape of GITHUB_ACTIONS the whole-run deadlin
   }
 });
 
+// CW-153, INSPECT 1177 H1: the CI value used to rest on a run of this box. CI's macOS Node 22 leg cut a healthy run at 601 s (job 148901168353, 439ea4f).
+test('on CI the whole-run deadline clears the run CI cut by at least 1.8x, and one file hung to its own clock on top of that run still ends by itself (CW-153)', () => {
+  const ci = plan.runDeadlineMs({ GITHUB_ACTIONS: 'true' });
+  assert.ok(Number.isInteger(plan.CI_RUN_MIN_MS) && plan.CI_RUN_MIN_MS >= 601000, 'the CI basis is declared; a measured lower bound only rises');
+  assert.ok(ci >= OLD_MARGIN * plan.CI_RUN_MIN_MS, `${ci} ms must be at least ${OLD_MARGIN}x the CI basis ${plan.CI_RUN_MIN_MS} ms`);
+  assert.ok(ci > plan.CI_RUN_MIN_MS + FILE_CLOCK_MS, `${ci} ms must be above the CI basis plus one whole file clock`);
+});
+
 test('on CI the whole-run deadline is RUN_TIMEOUT_MS and leaves the gate job at least 3 minutes of the timeout-minutes ci.yml gives it', () => {
   const yml = fs.readFileSync(path.join(ROOM, '.github', 'workflows', 'ci.yml'), 'utf8').replace(/\r\n/g, '\n');
   const gate = /\n  gate:\n((?:(?: {4}.*| *)\n)+)/.exec(yml);
@@ -143,6 +151,8 @@ test('the suite runner and batch.mjs both take the whole-run deadline from runDe
     assert.match(src, call, `${file} derives its deadline from runDeadlineMs`);
     assert.doesNotMatch(src, /RUN_TIMEOUT_MS/, `${file} names no whole-run constant`);
   }
+  const margin = /^const SUITE_DEADLINE_MARGIN = ([\d.]+);/m.exec(fs.readFileSync(path.join(ROOM, 'scripts', 'batch.mjs'), 'utf8'));
+  assert.ok(margin && Number(margin[1]) > 1, 'batch.mjs waits longer than the suite allows itself, so the suite ends itself first');
 });
 
 test('the room numbers are finite and nest (test < file < run, on CI and off it), and every roster file runs under the wave runner (no direct run, 09b)', () => {

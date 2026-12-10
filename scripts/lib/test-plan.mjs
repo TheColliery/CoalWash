@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 // BASIS, measured on this box, Node 24.19, 2026-10-09, 48 files through runWaves (scratchpad/09a/measure-waves.out; re-derive: that script, or the wave
-// events of a run): the slowest file 78.3 s (apply.test.mjs) with up to three files running on a box already 73.6% busy; the whole run 333 s wall.
+// events of a run): the slowest file 78.3 s (apply.test.mjs) with up to three files running on a box already 73.6% busy; the whole run 333 s wall (it sizes no clock since 2026-12-10).
 export const HEAP_MB = 2048; // dispatch-transport.md ninth amendment: every test child runs under a heap cap of 2048 MB or lower (the cap rides NODE_OPTIONS, so a test's own spawns inherit it)
 export const SLOWEST_FILE_MS = 78300; // the BASIS above: apply.test.mjs under load, 2026-10-09 (re-measured 2026-10-14 alone, Node 24: 45.8-73.6 s, n=4)
 // The CI basis (L54-1, 15b fire 56): CI's `gate (windows-latest · node 22)` cut apply.test.mjs at 120,006 ms on 78f24f2 (check-run 115828019366,
@@ -23,7 +23,14 @@ export const CI_SLOWEST_FILE_MIN_MS = 120006;
 // box's figure 3x but only the CI lower bound 2x (L54-1). The slowest single test is 20-39 s (apply.test.mjs's 8,000-name git fixture, 2026-10-14).
 export const TEST_TIMEOUT_MS = 365000;
 export const FILE_CLOCK_MS = 420000; // per FILE wall clock: 3.5x the larger basis, above the per-test bound; it ends a hang before the first test, which --test-timeout never reaches
-export const RUN_TIMEOUT_MS = 600000; // the whole run ON CI, unchanged from CWK-154 (2): 1.8x the measured wave run (333 s), above the file clock so one hung file is ended by its own clock first, and inside the gate job's 15-minute timeout-minutes in ci.yml
+// The whole run ON CI (CW-153). BASIS, GitHub's own record, read 2026-12-10: `gate (macos-latest · node 22)` on 439ea4f (job 148901168353) was killed at the
+// old 600 s deadline with 80 of 83 files done, after a 601 s suite step, and the Windows and Ubuntu legs of that commit passed. So 601 s is a LOWER bound: that
+// run needed more. Over the last 60 completed runs (2026-11-18 to 2026-12-10) the suite step's median on Node 22 is 420 s on macOS, 388 s on Windows and
+// 243 s on Ubuntu, and no Node 24 or 26 leg took more than 365 s.
+export const CI_RUN_MIN_MS = 601000;
+// 19 minutes: 1.9x that lower bound, and above it plus one whole file clock (1,021 s), so one hung file on the slowest leg is ended by its own clock and the
+// rest of the roster still runs. It stays inside the gate job's 25-minute timeout-minutes in ci.yml.
+export const RUN_TIMEOUT_MS = 1140000;
 // The whole run OFF CI (CW-153). The deadline counts plain wall time, and on a box other programs load that time grows past 600 s with nothing hung, so a
 // local commit or push could not pass its gate. BASIS, this box, Node 24, 2026-12-10, 83 files (re-derive: scratchpad/46d4/size.mjs, over that day's outputs):
 // - a quiet box (3 to 5 agent seats): five whole runs took 219 to 402 s, some with the commit or push gate's other steps around them;
@@ -32,12 +39,13 @@ export const RUN_TIMEOUT_MS = 600000; // the whole run ON CI, unchanged from CWK
 //   a time (file time over wall time 1.10 and 1.07, against 2.27 to 4.14 on the quiet box), and the same files were 1.2 to 1.4 times slower.
 // LOADED_RUN_MS is a PROJECTION, never a measured whole run: those two half-done runs, each at its own rate over the whole roster, need 1,182 to 1,369 s.
 export const LOADED_RUN_MS = 1369000; // the largest of the six projections
-// 1.84x the largest projection (the margin above is 1.8x) and six whole file clocks. The clock does not stop while a WAIT holds the next file: a file is
-// always running then, and it may be the one that hangs. THE PRICE: a single hung file still ends at FILE_CLOCK_MS, but the longest a stuck run can hold a
-// local commit is 42 minutes, not 10.
+// 1.84x the largest projection and six whole file clocks; nothing is claimed for a box past 12 seats. The clock does not stop while a WAIT holds the next
+// file: a file is always running then, and it may be the one that hangs. THE PRICE: a single hung file still ends at FILE_CLOCK_MS, but the kill of a stuck
+// run is sent at 42 minutes, not at 10. If that kill does not reach the child, the runner waits up to 6 minutes more for it to close; a child that lives on
+// after that still holds this process open, and no clock here ends it.
 export const LOCAL_RUN_TIMEOUT_MS = 2520000;
-// GitHub Actions sets GITHUB_ACTIONS to the string true in every step. Any other value is a local run: the longer clock there never outlives a CI job unseen,
-// because the job's own timeout-minutes ends it.
+// GitHub Actions sets GITHUB_ACTIONS to the string true in every step. Any other value gets the local clock. That covers another CI service too, which has a
+// job clock of its own or none: 42 minutes is a finite clock there as well.
 export function runDeadlineMs(env = process.env) {
   return env.GITHUB_ACTIONS === 'true' ? RUN_TIMEOUT_MS : LOCAL_RUN_TIMEOUT_MS;
 }
