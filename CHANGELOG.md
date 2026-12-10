@@ -2,7 +2,7 @@
 
 All notable changes to CoalWash are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/) (the version lives in `.claude-plugin/plugin.json`).
 
-## [1.22.2] - 2026-12-10
+## [1.22.2] - 2026-12-11
 
 A create is refused unless the run can prove that nothing is at the path
 
@@ -12,7 +12,7 @@ A create is refused unless the run can prove that nothing is at the path
 
 ### Changed
 
-- When permissions keep git from reading a project's `.git` folder, a wash, a keep record and the replay of an interrupted run now refuse, and the message says CoalWash cannot tell whether git tracks the files. Before, that folder read as no repository and each went ahead. A `.git` folder that lacks `HEAD`, `objects` or `refs` still reads as no repository. — test: `scripts/lib/apply.test.mjs`
+- When permissions keep git from reading a project's `.git` folder, a wash, a keep record and the replay of an interrupted run now refuse, unless the project sits inside another repository that git can read. The message says CoalWash cannot tell whether git tracks the files. Before, that folder read as no repository and each went ahead. A `.git` folder that lacks `HEAD`, `objects` or `refs` still reads as no repository. — test: `scripts/lib/apply.test.mjs`
 - **Contributor-facing:** the test suite's whole-run limit is 42 minutes off CI and 19 minutes on CI, up from 10 on both. It counts wall time, so it had cut runs that were still making progress: some on a loaded machine, and one macOS run on CI. The CI gate job's limit is 25 minutes, up from 15.
 
 ### Fixed
