@@ -2,6 +2,24 @@
 
 All notable changes to CoalWash are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/) (the version lives in `.claude-plugin/plugin.json`).
 
+## [Unreleased]
+
+A create is refused unless the run can prove that nothing is at the path
+
+### Security
+
+- A wash that creates a file could replace a file that was already there, when account permissions hid that a file was there: the existence check answered "not there", the run reported success, and the old text was in no snapshot. Measured on Windows. A create now needs proof that nothing is at the path; without it the run refuses and says so. Affected: v0.1.0-beta.1 through v1.22.1. — test: `scripts/lib/apply.test.mjs`
+
+### Changed
+
+- When a project has a `.git` folder that the account cannot look inside, a wash, a keep record and the replay of an interrupted run now refuse, and the message says CoalWash cannot tell whether git tracks the files. Before, that folder read as no repository and each went ahead. A `.git` folder that lacks `HEAD`, `objects` or `refs` still reads as no repository. — test: `scripts/lib/apply.test.mjs`
+- **Contributor-facing:** the test suite's whole-run limit is 42 minutes off CI and 19 minutes on CI, up from 10 on both. It counts wall time, so it had cut runs that were still making progress: some on a loaded machine, and one macOS run on CI. The CI gate job's limit is 25 minutes, up from 15.
+
+### Fixed
+
+- RE-TIER keeps a topic live and names it in its report when it cannot prove that the name of the topic's archive copy is free. Before, the copy was written over whatever stood there. — test: `scripts/lib/retier.test.mjs`
+- The write guard never snapshots over an entry it cannot read. Its search for a free snapshot name now stops after 64 names; past that the edit goes ahead with no snapshot and no message. — test: `scripts/lib/writeguard-slot.test.mjs`
+
 ## [1.22.1] - 2026-12-06
 
 A failed removal is no longer read as a clean one, and an estate report names each session it could not finish
