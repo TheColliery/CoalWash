@@ -63,7 +63,7 @@ import { checkFidelity, inventoryDropKeys, readFrontmatter, frontmatterBlockPars
 // findProjectRoot: the room's ONE trusted-anchor idiom (cli.mjs/recoverDangling
 // derive projectRoot from cwd through it, never from untrusted plan/journal data).
 import { claudeBaseDir, projectRootFor, touchesClaudeBase, canonicalOrNull, volumeCaseFolds, readRepoFileBounded, repoReadOutcome, REPO_READ_FLAGS, MAX_CONFIG_BYTES, MAX_DOC_BYTES } from './config-load.mjs';
-import { ownSandboxDir, openPlainFile, ensureCatchAllIgnore, fileModeOr600 } from './repo-fs.mjs';
+import { ownSandboxDir, openPlainFile, ensureCatchAllIgnore, fileModeOr600, provablyAbsent } from './repo-fs.mjs'; // T-36W-F1: the one absence proof, shared with writeguard and retier
 // #57(d): the ONE cloud-placeholder read-poison sniff, shared with the estate
 // WARM path (one helper, called at both trust points — not a second copy). A
 // pure read-only metadata stat; apply keeps its OWN physicalOrNull/containedIn
@@ -172,7 +172,9 @@ const GIT_TRACKED_MAX_PATHS = 20000; // more tracked paths than this under one t
 // allocated before its first 64 characters were looked at, and what the path held at the read was never what the lstat had judged.
 const GIT_MARKER_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0); // O_NONBLOCK: a FIFO named `.git` cannot hang the open
 const GIT_MARKER_READ_BYTES = 64; // `gitdir:` and the start of a path: all the check looks at
-function hasGitDirParts(p) { return ['HEAD', 'objects', 'refs'].every((n) => fs.existsSync(path.join(p, n))); }
+// T-36W-F1 (class, second write site): a git-dir marker is absent only on ENOENT/ENOTDIR (provablyAbsent). existsSync read a marker behind an
+// ACL as missing, so git was not asked about tracked files; any other read error now counts as present (fail closed), and git is asked.
+function hasGitDirParts(p) { return ['HEAD', 'objects', 'refs'].every((n) => !provablyAbsent(path.join(p, n))); }
 function isGitMarker(p) {
   let fd;
   try { fd = fs.openSync(p, GIT_MARKER_FLAGS); } catch (e) {
@@ -1185,7 +1187,8 @@ export function applyPlan(plan, opts = {}) {
     for (const a of actions) {
       let phys;
       if (a.type === 'create') {
-        if (fs.existsSync(a.path)) return { ok: false, error: `create target already exists: ${a.path}` };
+        // T-36W-F1: refuse unless lstat proves the target absent. A standing file that an ACL hides must not be replaced by the rename.
+        if (!provablyAbsent(a.path)) return { ok: false, error: fs.existsSync(a.path) ? `create target already exists: ${a.path}` : `create target not provably absent (lstat did not answer ENOENT; nothing written): ${a.path}` };
         const parent = physicalOrNull(path.dirname(a.path));
         if (!parent || !containedIn(parent, physRoots)) return { ok: false, error: `containment: ${a.path} escapes declared roots (fail-closed)` };
         phys = path.join(parent, path.basename(a.path));
@@ -1744,8 +1747,8 @@ export function applyPlan(plan, opts = {}) {
             if (!cur || Buffer.compare(cur, a.baseBuf) !== 0) {
               throw new Error(`external writer detected: ${a.phys} changed after the plan was gated — aborting the transaction`);
             }
-          } else if (fs.existsSync(a.phys)) {
-            // create target appeared mid-txn: same foreign-writer class.
+          } else if (!provablyAbsent(a.phys)) {
+            // create target appeared mid-txn (or cannot be proven absent, T-36W-F1): same foreign-writer class.
             throw new Error(`external writer detected: create target ${a.phys} appeared mid-transaction`);
           }
           const stepLabel = `step ${step.i + 1} of ${journal.steps.length} (${a.type} ${a.phys})`;

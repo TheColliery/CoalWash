@@ -6703,3 +6703,83 @@ test('X1151 pin: a pinned file that stands while existsSync answers false is NOT
     assert.ok(r.refusedPinned >= 1, `a pinned file is counted as refused (got ${JSON.stringify(r)})`);
   } finally { clean(proj); }
 });
+
+// ORDER 1158, T-36W-F1 (HIGH): a create replaces its target with a rename, so it must prove the target absent. existsSync answers
+// false on any failed access; only lstat's ENOENT (or ENOTDIR) proves absence. The stubs below fail lstat only when the caller is
+// provablyAbsent (the stack filter), so the write path's own metadata reads are untouched. Each stub is restored in finally.
+function f36wStubLstat(predicate, code) {
+  const orig = fs.lstatSync;
+  fs.lstatSync = (p, ...rest) => {
+    if (predicate(String(p), new Error().stack)) { const e = new Error(`${code}: injected metadata denial`); e.code = code; throw e; }
+    return orig.call(fs, p, ...rest);
+  };
+  return () => { fs.lstatSync = orig; };
+}
+test('T-36W-F1 plan gate: a create whose target a run cannot read (existsSync false, lstat EACCES) is refused, the standing file kept', () => {
+  const { proj, store } = sandbox();
+  try {
+    const f = path.join(store, 'user.md');
+    write(f, 'USER TEXT');
+    const origEx = fs.existsSync;
+    fs.existsSync = (p) => (String(p) === f ? false : origEx.call(fs, p));
+    const undoLs = f36wStubLstat((p, st) => p === f && /provablyAbsent/.test(st), 'EACCES');
+    let r;
+    try { r = apply(planFor(proj, store, [{ type: 'create', path: f, content: 'REPLACED' }])); }
+    finally { fs.existsSync = origEx; undoLs(); }
+    assert.strictEqual(r.ok, false, `a create that cannot prove its target absent is not ok (got ${JSON.stringify(r)})`);
+    assert.strictEqual(fs.readFileSync(f, 'utf8'), 'USER TEXT', 'the standing file is not replaced');
+  } finally { clean(proj); }
+});
+test('T-36W-F1 mid-run guard: a create target that cannot be read when its write is about to land is refused, nothing is written', () => {
+  const { proj, store } = sandbox();
+  try {
+    const f = path.join(store, 'user.md');
+    let calls = 0;
+    const undoLs = f36wStubLstat((p, st) => p === f && /provablyAbsent/.test(st) && ++calls >= 2, 'EACCES');
+    let r;
+    try { r = apply(planFor(proj, store, [{ type: 'create', path: f, content: 'REPLACED' }])); }
+    finally { undoLs(); }
+    assert.strictEqual(r.ok, false, `the mid-run guard refuses the create (got ${JSON.stringify(r)})`);
+    assert.strictEqual(fs.existsSync(f), false, 'nothing was written at the target');
+  } finally { clean(proj); }
+});
+test('T-36W-F1 control: a create whose target is genuinely absent (lstat ENOENT) still creates, ok', () => {
+  const { proj, store } = sandbox();
+  try {
+    const f = path.join(store, 'fresh.md');
+    const r = apply(planFor(proj, store, [{ type: 'create', path: f, content: 'brand new' }]));
+    assert.strictEqual(r.ok, true, r.error);
+    assert.strictEqual(fs.readFileSync(f, 'utf8'), 'brand new');
+  } finally { clean(proj); }
+});
+test('T-36W-F1 mutant killer: a metadata read that fails with EACCES on an ABSENT target is refused, not read as absent', () => {
+  const { proj, store } = sandbox();
+  try {
+    const f = path.join(store, 'hidden.md');
+    const undoLs = f36wStubLstat((p, st) => p === f && /provablyAbsent/.test(st), 'EACCES');
+    let r;
+    try { r = apply(planFor(proj, store, [{ type: 'create', path: f, content: 'REPLACED' }])); }
+    finally { undoLs(); }
+    assert.strictEqual(r.ok, false, `an unreadable target is never read as absent (got ${JSON.stringify(r)})`);
+    assert.strictEqual(fs.existsSync(f), false, 'nothing was written');
+  } finally { clean(proj); }
+});
+// ORDER 1158, the second write site of the class (apply.mjs hasGitDirParts, read by isGitMarker): a `.git` folder is a repository when its
+// HEAD, objects and refs exist. existsSync answered false on a HEAD that stood behind an ACL, so the marker read as "no repository".
+// Tested on the exported probe itself: the replay's git query is a child process the lstat stub cannot reach, so only this read is stubbed.
+test('T-36W-F1 class: a .git folder whose HEAD cannot be read is still a repository marker', async () => {
+  const { __testHooks } = await import('./apply.mjs');
+  const { proj } = sandbox();
+  try {
+    const g = path.join(proj, '.git');
+    write(path.join(g, 'HEAD'), 'ref: refs/heads/main\n');
+    fs.mkdirSync(path.join(g, 'objects'), { recursive: true });
+    fs.mkdirSync(path.join(g, 'refs'), { recursive: true });
+    const origEx = fs.existsSync;
+    fs.existsSync = (p) => (String(p) === path.join(g, 'HEAD') ? false : origEx.call(fs, p));
+    const undoLs = f36wStubLstat((p, st) => p === path.join(g, 'HEAD') && /hasGitDirParts/.test(st), 'EACCES');
+    let found;
+    try { found = __testHooks.isGitMarker(g); } finally { fs.existsSync = origEx; undoLs(); }
+    assert.strictEqual(found, true, 'a HEAD that cannot be read is not read as absent: the folder stays a repository marker');
+  } finally { clean(proj); }
+});

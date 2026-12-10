@@ -1194,3 +1194,20 @@ test('T-RD-0444: a target that cannot be inspected is refused with a file senten
   assert.match(err.message, /could not be inspected \(EPERM\)/);
   assert.strictEqual(fs.readFileSync(target, 'utf8'), '{}\n');
 });
+
+// ORDER 1174, L3 (review 1173): provablyAbsent's ENOTDIR half has its own test. A path under a file cannot exist, so ENOTDIR proves
+// absence; EACCES and EPERM do not (a standing file behind an ACL reads as an error, never as absent).
+test('ORDER 1174 L3: provablyAbsent is true on ENOENT and ENOTDIR, false on EACCES and EPERM', async () => {
+  const { provablyAbsent } = await import('./repo-fs.mjs');
+  const origLstat = fs.lstatSync;
+  const answer = (code) => {
+    fs.lstatSync = () => { const e = new Error(`${code}: injected metadata answer`); e.code = code; throw e; };
+    try { return provablyAbsent('/nonexistent-probe-path'); } finally { fs.lstatSync = origLstat; }
+  };
+  try {
+    assert.strictEqual(answer('ENOENT'), true, 'ENOENT proves absence');
+    assert.strictEqual(answer('ENOTDIR'), true, 'ENOTDIR proves absence: a path under a file cannot exist');
+    assert.strictEqual(answer('EACCES'), false, 'EACCES does not prove absence');
+    assert.strictEqual(answer('EPERM'), false, 'EPERM does not prove absence');
+  } finally { fs.lstatSync = origLstat; }
+});
