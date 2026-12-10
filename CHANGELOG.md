@@ -2,6 +2,12 @@
 
 All notable changes to CoalWash are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/) (the version lives in `.claude-plugin/plugin.json`).
 
+## [Unreleased]
+
+### Security
+
+- When a wash or a RE-TIER run stopped partway, its rollback put back every file it was going to change, the files it had not reached included, and removed every file it had created. A change you or another program saved to one of those files meanwhile was lost, and the report named only the file that stopped the run. Now the rollback touches only the files the run wrote and still finds as it left them. A file changed meanwhile is left as it is and named in the report with its snapshot, and a file the run had not reached is not touched. — test: `scripts/lib/apply.test.mjs`, `scripts/lib/retier.test.mjs`
+
 ## [1.22.2] - 2026-12-11
 
 A create is refused unless the run can prove that nothing is at the path
