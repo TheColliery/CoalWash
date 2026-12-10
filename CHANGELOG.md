@@ -8,7 +8,7 @@ A create is refused unless the run can prove that nothing is at the path
 
 ### Security
 
-- A wash that creates a file could replace a file that was already there, when account permissions hid that a file was there: the existence check answered "not there", the run reported success, and the old text was in no snapshot. Measured on Windows. A create now needs proof that nothing is at the path; without it the run refuses and says so. Affected: v0.1.0-beta.1 through v1.22.1. — test: `scripts/lib/apply.test.mjs`
+- A wash that creates a file could replace a file that was already there, when account permissions hid that a file was there: the existence check answered "not there", the run reported success, and the old text was in no snapshot. Another account on the same machine that controls those permissions could cause it; a cloned repository cannot. Measured on Windows. A create now needs proof that nothing is at the path; without it the run refuses and says so. Affected: v0.1.0-beta.1 through v1.22.1. — test: `scripts/lib/apply.test.mjs`
 
 ### Changed
 
