@@ -51,6 +51,7 @@ import { ccProjectSlug, ccMemoryDir, physicalOrNull, containedIn, physicalForCre
 import { tokensEst, postWashSnapshot, restorePostWashSnapshot } from './caliper.mjs';
 import { claudeBaseDir, readRepoFileBounded, repoReadOutcome, MAX_DOC_BYTES, pathExists, repoEntryKind } from './config-load.mjs';
 import { gateFiles, checkFidelity, inventoryDropKeys } from './fidelity-gate.mjs';
+import { provablyAbsent } from './repo-fs.mjs'; // T-36W-F1: the archive copy is created only where lstat proves the target absent
 import { applyPlan, acquireLock, globalLockPath, isPinned, lockLostHead, lockLeftNote, withLockLeft, LOCK_STALE_MS, restoreFile, writeDurable } from './apply.mjs';
 import { resolveArchiveDir, appendIndexRow } from './estate-archive.mjs';
 import { buildPrefixIndex, countNonOverlapping, PREFIX_K, INDEX_MIN_NEEDLES } from './text-index.mjs';
@@ -1011,6 +1012,8 @@ export function runRetier({
           kept.push({ path: t.path, reason: 'archive destination escapes the archive root — topic kept in the live tree (fail-closed)' });
           continue;
         }
+        // T-36W-F1: the copy is CREATED here, so its target must be provably absent; a standing copy the run cannot read is kept, never replaced
+        if (!provablyAbsent(dest)) { kept.push({ path: t.path, reason: 'archive copy target not provably absent — topic kept in the live tree (fail-closed)' }); continue; }
         const buf = Buffer.from(t.text, 'utf8');
         // copy-verify (the estate protocol): write .gz -> gunzip back -> byte-compare.
         // A failed verify keeps the original in place (that topic is skipped).

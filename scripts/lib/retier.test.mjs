@@ -2131,3 +2131,27 @@ test('F-36U-1 N2 retier rollback: a refused created file outside the roots whose
     assert.strictEqual(failed, 1, 'a metadata read that is not ENOENT is not proof the refused file is gone');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+// ORDER 1164, T-36W-F1 class (retier archive write): the archive copy is CREATED, so a standing copy at its destination the run
+// cannot read (lstat EACCES, stubbed) is kept, never replaced. The topic stays in the live tree.
+test('T-36W-F1 class: an archive copy target the run cannot read is never replaced; the topic is kept live', () => {
+  const { home, proj } = sandbox();
+  const now = Date.now();
+  const origLstat = fs.lstatSync;
+  try {
+    const dir = seedMainStore(home, proj);
+    const estate = estateCfg(home);
+    const slug = ccProjectSlug(proj);
+    const dest = path.join(estate.archiveDir, slug, `retier-${now}-0.zeta-old.md.gz`);
+    const FOREIGN = 'FOREIGN archive copy, unreadable to this run';
+    write(dest, FOREIGN);
+    fs.lstatSync = (p, ...rest) => {
+      if (String(p) === dest) { const e = new Error('EACCES: injected metadata denial'); e.code = 'EACCES'; throw e; }
+      return origLstat.call(fs, p, ...rest);
+    };
+    let res;
+    try { res = runRetier({ projectRoot: proj, home, retier: R, estate, now }); } finally { fs.lstatSync = origLstat; }
+    assert.strictEqual(fs.readFileSync(dest, 'utf8'), FOREIGN, 'the standing archive copy is not replaced');
+    assert.ok(fs.existsSync(path.join(dir, 'zeta-old.md')), `the topic stays in the live tree (run result ${JSON.stringify({ ok: res.ok, refused: res.refused })})`);
+  } finally { fs.lstatSync = origLstat; clean(home, proj); }
+});

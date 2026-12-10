@@ -57,7 +57,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { physicalOrNull, containedIn, heldPath } from './class-b.mjs';
 import { claudeBaseDir, repoReadOutcome, readRepoBytesBounded, readRepoFileBounded, MAX_DOC_BYTES } from './config-load.mjs';
-import { ownSandboxDir, replaceFile, ensureCatchAllIgnore, fileModeOr600 } from './repo-fs.mjs';
+import { ownSandboxDir, replaceFile, ensureCatchAllIgnore, fileModeOr600, provablyAbsent } from './repo-fs.mjs';
 import { gateFiles } from './fidelity-gate.mjs';
 
 // The root governance basenames, guarded anywhere in the trees. Memory-store
@@ -282,7 +282,8 @@ function resolveSnapPath(dir, phys) {
   const base = snapName(phys);
   for (let n = 0; ; n++) {
     const candidate = path.join(dir, n === 0 ? base : `${base}-${n}`);
-    if (!fs.existsSync(candidate)) return { path: candidate, existing: false };
+    // T-36W-F1: a slot is free only when lstat proves it absent; an unreadable slot is verified like any other occupant, never overwritten
+    if (provablyAbsent(candidate)) return { path: candidate, existing: false };
     const bytes = verifyOrigPath(candidate, phys, dir);
     if (Buffer.isBuffer(bytes)) return { path: candidate, existing: true, bytes };
     // occupied by something else (collision or legacy, unverifiable) — try the next slot
@@ -296,7 +297,7 @@ export function snapshotOnFirstWrite(projectRoot, sessionId, touchedPath, { home
   try {
     const phys = isGuardedTarget(touchedPath, { projectRoot, home, extraBasenames, platform });
     if (!phys) return null;
-    if (!fs.existsSync(phys)) return null; // a Write CREATING a new file: no orig to snapshot
+    if (provablyAbsent(phys)) return null; // a Write CREATING a new file: no orig to snapshot (T-36W-F1: an unreadable file is an orig, so it is snapshotted or the copy fails closed)
     const dir = sessionDir(projectRoot, sessionId);
     const { path: snap, existing } = resolveSnapPath(dir, phys);
     if (existing) return snap; // FIRST-write only, VERIFIED as this file's own baseline — already snapshotted this session

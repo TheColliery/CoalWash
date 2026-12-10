@@ -189,6 +189,12 @@ export function readOnlyRefusal(target) {
 // directory is its own (ownSandboxDir) or contained (writeRepoFile below).
 // 29n F470-f: the temp is created with the mode the caller gives (owner-only 0600 by default): a copy of memory content is not
 // world-readable because the file it copies was created with the default umask.
+// T-36W-F1: a path is provably absent ONLY when lstat answers ENOENT (or ENOTDIR: a path under a file cannot exist). existsSync answers
+// false on ANY failed access, so it can never prove absence; a standing file behind an ACL reads "not there". Every write that creates or
+// replaces a path it did not read decides with this, never with existsSync.
+export function provablyAbsent(p) {
+  try { fs.lstatSync(p); return false; } catch (e) { return !!e && (e.code === 'ENOENT' || e.code === 'ENOTDIR'); }
+}
 export function fileModeOr600(p) {
   try { return fs.statSync(p).mode & 0o777; } catch { return 0o600; }
 }

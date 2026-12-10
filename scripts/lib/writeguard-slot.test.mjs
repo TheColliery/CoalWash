@@ -44,3 +44,50 @@ test('653 bounce: a snapshot the writer puts in a -1 slot is listed, and restore
     assert.strictEqual(got.content.toString('utf8'), trueOrig, 'the restored bytes are the true original');
   } finally { clean(home, proj); }
 });
+
+// ORDER 1164, T-36W-F1 class (writeguard sites): a slot the run cannot see (existsSync false, lstat EACCES) is occupied, never free.
+// Stubbed check, no ACL tool; the stub is restored in finally.
+function stubLstat(match, code) {
+  const orig = fs.lstatSync;
+  fs.lstatSync = (p, ...rest) => {
+    if (match(String(p))) { const e = new Error(`${code}: injected metadata denial`); e.code = code; throw e; }
+    return orig.call(fs, p, ...rest);
+  };
+  return () => { fs.lstatSync = orig; };
+}
+test('T-36W-F1 class: a base slot holding a foreign file the run cannot read is never overwritten by a snapshot', () => {
+  const { home, proj } = sandbox();
+  try {
+    const gov = path.join(proj, 'MEMORY.md');
+    fs.writeFileSync(gov, '# Memory\n\nTRUE ORIGINAL\n', 'utf8');
+    const base = snapshotOnFirstWrite(proj, 'sess-S', gov, { home });
+    assert.ok(base, 'setup: the writer derived a base slot');
+    fs.rmSync(base, { force: true });
+    fs.rmSync(`${base}.origpath`, { force: true });
+    const FOREIGN = 'FOREIGN CONTENT of another file, unreadable to this run';
+    fs.writeFileSync(base, FOREIGN, { encoding: 'utf8', flag: 'wx' });
+    const origEx = fs.existsSync;
+    fs.existsSync = (p) => (String(p) === base ? false : origEx.call(fs, p));
+    const undo = stubLstat((p) => p === base, 'EACCES');
+    let slot;
+    try { slot = snapshotOnFirstWrite(proj, 'sess-S', gov, { home }); } finally { fs.existsSync = origEx; undo(); }
+    assert.strictEqual(fs.readFileSync(base, 'utf8'), FOREIGN, 'the foreign file in the base slot is not overwritten');
+    assert.ok(!slot || path.basename(slot) !== path.basename(base), `the snapshot takes another slot (got ${slot})`);
+  } finally { clean(home, proj); }
+});
+test('T-36W-F1 class: a governance file the run cannot see is still an original, so it is snapshotted before a write', () => {
+  const { home, proj } = sandbox();
+  try {
+    const gov = path.join(proj, 'MEMORY.md');
+    const TRUE = '# Memory\n\nTRUE ORIGINAL, unseen by existsSync\n';
+    fs.writeFileSync(gov, TRUE, 'utf8');
+    const origEx = fs.existsSync;
+    fs.existsSync = (p) => (String(p) === gov ? false : origEx.call(fs, p));
+    let snap;
+    try { snap = snapshotOnFirstWrite(proj, 'sess-B', gov, { home }); } finally { fs.existsSync = origEx; }
+    assert.ok(snap, 'an unseen file is an original, not a new file: a snapshot is taken');
+    const got = readWriteguardSnapshot(proj, path.basename(snap), { home });
+    assert.ok(got, 'the snapshot verifies against its sidecar');
+    assert.strictEqual(got.content.toString('utf8'), TRUE, 'the snapshot holds the true original');
+  } finally { clean(home, proj); }
+});
