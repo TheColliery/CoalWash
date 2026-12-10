@@ -2149,8 +2149,11 @@ test('T-36W-F1 class: an archive copy target the run cannot read is never replac
       if (String(p) === dest) { const e = new Error('EACCES: injected metadata denial'); e.code = 'EACCES'; throw e; }
       return origLstat.call(fs, p, ...rest);
     };
+    // ORDER 1174, N1: existsSync answers false for dest too (as the siblings do), so a gate built on existsSync cannot pass this test.
+    const origExists = fs.existsSync;
+    fs.existsSync = (p, ...rest) => (String(p) === dest ? false : origExists.call(fs, p, ...rest));
     let res;
-    try { res = runRetier({ projectRoot: proj, home, retier: R, estate, now }); } finally { fs.lstatSync = origLstat; }
+    try { res = runRetier({ projectRoot: proj, home, retier: R, estate, now }); } finally { fs.lstatSync = origLstat; fs.existsSync = origExists; }
     assert.strictEqual(fs.readFileSync(dest, 'utf8'), FOREIGN, 'the standing archive copy is not replaced');
     assert.ok(fs.existsSync(path.join(dir, 'zeta-old.md')), `the topic stays in the live tree (run result ${JSON.stringify({ ok: res.ok, refused: res.refused })})`);
   } finally { fs.lstatSync = origLstat; clean(home, proj); }

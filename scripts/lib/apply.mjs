@@ -172,8 +172,8 @@ const GIT_TRACKED_MAX_PATHS = 20000; // more tracked paths than this under one t
 // allocated before its first 64 characters were looked at, and what the path held at the read was never what the lstat had judged.
 const GIT_MARKER_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0); // O_NONBLOCK: a FIFO named `.git` cannot hang the open
 const GIT_MARKER_READ_BYTES = 64; // `gitdir:` and the start of a path: all the check looks at
-// T-36W-F1 (class, second write site): a git-dir marker is absent only on ENOENT/ENOTDIR (provablyAbsent). existsSync read a marker that
-// stood behind an ACL as missing and let a write land inside a git dir; any other read error now counts as present (fail closed).
+// T-36W-F1 (class, second write site): a git-dir marker is absent only on ENOENT/ENOTDIR (provablyAbsent). existsSync read a marker behind an
+// ACL as missing, so git was not asked about tracked files; any other read error now counts as present (fail closed), and git is asked.
 function hasGitDirParts(p) { return ['HEAD', 'objects', 'refs'].every((n) => !provablyAbsent(path.join(p, n))); }
 function isGitMarker(p) {
   let fd;

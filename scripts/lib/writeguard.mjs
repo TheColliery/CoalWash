@@ -278,9 +278,12 @@ function verifyOrigPath(snap, phys, root) {
 // snapshot with no sidecar) is never reused — it is skipped to the next
 // candidate, so two distinct files sharing snapName's hash each still get
 // their own real, independently-verifiable snapshot.
+// ORDER 1174, H1: the walk is bounded. When every slot is unreadable the old walk never ended, inside the user's edit hook; past the bound
+// there is no slot, so the caller writes no snapshot. Both callers test for null by name.
+const MAX_SNAP_SLOTS = 64;
 function resolveSnapPath(dir, phys) {
   const base = snapName(phys);
-  for (let n = 0; ; n++) {
+  for (let n = 0; n < MAX_SNAP_SLOTS; n++) {
     const candidate = path.join(dir, n === 0 ? base : `${base}-${n}`);
     // T-36W-F1: a slot is free only when lstat proves it absent; an unreadable slot is verified like any other occupant, never overwritten
     if (provablyAbsent(candidate)) return { path: candidate, existing: false };
@@ -288,6 +291,7 @@ function resolveSnapPath(dir, phys) {
     if (Buffer.isBuffer(bytes)) return { path: candidate, existing: true, bytes };
     // occupied by something else (collision or legacy, unverifiable) — try the next slot
   }
+  return null;
 }
 
 // AIRBAG — snapshot-on-FIRST-write per file per session. Returns the snapshot
@@ -299,7 +303,9 @@ export function snapshotOnFirstWrite(projectRoot, sessionId, touchedPath, { home
     if (!phys) return null;
     if (provablyAbsent(phys)) return null; // a Write CREATING a new file: no orig to snapshot (T-36W-F1: an unreadable file is an orig, so it is snapshotted or the copy fails closed)
     const dir = sessionDir(projectRoot, sessionId);
-    const { path: snap, existing } = resolveSnapPath(dir, phys);
+    const slot = resolveSnapPath(dir, phys);
+    if (slot === null) return null; // ORDER 1174, H1: no free or verifiable slot within the bound: no snapshot
+    const { path: snap, existing } = slot;
     if (existing) return snap; // FIRST-write only, VERIFIED as this file's own baseline — already snapshotted this session
     fs.mkdirSync(dir, { recursive: true });
     if (selfIgnore(txDir(projectRoot))) return null;
@@ -342,7 +348,9 @@ export function readSnapshot(projectRoot, sessionId, touchedPath, { home } = {})
   try {
     const phys = isGuardedTarget(touchedPath, { projectRoot, home });
     if (!phys) return null;
-    const { path: snap, existing, bytes } = resolveSnapPath(sessionDir(projectRoot, sessionId), phys);
+    const slot = resolveSnapPath(sessionDir(projectRoot, sessionId), phys);
+    if (slot === null) return null; // ORDER 1174, H1: no slot within the bound: nothing to read
+    const { path: snap, existing, bytes } = slot;
     if (!existing) return null;
     // E2-4: the very bytes resolveSnapPath read (contained, bounded) and verified -- never a second read of the path.
     return { phys, snapshotPath: snap, orig: bytes.toString('utf8') };
