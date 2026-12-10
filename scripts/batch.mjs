@@ -26,14 +26,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { RUN_TIMEOUT_MS } from './lib/test-plan.mjs';
+import { runDeadlineMs } from './lib/test-plan.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 // T-31A-Ci-1 (coding-style §Error Handling 6): each suite run is waited on with a deadline set here, above test.mjs's own
 // whole-run deadline (test-plan.mjs) so the suite ends itself first; a run killed at it is a failure, never a test result.
+// CW-153: that deadline depends on where the run is, so it is read from the same function and the same env the suite child inherits.
 const SUITE_DEADLINE_MARGIN = 1.1;
-const SUITE_RUN_DEADLINE_MS = Math.ceil(RUN_TIMEOUT_MS * SUITE_DEADLINE_MARGIN);
+const SUITE_RUN_DEADLINE_MS = Math.ceil(runDeadlineMs(process.env) * SUITE_DEADLINE_MARGIN);
 
 function parseArgs(argv) {
   const out = { runs: 5, contention: 0, help: false };

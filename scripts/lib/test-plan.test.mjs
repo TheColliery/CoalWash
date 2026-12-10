@@ -101,10 +101,54 @@ test('the per-test bound and the file clock each clear the slower of the two dec
   assert.ok(FILE_CLOCK_MS >= 3 * basis, `FILE_CLOCK_MS ${FILE_CLOCK_MS} must be at least 3x the slower basis ${basis}`);
 });
 
-test('the room numbers are finite and nest (test < file < run), and every roster file runs under the wave runner (no direct run, 09b)', () => {
-  for (const n of [HEAP_MB, TEST_TIMEOUT_MS, FILE_CLOCK_MS, RUN_TIMEOUT_MS]) assert.ok(Number.isInteger(n) && n > 0);
+// CW-153 (order 1176): the whole-run deadline is chosen by where the run is. Every test below hands runDeadlineMs its env: the suite itself runs on CI
+// with GITHUB_ACTIONS=true, so a test that read the ambient env would test one branch there and the other one here.
+const OLD_MARGIN = 1.8; // the margin RUN_TIMEOUT_MS always had over its own basis (600 s over 333 s)
+const MAX_HOLD_MS = 45 * 60000; // a stuck run never holds a local commit longer than this
+
+// The run of 2026-12-10 09:04 was killed at 600 s with one of 83 files left: under this bound it ends by itself.
+test('off CI the whole-run deadline clears the projected loaded run by the old 1.8x margin (CW-153)', () => {
+  const local = plan.runDeadlineMs({});
+  assert.ok(Number.isInteger(plan.LOADED_RUN_MS) && plan.LOADED_RUN_MS >= 1369000, 'the basis is declared; a measured or projected loaded run only raises it');
+  assert.ok(local >= OLD_MARGIN * plan.LOADED_RUN_MS, `${local} ms must be at least ${OLD_MARGIN}x the loaded basis ${plan.LOADED_RUN_MS} ms`);
+  assert.equal(local, plan.LOCAL_RUN_TIMEOUT_MS);
+});
+
+// The kill itself is the canon runner's and is already held by wave-run.test.mjs, 'the whole-run deadline kills a hung file's tree and the run ends; ...':
+// a file that never ends is killed at the deadlineMs it is given, the result is FAIL, the next file is NOT-RUN and exitCode is 1. Here: the value is a clock.
+test('a hang still dies: for every shape of GITHUB_ACTIONS the whole-run deadline is a finite whole number above the file clock and at most 45 minutes, and only the exact value true is CI', () => {
+  for (const env of [{}, { GITHUB_ACTIONS: undefined }, { GITHUB_ACTIONS: 'true' }, { GITHUB_ACTIONS: 'false' }, { GITHUB_ACTIONS: '' }, { GITHUB_ACTIONS: '1' }]) {
+    const ms = plan.runDeadlineMs(env);
+    const shape = JSON.stringify(env);
+    assert.ok(Number.isInteger(ms) && ms > 0, `${shape}: ${ms} is a positive whole number`);
+    assert.ok(ms > FILE_CLOCK_MS, `${shape}: ${ms} ms is above the file clock, so one hung file is ended by its own clock first`);
+    assert.ok(ms <= MAX_HOLD_MS, `${shape}: ${ms} ms is at most ${MAX_HOLD_MS} ms`);
+    assert.equal(ms, env.GITHUB_ACTIONS === 'true' ? RUN_TIMEOUT_MS : plan.LOCAL_RUN_TIMEOUT_MS, shape);
+  }
+});
+
+test('on CI the whole-run deadline is RUN_TIMEOUT_MS and leaves the gate job at least 3 minutes of the timeout-minutes ci.yml gives it', () => {
+  const yml = fs.readFileSync(path.join(ROOM, '.github', 'workflows', 'ci.yml'), 'utf8').replace(/\r\n/g, '\n');
+  const gate = /\n  gate:\n((?:(?: {4}.*| *)\n)+)/.exec(yml);
+  assert.ok(gate && /run: node scripts\/test\.mjs/.test(gate[1]), 'the gate job is found and runs the suite');
+  const minutes = Number(/^    timeout-minutes: (\d+)/m.exec(gate[1])[1]);
+  const ci = plan.runDeadlineMs({ GITHUB_ACTIONS: 'true' });
+  assert.equal(ci, RUN_TIMEOUT_MS);
+  assert.ok(minutes * 60000 - ci >= 3 * 60000, `${ci} ms leaves less than 3 minutes of the gate job's ${minutes}`);
+});
+
+test('the suite runner and batch.mjs both take the whole-run deadline from runDeadlineMs(process.env), and neither names a constant of it', () => {
+  for (const [file, call] of [['test.mjs', /deadlineMs: plan\.runDeadlineMs\(process\.env\)/], ['batch.mjs', /= Math\.ceil\(runDeadlineMs\(process\.env\) \* SUITE_DEADLINE_MARGIN\);/]]) {
+    const src = fs.readFileSync(path.join(ROOM, 'scripts', file), 'utf8');
+    assert.match(src, call, `${file} derives its deadline from runDeadlineMs`);
+    assert.doesNotMatch(src, /RUN_TIMEOUT_MS/, `${file} names no whole-run constant`);
+  }
+});
+
+test('the room numbers are finite and nest (test < file < run, on CI and off it), and every roster file runs under the wave runner (no direct run, 09b)', () => {
+  for (const n of [HEAP_MB, TEST_TIMEOUT_MS, FILE_CLOCK_MS, RUN_TIMEOUT_MS, plan.LOCAL_RUN_TIMEOUT_MS]) assert.ok(Number.isInteger(n) && n > 0);
   assert.ok(HEAP_MB <= 2048, 'dispatch-transport.md: a test child runs under a heap cap of 2048 MB or lower');
-  assert.ok(TEST_TIMEOUT_MS < FILE_CLOCK_MS && FILE_CLOCK_MS < RUN_TIMEOUT_MS);
+  assert.ok(TEST_TIMEOUT_MS < FILE_CLOCK_MS && FILE_CLOCK_MS < RUN_TIMEOUT_MS && FILE_CLOCK_MS < plan.LOCAL_RUN_TIMEOUT_MS);
   assert.equal(plan.DIRECT_FILES, undefined, 'the 09a direct run is gone');
   assert.equal(plan.runDirect, undefined, 'the 09a direct run is gone');
   const runner = fs.readFileSync(path.join(ROOM, 'scripts', 'test.mjs'), 'utf8');

@@ -24,7 +24,7 @@ test('batch.mjs ends a suite run that outlives its deadline and reports it as ki
   fs.mkdirSync(path.join(scripts, 'lib'), { recursive: true });
   fs.copyFileSync(BATCH, path.join(scripts, 'batch.mjs'));
   fs.writeFileSync(path.join(scripts, 'test.mjs'), `setTimeout(() => {}, ${FAKE_SUITE_LIFETIME_MS});\n`);
-  fs.writeFileSync(path.join(scripts, 'lib', 'test-plan.mjs'), 'export const RUN_TIMEOUT_MS = 1000;\n');
+  fs.writeFileSync(path.join(scripts, 'lib', 'test-plan.mjs'), 'export const runDeadlineMs = () => 1000;\n');
 
   const r = spawnSync(process.execPath, [path.join(scripts, 'batch.mjs'), '--runs=1'], { cwd: root, encoding: 'utf8', timeout: SPAWN_TIMEOUT_MS, killSignal: 'SIGKILL' });
   assert.ok(!(r.error && r.error.code === 'ETIMEDOUT'), `the batch must end on its own deadline, not wait forever (killed by the test clock at ${SPAWN_TIMEOUT_MS} ms)`);

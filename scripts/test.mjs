@@ -154,7 +154,7 @@ async function main() {
   const serial = process.env.COALWASH_TEST_CONCURRENCY === '1';
   let run;
   try {
-    run = await wave.runWaves({ files: TESTS, cwd: repo, env: process.env, heapMb: plan.HEAP_MB, fileTimeoutMs: plan.TEST_TIMEOUT_MS, fileClockMs: plan.FILE_CLOCK_MS, deadlineMs: plan.RUN_TIMEOUT_MS, serial });
+    run = await wave.runWaves({ files: TESTS, cwd: repo, env: process.env, heapMb: plan.HEAP_MB, fileTimeoutMs: plan.TEST_TIMEOUT_MS, fileClockMs: plan.FILE_CLOCK_MS, deadlineMs: plan.runDeadlineMs(process.env), serial });
   } catch (e) {
     console.log(`FAIL test runner: the run did not start (${e && e.message ? e.message : 'error'})`);
     process.exitCode = 1;

@@ -140,13 +140,16 @@ test('876: the suite runner prints a TIME line for each file that ran, after the
 
 // 09a: the suite runs through the canon wave runner, so the clocks are the room's numbers in scripts/lib/test-plan.mjs, handed to runWaves
 // (the per-test bound becomes each file child's --test-timeout, the run bound its whole-run deadline that kills the tree).
-test('CWK-154 (2): the suite runner has a finite clock -- a per-test bound, a per-file clock and a whole-run deadline handed to the wave runner, under the CI job clock', () => {
+test('CWK-154 (2): the suite runner has a finite clock -- a per-test bound, a per-file clock and a whole-run deadline handed to the wave runner, under the CI job clock', async () => {
   const src = read(path.join(repo, 'scripts', 'test.mjs'));
   const plan = read(path.join(repo, 'scripts', 'lib', 'test-plan.mjs'));
   const per = /export const TEST_TIMEOUT_MS = (\d+);/.exec(plan);
   const run = /export const RUN_TIMEOUT_MS = (\d+);/.exec(plan);
   assert.ok(per && run && /export const FILE_CLOCK_MS = \d+;/.test(plan), 'the three constants are declared');
-  assert.match(src, /runWaves\(\{[^}]*fileTimeoutMs: plan\.TEST_TIMEOUT_MS[^}]*fileClockMs: plan\.FILE_CLOCK_MS[^}]*deadlineMs: plan\.RUN_TIMEOUT_MS/, 'the wave runner receives all three clocks');
+  // CW-153: the run bound is chosen by where the run is, so the value held under the CI job clock is the one the function yields on CI (the env is handed in).
+  assert.match(src, /runWaves\(\{[^}]*fileTimeoutMs: plan\.TEST_TIMEOUT_MS[^}]*fileClockMs: plan\.FILE_CLOCK_MS[^}]*deadlineMs: plan\.runDeadlineMs\(process\.env\)/, 'the wave runner receives all three clocks');
+  const { runDeadlineMs } = await import(pathToFileURL(path.join(repo, 'scripts', 'lib', 'test-plan.mjs')).href);
+  assert.equal(runDeadlineMs({ GITHUB_ACTIONS: 'true' }), Number(run[1]), 'on CI the run bound is RUN_TIMEOUT_MS');
   const gate = workflows.find((w) => w.file === 'ci.yml');
   const gateMin = Number(/timeout-minutes:\s*(\d+)/.exec(gate.text)[1]);
   assert.ok(Number(run[1]) < gateMin * 60000, `the run bound ${run[1]} ms stays under the CI gate's ${gateMin}-minute clock`);
