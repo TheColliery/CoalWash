@@ -2269,3 +2269,81 @@ test('ORDER 1195 RE-TIER unreadable rule: a store the run wrote and cannot be re
     for (const [p, text] of before) assert.strictEqual(fs.readFileSync(p, 'utf8'), text, path.basename(p) + ' is put back from its snapshot');
   } finally { applyHooks.onFence = null; fs.rmSync = realRm; fs.openSync = realOpen; clean(home, proj); }
 });
+
+// ORDER 1196, CW-157 commit 2 (RE-TIER's created overflow files): the same judge as the store rows, on the overflow file this run created.
+// A probe miss rolls it back only where it still holds the post RE-TIER wrote; a save made into it meanwhile is kept, the file is named
+// with no snapshot, and the result is not rolledBack true. Fixture: the ORDER 1194 probe-miss fixture (a genuine miss, no fault).
+const rt1196Fixture = (home, proj) => {
+  const dir = memDir(home, proj);
+  write(path.join(dir, 'MEMORY.md'), bigIndex());
+  write(path.join(dir, 'alpha-topic.md'), 'ALPHA referenced by the index.\n');
+  let a = '# topicA\n\n';
+  for (let i = 0; i < 20; i++) a += '- [[a' + i + ']] co-anchor\n- [[a' + i + ']] again\n';
+  a += '- [[split anchor]] here\n- [[split anchor]] again\n';
+  write(path.join(dir, 'topic-a.md'), a);
+  let b = '# topicB\n\n';
+  for (let i = 0; i < 20; i++) b += '- [[b' + i + ']] co-anchor\n- [[b' + i + ']] again\n';
+  b += '- [[split anchor]] once\n';
+  write(path.join(dir, 'topic-b.md'), b);
+  return { dir, overflow: path.join(dir, 'retier-overflow.md') };
+};
+
+test('ORDER 1196 CW-157 RE-TIER created file: a save made into the overflow file the run created survives the probe-miss rollback; the file is left and named with no snapshot; not rolledBack true', () => {
+  const { home, proj } = sandbox();
+  const now = Date.now();
+  try {
+    const { overflow } = rt1196Fixture(home, proj);
+    const SAVE = 'USER SAVED THIS LINE into the overflow file the run created';
+    applyHooks.onFence = (w) => { if (w === 'removing the committed journal') fs.appendFileSync(overflow, '\n' + SAVE + '\n'); };
+    let res;
+    try {
+      res = runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home, { indexEnabled: true }), now });
+    } finally { applyHooks.onFence = null; }
+    assert.strictEqual(res.ok, false, runRetierReport(res));
+    assert.notStrictEqual(res.rolledBack, true, runRetierReport(res));
+    assert.ok(fs.readFileSync(overflow, 'utf8').includes(SAVE), 'the save stays in the created overflow file');
+    assert.ok(Array.isArray(res.leftFiles) && res.leftFiles.some((f) => f && path.basename(f.path).toLowerCase() === 'retier-overflow.md' && f.snapshot === null), `the created overflow file is named with no snapshot: ${JSON.stringify(res.leftFiles)}`);
+  } finally { clean(home, proj); }
+});
+
+test('ORDER 1196 CW-157 RE-TIER created file, unreadable at the rollback: the created overflow file is left, named, and not removed', () => {
+  const { home, proj } = sandbox();
+  const now = Date.now();
+  const realRm = fs.rmSync;
+  const realOpen = fs.openSync;
+  let committed = false;
+  try {
+    const { overflow } = rt1196Fixture(home, proj);
+    let atCommit = false; // the created file exists at the commit: read in the fence, before the committed journal is removed
+    applyHooks.onFence = (w) => { if (w === 'removing the committed journal') atCommit = fs.existsSync(overflow); };
+    fs.rmSync = (p, ...rest) => { if (String(p).endsWith('journal.json')) committed = true; return realRm(p, ...rest); };
+    fs.openSync = (p, flags, ...rest) => {
+      const writeBits = fs.constants.O_WRONLY | fs.constants.O_RDWR;
+      const readOnly = flags === undefined || flags === 'r' || flags === 'rs' || (typeof flags === 'number' && (flags & writeBits) === 0);
+      if (committed && String(p) === overflow && readOnly) { const e = new Error('ENOENT: injected post-commit read fault on the created file'); e.code = 'ENOENT'; throw e; }
+      return realOpen(p, flags, ...rest);
+    };
+    let res;
+    try {
+      res = runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home, { indexEnabled: true }), now });
+    } finally { applyHooks.onFence = null; fs.rmSync = realRm; fs.openSync = realOpen; }
+    assert.strictEqual(res.ok, false, runRetierReport(res));
+    assert.notStrictEqual(res.rolledBack, true, runRetierReport(res));
+    assert.ok(atCommit, 'setup sanity: the created overflow file exists at the commit');
+    assert.ok(fs.existsSync(overflow), 'an unreadable created file is not removed by the rollback');
+    assert.ok(Array.isArray(res.leftFiles) && res.leftFiles.some((f) => f && path.basename(f.path).toLowerCase() === 'retier-overflow.md' && f.snapshot === null), `named with no snapshot: ${JSON.stringify(res.leftFiles)}`);
+  } finally { applyHooks.onFence = null; fs.rmSync = realRm; fs.openSync = realOpen; clean(home, proj); }
+});
+
+test('ORDER 1196 RE-TIER control: a probe miss with no other writer removes the created overflow file, rolledBack true, nothing named', () => {
+  const { home, proj } = sandbox();
+  const now = Date.now();
+  try {
+    const { overflow } = rt1196Fixture(home, proj);
+    const res = runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home, { indexEnabled: true }), now });
+    assert.strictEqual(res.ok, false, runRetierReport(res));
+    assert.strictEqual(res.rolledBack, true, runRetierReport(res));
+    assert.strictEqual(fs.existsSync(overflow), false, 'the created overflow file the run wrote and still holds is removed');
+    assert.ok(!Array.isArray(res.leftFiles) || res.leftFiles.length === 0, `nothing is named: ${JSON.stringify(res.leftFiles)}`);
+  } finally { clean(home, proj); }
+});

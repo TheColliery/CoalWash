@@ -6883,3 +6883,54 @@ test('ORDER 1192 CW-157 twin: after a rollback that left a file, the gauge refus
   assert.strictEqual(r2.ok, false, `a new run refuses to start: ${JSON.stringify(r2)}`);
   assert.strictEqual(fs.readFileSync(a, 'utf8'), SAVE, 'the save is still there');
 }));
+
+// ---------------------------------------------------------------------------
+// ORDER 1196, CW-157 commit 2 (the created files): the same judge as commit 1, applied to a file this run CREATED. A created file is
+// removed on an abort only where it still holds what the run wrote there (its step's post). No snapshot exists for a created file, so a
+// left entry carries snapshot: null. Seam: onFence, as the rows above.
+// ---------------------------------------------------------------------------
+const cw1196Left = (r, p) => Array.isArray(r.leftFiles) && r.leftFiles.some((f) => f && f.path === p && f.snapshot === null && typeof f.reason === 'string');
+
+test('ORDER 1196 CW-157 created file, one file: a save made into a file the run created survives the abort; the file is left and named with no snapshot; the journal is kept', () => cw157((proj, store) => {
+  const c = path.join(store, 'c.md');
+  const SAVE = 'USER SAVED THIS LINE into the file the run created';
+  const r = cw157Abort(proj, store, [{ type: 'create', path: c, content: 'C NEW' }], () => fs.writeFileSync(c, SAVE));
+  assert.notStrictEqual(r.rolledBack, true, JSON.stringify(r));
+  assert.strictEqual(fs.readFileSync(c, 'utf8'), SAVE, 'the save stays: the run created the file, but another writer saved into it');
+  assert.ok(cw1196Left(r, c), `the created file is named with no snapshot: ${JSON.stringify(r.leftFiles)}`);
+  const kept = JSON.parse(fs.readFileSync(path.join(txDirFor(proj), 'journal.json'), 'utf8'));
+  assert.strictEqual(kept.status, 'rollback-failed', 'the journal is KEPT as a rollback that left a file: its record says so');
+}));
+
+test('ORDER 1196 CW-157 created file, another action not reached: the created file is saved into and left; the rewrite the run never reached is untouched', () => cw157((proj, store) => {
+  const c = path.join(store, 'c.md'); const a = path.join(store, 'a.md');
+  write(a, 'a original');
+  const SAVE = 'USER SAVED THIS LINE into the created file';
+  const r = cw157Abort(proj, store, [{ type: 'create', path: c, content: 'C NEW' }, { type: 'rewrite', path: a, content: 'a REWRITTEN', expectedOrig: 'a original' }], () => fs.writeFileSync(c, SAVE));
+  assert.strictEqual(fs.readFileSync(c, 'utf8'), SAVE, 'the save stays');
+  assert.ok(cw1196Left(r, c), `named with no snapshot: ${JSON.stringify(r.leftFiles)}`);
+  assert.strictEqual(fs.readFileSync(a, 'utf8'), 'a original', 'the step the run never reached is untouched');
+  assert.notStrictEqual(r.rolledBack, true, JSON.stringify(r));
+}));
+
+test('ORDER 1196 CW-157 created file, unreadable at the rollback: the created file is left, named, and not removed', () => cw157((proj, store) => {
+  const c = path.join(store, 'c.md');
+  const origLstat = fs.lstatSync;
+  let r;
+  try {
+    r = cw157Abort(proj, store, [{ type: 'create', path: c, content: 'C NEW' }], () => {
+      fs.lstatSync = (p, ...rest) => { if (String(p) === c) { const e = new Error('EACCES: injected metadata denial'); e.code = 'EACCES'; throw e; } return origLstat.call(fs, p, ...rest); };
+    });
+  } finally { fs.lstatSync = origLstat; }
+  assert.strictEqual(fs.readFileSync(c, 'utf8'), 'C NEW', 'an unreadable created file is not removed by the rollback');
+  assert.ok(cw1196Left(r, c), `named with no snapshot: ${JSON.stringify(r.leftFiles)}`);
+  assert.notStrictEqual(r.rolledBack, true, JSON.stringify(r));
+}));
+
+test('ORDER 1196 CW-157 control: an abort with no other writer removes the created file, reports rolledBack true and names nothing', () => cw157((proj, store) => {
+  const c = path.join(store, 'c.md');
+  const r = cw157Abort(proj, store, [{ type: 'create', path: c, content: 'C NEW' }], () => {});
+  assert.strictEqual(fs.existsSync(c), false, 'the created file the run wrote and still holds is removed');
+  assert.strictEqual(r.rolledBack, true, JSON.stringify(r));
+  assert.ok(!Array.isArray(r.leftFiles) || r.leftFiles.length === 0, 'nothing is named');
+}));

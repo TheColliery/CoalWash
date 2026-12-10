@@ -900,6 +900,16 @@ export function rollbackFromSnapshot(snapshotDir, createdPaths = [], trustedRoot
     const lit = path.resolve(p);
     const litFolder = physicalForCreate(path.dirname(lit));
     const dstPhys = litFolder && path.join(litFolder, path.basename(lit));
+    // ORDER 1196, CW-157 commit 2: a created overflow file is removed only where it still holds what RE-TIER wrote there (its post). It has
+    // no snapshot, so a left entry carries snapshot: null, and the count makes the result not rolledBack true.
+    if (posts) {
+      const now = dstPhys ? targetStateOf(lit) : null;
+      if (!dstPhys || (now !== 'absent' && (now === null || now !== posts.get(dstPhys)))) {
+        if (leftOut) leftOut.push({ path: p, reason: now === null ? 'it cannot be read at the rollback' : 'it was changed after this run wrote it (a created file has no snapshot)', snapshot: null });
+        failed++;
+        continue;
+      }
+    }
     if (dstPhys && containedIn(dstPhys, roots)) { try { fs.rmSync(lit, { force: true }); continue; } catch { /* the lstat read below decides */ } }
     // Never rm outside a trusted root (a refusal removes nothing). A path that did not go is counted unless a metadata read answers ENOENT.
     let gone = false; try { fs.lstatSync(lit); } catch (e) { gone = !!e && e.code === 'ENOENT'; }

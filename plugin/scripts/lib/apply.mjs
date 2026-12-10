@@ -1734,7 +1734,20 @@ export function applyPlan(plan, opts = {}) {
         // temp is cosmetic litter beside an UNTOUCHED target, and a process crash
         // skipped the old sweep just as completely.
         if (createdPaths.length) fence(`removing the created file(s) (the rollback after: ${cause})`, midway());
-        for (const p of createdPaths) { try { fs.rmSync(p, { force: true }); } catch { let gone = false; try { fs.lstatSync(p); } catch (e) { gone = !!e && e.code === 'ENOENT'; } if (!gone) failed++; } } // F-1106-1: counted unless lstat says ENOENT
+        // ORDER 1196, CW-157 commit 2: a created file is removed only where it still holds exactly what this run wrote there (its create
+        // step's post, the same replay judge as a rewritten target). It has no snapshot, so a left entry carries snapshot: null. A file a
+        // save or an unreadable read stopped the judge on is left as it is, named, and counted; the journal is kept by the lines below.
+        const createStepOf = new Map(journal.steps.filter((s) => s.type === 'create').map((s) => [s.path, s]));
+        for (const p of createdPaths) {
+          const step = createStepOf.get(p);
+          const now = step ? replayState(p, 'create') : null;
+          if (!step || (now !== 'absent' && (now === null || now !== step.post))) {
+            leftFiles.push({ path: p, reason: !step ? 'no step records what this run wrote there' : (now === null ? 'it cannot be read at the rollback' : 'it was changed after this run wrote it (a created file has no snapshot)'), snapshot: null });
+            failed++;
+            continue;
+          }
+          try { fs.rmSync(p, { force: true }); } catch { let gone = false; try { fs.lstatSync(p); } catch (e) { gone = !!e && e.code === 'ENOENT'; } if (!gone) failed++; } // F-1106-1: counted unless lstat says ENOENT
+        }
         // A PARTIAL rollback must NOT be marked terminal-clean, or a cold-start
         // recoverDangling would clear the journal over a mixed on-disk state.
         journal.status = failed ? 'rollback-failed' : 'rolled-back';
