@@ -4729,8 +4729,11 @@ test('fire 119: a rollback robbed of its lock stops too, before its next restore
     const r = apply(ctl.plan, { home: ctl.home });
     // ORDER 1192 (CW-157): d is the in-flight step the external-writer guard refused; it holds the foreign text, which is neither
     // what the run wrote nor the snapshot, so the rollback leaves it and names it (the old code clobbered that text).
-    assert.strictEqual(r.rolledBack, 'partial', JSON.stringify(r));
-    assert.ok(Array.isArray(r.leftFiles) && r.leftFiles.some((f) => f.path === ctl.d), `d is named as left: ${JSON.stringify(r.leftFiles)}`);
+    // ORDER 1208 (F-49W-4), a named change to this row: d was REFUSED by the external-writer guard, so this run never wrote it. The rollback
+    // neither touches nor names it, and every write this run made is put back, so the status is rolledBack true, not 'partial'. The old
+    // 'partial' counted the foreign text as this run's, which the contract forbids. The foreign text itself is still left untouched below.
+    assert.strictEqual(r.rolledBack, true, JSON.stringify(r));
+    assert.ok(!(Array.isArray(r.leftFiles) && r.leftFiles.some((f) => f.path === ctl.d)), `d is not named: the run never wrote it: ${JSON.stringify(r.leftFiles)}`);
     const tail = seen.slice(seen.indexOf(`the journal record of step 2 of 3 (create ${ctl.c})`) + 1);
     assert.strictEqual(tail.length, 3, `the rollback passed 3 fences (${JSON.stringify(tail)})`);
     prefixes(ctl).forEach((p, i) => assert.ok(tail[i].startsWith(p), `${tail[i]} starts with ${p}`));
@@ -6933,4 +6936,64 @@ test('ORDER 1196 CW-157 control: an abort with no other writer removes the creat
   assert.strictEqual(fs.existsSync(c), false, 'the created file the run wrote and still holds is removed');
   assert.strictEqual(r.rolledBack, true, JSON.stringify(r));
   assert.ok(!Array.isArray(r.leftFiles) || r.leftFiles.length === 0, 'nothing is named');
+}));
+
+// ---------------------------------------------------------------------------
+// ORDER 1208, CW-157 carried lines (the lab's F-49W-1, legs 1 and 8) and F-49W-4 (a refused step is not this run's). The rollback keeps
+// every step whose post holds a line the run took out of a file the rollback left. The abort here fires after the LAST step, so every
+// step is in flight. Seam: onFence, as the rows above.
+// ---------------------------------------------------------------------------
+const cw1208Abort = (proj, store, actions, during) => {
+  __testHooks.onFence = (w) => { const m = /^the journal record of step (\d+) of (\d+)/.exec(w); if (m && m[1] === m[2]) { during(); throw new Error('injected abort after the last step'); } };
+  return apply(planFor(proj, store, actions));
+};
+
+test('ORDER 1208 CW-157 carried line, move: a line moved from a rewritten file into a created file stays in a live file when the rewritten file is saved by another writer', () => cw157((proj, store) => {
+  const a = path.join(store, 'a.md'); const n = path.join(store, 'n.md');
+  write(a, 'a head\nMOVED-LINE-L\n');
+  const SAVE = 'USER SAVED THIS LINE mid-run';
+  const r = cw1208Abort(proj, store, [
+    { type: 'rewrite', path: a, content: 'a head\n', expectedOrig: 'a head\nMOVED-LINE-L\n' },
+    { type: 'create', path: n, content: 'MOVED-LINE-L\n' },
+  ], () => fs.writeFileSync(a, 'a head\n' + SAVE + '\n'));
+  assert.notStrictEqual(r.rolledBack, true, JSON.stringify(r));
+  assert.ok(cw157Left(r, a), `the saved rewritten file is left and named: ${JSON.stringify(r.leftFiles)}`);
+  assert.strictEqual(fs.readFileSync(n, 'utf8'), 'MOVED-LINE-L\n', 'the created file holds the moved line, so the rollback keeps it as the run wrote it');
+  assert.ok(cw1196Left(r, n), `the kept created file is named with no snapshot: ${JSON.stringify(r.leftFiles)}`);
+}));
+
+test('ORDER 1208 CW-157 another writer saved the planned text into a file the guard then refused: that save is not reverted, and the refused step is not counted as written', () => cw157((proj, store) => {
+  const a = path.join(store, 'a.md'); const b = path.join(store, 'b.md');
+  write(a, 'a original'); write(b, 'b original');
+  const SAVE_EQ = 'b REWRITTEN';
+  __testHooks.onFence = (w) => { if (w.startsWith('the journal record of step 1 of')) fs.writeFileSync(b, SAVE_EQ); };
+  const r = apply(planFor(proj, store, [
+    { type: 'rewrite', path: a, content: 'a REWRITTEN', expectedOrig: 'a original' },
+    { type: 'rewrite', path: b, content: 'b REWRITTEN', expectedOrig: 'b original' },
+  ]));
+  assert.notStrictEqual(r.ok, true, JSON.stringify(r));
+  assert.strictEqual(fs.readFileSync(b, 'utf8'), SAVE_EQ, 'the save equal to the planned text stays: the run never wrote b, so the rollback does not put b back');
+  assert.strictEqual(fs.readFileSync(a, 'utf8'), 'a original', 'a, which the run wrote, is put back');
+}));
+
+test('ORDER 1208 CW-157 control: a left file that carried no line into the created file leaves that created file to be removed, as before', () => cw157((proj, store) => {
+  const a = path.join(store, 'a.md'); const n = path.join(store, 'n.md');
+  write(a, 'a head\nMOVED-LINE-L\n');
+  const r = cw1208Abort(proj, store, [
+    { type: 'rewrite', path: a, content: 'a head\n', expectedOrig: 'a head\nMOVED-LINE-L\n' },
+    { type: 'create', path: n, content: 'UNRELATED NEW\n' },
+  ], () => fs.writeFileSync(a, 'a head\nSAVED\n'));
+  assert.ok(cw157Left(r, a), 'premise: the rewritten file is left');
+  assert.strictEqual(fs.existsSync(n), false, 'the created file holds no line the run took out of a, so it is removed');
+}));
+
+test('ORDER 1208 CW-157 gauge: a refused created file says it has no original in the snapshot and can be deleted instead', () => cw157((proj, store) => {
+  const c = path.join(store, 'c.md');
+  const SAVE = 'USER SAVED THIS LINE into the file the run created';
+  cw1208Abort(proj, store, [{ type: 'create', path: c, content: 'C NEW' }], () => fs.writeFileSync(c, SAVE));
+  __testHooks.onFence = null;
+  const rec = nextGauge(proj);
+  assert.notStrictEqual(rec.recovered, 'rolled-back', JSON.stringify(rec));
+  assert.ok(String(rec.error || '').includes(JSON.stringify(c)), `the gauge names the created file: ${rec.error}`);
+  assert.ok(/no original/.test(String(rec.error || '')) && /can be deleted/.test(String(rec.error || '')), `the gauge says a created file has no original and can be deleted: ${rec.error}`);
 }));

@@ -1131,6 +1131,43 @@ function trustedRootsForAnchor(projectRoot, home, { trustedAnchor = false, platf
   return { ok: true, roots };
 }
 
+// ORDER 1208, CW-157 (F-49W-1): the lines a run took out of a file, and the targets the rollback must keep as the run wrote them.
+// seeds: every target the rollback LEAVES, as { key, snapText, postText }. snapText is the snapshot's text, null when it cannot be read,
+// '' for a created file (it has no snapshot and carries nothing). postText is what the run wrote there ('' for a delete).
+// undos: every target the rollback would PUT BACK or REMOVE, the same shape. A line the run carried is a non-blank line of a seed's
+// snapshot that the seed's post does not hold. An undo whose post holds a carried line is kept as the run wrote it, and its own
+// carried lines seed the same check, to a fixed point. A seed whose snapshot cannot be read makes every undo kept, since the lines it
+// took out are unknown. Over-keeping is the safe direction: more of the run's text stays, named, and the journal is kept.
+// Returns { keep: Map<key, reason-origin string> }.
+export function carriedLineKeep(seeds, undos) {
+  const lines = (t) => String(t ?? '').split(/\r?\n/).map((l) => l.replace(/\r$/, '')).filter((l) => l.trim() !== '');
+  const origin = new Map(); // carried line -> where it was taken out of
+  const keepAll = (key, why) => new Map(undos.map((u) => [u.key, `${JSON.stringify(key)} (${why})`]));
+  const carry = (snapText, postText, key) => {
+    const held = new Set(lines(postText));
+    for (const l of lines(snapText)) if (!held.has(l) && !origin.has(l)) origin.set(l, JSON.stringify(key));
+  };
+  for (const s of seeds) {
+    if (s.snapText === null) return keepAll(s.key, 'its snapshot cannot be read, so the lines it took out are unknown');
+    carry(s.snapText, s.postText, s.key);
+  }
+  const keep = new Map();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const u of undos) {
+      if (keep.has(u.key)) continue;
+      const hit = lines(u.postText).find((l) => origin.has(l));
+      if (hit === undefined) continue;
+      keep.set(u.key, origin.get(hit));
+      changed = true;
+      if (u.snapText === null) return keepAll(u.key, 'its snapshot cannot be read, so the lines it took out are unknown');
+      carry(u.snapText, u.postText, u.key);
+    }
+  }
+  return keep;
+}
+
 export function applyPlan(plan, opts = {}) {
   const now = opts.now || Date.now();
   const home = opts.home || os.homedir();
@@ -1683,6 +1720,7 @@ export function applyPlan(plan, opts = {}) {
       // means the rollback was PARTIAL (some originals could not be restored),
       // which the caller must surface honestly instead of claiming "wholesale".
       let journalUnrecorded = null; // T-31A-Civ-3
+      const postTextOf = new Map(ordered.map((a) => [a.phys, a.type === 'delete' ? '' : a.content])); // ORDER 1208: what each step wrote
       const rollback = (cause) => {
         let failed = 0;
         let tried = 0;
@@ -1690,6 +1728,11 @@ export function applyPlan(plan, opts = {}) {
         const midway = () => (tried ? `the rollback had tried ${tried} of ${manifest.length} restore(s) from ${snapDir} when it stopped; the journal on disk is this run's unless another run has since written its own over it` : null);
         const stepOfTarget = new Map(journal.steps.filter((s) => s.type !== 'create').map((s) => [s.path, s])); // ORDER 1192: a row's step
         leftFiles = [];
+        // ORDER 1208, CW-157 (F-49W-1): two passes. This pass only JUDGES every target, with no write. A target this run never wrote is
+        // not touched; a target already holding its snapshot needs nothing; one holding its post is put back (a created file is removed);
+        // anything else, or one that cannot be read, is left as it is, named and counted, and seeds the keep set below.
+        const undos = []; // { key, kind, snapPath, snapText, postText }: what the rollback would put back
+        const seeds = []; // { key, snapText, postText }: every target the rollback leaves, with the lines its snapshot carries
         for (const m of manifest) {
           // ORDER 1192, CW-157: a target this run never wrote is not touched, whatever it holds now.
           const step = stepOfTarget.get(m.original);
@@ -1700,19 +1743,49 @@ export function applyPlan(plan, opts = {}) {
           const now = replayState(m.original, step.type);
           const copyNow = repoReadOutcome(snapPath, txDir, MAX_DOC_BYTES).buf;
           if (now !== null && copyNow && now === digest(copyNow)) continue;
+          const snapText = copyNow ? copyNow.toString('utf8') : null;
           if (now === null || now !== step.post) {
             leftFiles.push({ path: m.original, reason: now === null ? 'it cannot be read at the rollback' : (now === 'absent' ? 'it was deleted after this run wrote it' : 'it was changed after this run wrote it'), snapshot: snapPath });
             failed++;
+            seeds.push({ key: m.original, snapText, postText: postTextOf.get(m.original) ?? '' });
             continue;
           }
-          fence(`restoring ${m.original} (the rollback after: ${cause})`, midway());
+          undos.push({ key: m.original, kind: step.type, snapPath, snapText, postText: postTextOf.get(m.original) ?? '' });
+        }
+        // ORDER 1196, CW-157 commit 2 (judged here, removed after the writes): a created file is removed only where it still holds exactly
+        // what this run wrote there (its create step's post). It has no snapshot, so a left entry carries snapshot: null and seeds nothing.
+        const createStepOf = new Map(journal.steps.filter((s) => s.type === 'create').map((s) => [s.path, s]));
+        const createdUndos = [];
+        for (const p of createdPaths) {
+          const step = createStepOf.get(p);
+          const now = step ? replayState(p, 'create') : null;
+          if (!step || (now !== 'absent' && (now === null || now !== step.post))) {
+            leftFiles.push({ path: p, reason: !step ? 'no step records what this run wrote there' : (now === null ? 'it cannot be read at the rollback' : 'it was changed after this run wrote it (a created file has no snapshot)'), snapshot: null });
+            failed++;
+            seeds.push({ key: p, snapText: '', postText: '' });
+            continue;
+          }
+          if (now !== 'absent') createdUndos.push({ key: p, kind: 'create', snapPath: null, snapText: '', postText: postTextOf.get(p) ?? '' });
+        }
+        // ORDER 1208, CW-157 (F-49W-1): a target the rollback would undo is KEPT as the run wrote it when it holds a line this run took out of
+        // a file the rollback leaves. A kept target is named in the left list with its reason and counted, so the result is not rolledBack.
+        const allUndos = undos.concat(createdUndos);
+        const keep = carriedLineKeep(seeds, allUndos);
+        for (const u of allUndos) {
+          if (!keep.has(u.key)) continue;
+          leftFiles.push({ path: u.key, reason: `kept as this run wrote it: it holds lines this run took out of ${keep.get(u.key)}`, snapshot: u.snapPath });
+          failed++;
+        }
+        for (const u of undos) {
+          if (keep.has(u.key)) continue;
+          fence(`restoring ${u.key} (the rollback after: ${cause})`, midway());
           tried++;
           // R46-2: the copy is read contained to the tx dir and bounded, like verifySnapshot's read of the same file a moment
           // earlier (so a legitimate run's copy always fits); a copy swapped for a link out is one failed restore, never copied.
           try {
-            const o = repoReadOutcome(snapPath, txDir, MAX_DOC_BYTES);
+            const o = repoReadOutcome(u.snapPath, txDir, MAX_DOC_BYTES);
             if (!o.buf) { failed++; continue; }
-            restoreFile(m.original, o.buf, snapPath, trustedRoots); // replaces a link at the target, never writes through it
+            restoreFile(u.key, o.buf, u.snapPath, trustedRoots); // replaces a link at the target, never writes through it
           } catch { failed++; /* keep restoring the rest */ }
         }
         // A created file the rollback CANNOT remove LINGERS in the store = a mixed
@@ -1737,16 +1810,9 @@ export function applyPlan(plan, opts = {}) {
         // ORDER 1196, CW-157 commit 2: a created file is removed only where it still holds exactly what this run wrote there (its create
         // step's post, the same replay judge as a rewritten target). It has no snapshot, so a left entry carries snapshot: null. A file a
         // save or an unreadable read stopped the judge on is left as it is, named, and counted; the journal is kept by the lines below.
-        const createStepOf = new Map(journal.steps.filter((s) => s.type === 'create').map((s) => [s.path, s]));
-        for (const p of createdPaths) {
-          const step = createStepOf.get(p);
-          const now = step ? replayState(p, 'create') : null;
-          if (!step || (now !== 'absent' && (now === null || now !== step.post))) {
-            leftFiles.push({ path: p, reason: !step ? 'no step records what this run wrote there' : (now === null ? 'it cannot be read at the rollback' : 'it was changed after this run wrote it (a created file has no snapshot)'), snapshot: null });
-            failed++;
-            continue;
-          }
-          try { fs.rmSync(p, { force: true }); } catch { let gone = false; try { fs.lstatSync(p); } catch (e) { gone = !!e && e.code === 'ENOENT'; } if (!gone) failed++; } // F-1106-1: counted unless lstat says ENOENT
+        for (const u of createdUndos) {
+          if (keep.has(u.key)) continue; // ORDER 1208: kept above, named and counted
+          try { fs.rmSync(u.key, { force: true }); } catch { let gone = false; try { fs.lstatSync(u.key); } catch (e) { gone = !!e && e.code === 'ENOENT'; } if (!gone) failed++; } // F-1106-1: counted unless lstat says ENOENT
         }
         // A PARTIAL rollback must NOT be marked terminal-clean, or a cold-start
         // recoverDangling would clear the journal over a mixed on-disk state.
@@ -1761,7 +1827,6 @@ export function applyPlan(plan, opts = {}) {
 
       try {
         for (const step of journal.steps) {
-          attemptedSteps.add(step.i); // ORDER 1192: a step in flight counts as this run's, as the rollback judges it
           const a = ordered[step.i];
           // ---- external-writer guard (ports the WHS KB946676 stale-commit /
           // dedup-co-writer class + the owner's live cloud-sync hazard):
@@ -1784,6 +1849,9 @@ export function applyPlan(plan, opts = {}) {
             // create target appeared mid-txn (or cannot be proven absent, T-36W-F1): same foreign-writer class.
             throw new Error(`external writer detected: create target ${a.phys} appeared mid-transaction`);
           }
+          // ORDER 1192: a step in flight counts as this run's, as the rollback judges it. ORDER 1208 (F-49W-4): only once the guard has let
+          // it through. A step the guard refused was never written, so the rollback does not touch it and keeps nothing for it.
+          attemptedSteps.add(step.i);
           const stepLabel = `step ${step.i + 1} of ${journal.steps.length} (${a.type} ${a.phys})`;
           fence(stepLabel); // after the external-writer guard's read, immediately before the write it guards
           if (a.type === 'rewrite' || a.type === 'create') {
@@ -2296,7 +2364,9 @@ function recoverDanglingHeld(projectRoot, opts, held) {
         // a copy that cannot be read proves nothing about the target, so the reason names the copy, never a change (INSPECT 1079 F3)
         : now !== before && now !== step.post ? (snap && !copy ? 'unverifiable: its snapshot copy cannot be read' : 'changed since the journal was kept')
         : null;
-      if (reason) { changed.push(p); reasons.push(`${JSON.stringify(p)} (${reason})`); }
+      // ORDER 1208 (F-49W-5): a created file has no original in the snapshot, so the one way back is to delete it, and the reason says so.
+      const createdNote = snap ? '' : '; this run created it, so it has no original in the snapshot and can be deleted instead';
+      if (reason) { changed.push(p); reasons.push(`${JSON.stringify(p)} (${reason}${createdNote})`); }
     }
     if (changed.length) {
       return { recovered: 'none', refusedChanged: changed, error: `refusing to replay: ${reasons.join('; ')}. Nothing was restored or removed; journal + snapshot kept at ${snapDir}. To keep the files as they are, remove ${journalPath}; an original can be copied out of the snapshot by hand` };

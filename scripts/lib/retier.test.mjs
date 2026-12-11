@@ -2347,3 +2347,27 @@ test('ORDER 1196 RE-TIER control: a probe miss with no other writer removes the 
     assert.ok(!Array.isArray(res.leftFiles) || res.leftFiles.length === 0, `nothing is named: ${JSON.stringify(res.leftFiles)}`);
   } finally { clean(home, proj); }
 });
+
+// ORDER 1208, CW-157 carried lines, RE-TIER side (the lab's RTPRESAVE): an apply rollback under RE-TIER, before the commit. The index is
+// left (another writer saved into it), so the overflow file the run created holds lines this run took out of the index: it stays.
+test('ORDER 1208 CW-157 RE-TIER carried line: a save into the index under an apply rollback keeps the overflow file the run created, since it holds the index lines the run took out', () => {
+  const { home, proj } = sandbox();
+  const now = Date.now();
+  try {
+    const { dir, overflow } = rt1196Fixture(home, proj);
+    const memPath = path.join(dir, 'MEMORY.md');
+    const SAVE = 'THE USER SAVED THIS LINE into the index mid-run';
+    applyHooks.onFence = (w) => {
+      const m = /^the journal record of step (\d+) of (\d+)/.exec(w);
+      if (m && m[1] === m[2]) { fs.appendFileSync(memPath, '\n' + SAVE + '\n'); throw new Error('injected abort before the commit'); }
+    };
+    let res;
+    try {
+      res = runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home, { indexEnabled: true }), now });
+    } finally { applyHooks.onFence = null; }
+    assert.notStrictEqual(res.rolledBack, true, runRetierReport(res));
+    assert.ok(fs.readFileSync(memPath, 'utf8').includes(SAVE), 'the save stays in the index');
+    assert.ok(fs.existsSync(overflow), 'the overflow file the run created holds index lines the run took out, so it stays as the run wrote it');
+    assert.ok(fs.readFileSync(overflow, 'utf8').includes('bullet'), 'the kept overflow file holds the demoted index lines');
+  } finally { applyHooks.onFence = null; clean(home, proj); }
+});

@@ -53,7 +53,7 @@ import { tokensEst, postWashSnapshot, restorePostWashSnapshot } from './caliper.
 import { claudeBaseDir, readRepoFileBounded, repoReadOutcome, MAX_DOC_BYTES, pathExists, repoEntryKind } from './config-load.mjs';
 import { gateFiles, checkFidelity, inventoryDropKeys } from './fidelity-gate.mjs';
 import { provablyAbsent } from './repo-fs.mjs'; // T-36W-F1: the archive copy is created only where lstat proves the target absent
-import { applyPlan, acquireLock, globalLockPath, isPinned, lockLostHead, lockLeftNote, withLockLeft, LOCK_STALE_MS, restoreFile, writeDurable } from './apply.mjs';
+import { applyPlan, acquireLock, globalLockPath, isPinned, lockLostHead, lockLeftNote, withLockLeft, LOCK_STALE_MS, restoreFile, writeDurable, carriedLineKeep } from './apply.mjs';
 import { resolveArchiveDir, appendIndexRow } from './estate-archive.mjs';
 import { buildPrefixIndex, countNonOverlapping, PREFIX_K, INDEX_MIN_NEEDLES } from './text-index.mjs';
 import { anchorDiff, anchorDiffLine } from './anchor-diff.mjs';
@@ -849,7 +849,48 @@ export function postsOfActions(actions) {
   }
   return posts;
 }
-export function rollbackFromSnapshot(snapshotDir, createdPaths = [], trustedRoots = [], posts = null, leftOut = null) {
+// ORDER 1208, CW-157 (F-49W-1): the text each target this RE-TIER transaction wrote ('' for a delete), keyed as postsOfActions keys it.
+export function postTextsOfActions(actions) {
+  const texts = new Map();
+  for (const a of Array.isArray(actions) ? actions : []) {
+    const k = a && typeof a.path === 'string' ? targetKeyOf(a.path) : null;
+    if (k) texts.set(k, a.type === 'delete' ? '' : String(a.content ?? ''));
+  }
+  return texts;
+}
+// ORDER 1208: the keep set of one rollback, judged with no write (the same judge the two loops below apply): a target the rollback would put
+// back or remove that holds a line this run took out of a file the rollback leaves. Returns the carriedLineKeep Map, keyed by physical target.
+function keptByCarriedLines(manifest, createdPaths, snapshotDir, snapPhys, roots, posts, postTexts) {
+  const seeds = [], undos = [];
+  for (const m of manifest) {
+    if (!m || typeof m.snap !== 'string' || typeof m.original !== 'string') continue;
+    try {
+      const src = path.join(snapshotDir, m.snap);
+      const srcPhys = physicalOrNull(src);
+      const lit = path.resolve(m.original);
+      const litFolder = physicalForCreate(path.dirname(lit));
+      const dstPhys = litFolder && path.join(litFolder, path.basename(lit));
+      if (!dstPhys || !posts.has(dstPhys) || !snapPhys || !srcPhys || !containedIn(srcPhys, [snapPhys]) || !containedIn(dstPhys, roots)) continue;
+      const snapOut = repoReadOutcome(src, snapPhys, MAX_DOC_BYTES);
+      const snapText = snapOut.buf ? snapOut.buf.toString('utf8') : null;
+      const before = snapOut.buf ? digestOf(snapOut.buf) : null;
+      const now = targetStateOf(lit);
+      if (now !== null && now === before) continue;
+      const row = { key: dstPhys, snapText, postText: postTexts.get(dstPhys) ?? '' };
+      if (now === null || now !== posts.get(dstPhys)) seeds.push(row); else undos.push(row);
+    } catch { /* the restore loop counts this row */ }
+  }
+  for (const p of createdPaths) {
+    const lit = path.resolve(p);
+    const litFolder = physicalForCreate(path.dirname(lit));
+    const dstPhys = litFolder && path.join(litFolder, path.basename(lit));
+    const now = dstPhys ? targetStateOf(lit) : null;
+    if (!dstPhys || (now !== 'absent' && (now === null || now !== posts.get(dstPhys)))) { seeds.push({ key: dstPhys || p, snapText: '', postText: '' }); continue; }
+    if (now !== 'absent') undos.push({ key: dstPhys, snapText: '', postText: postTexts.get(dstPhys) ?? '' });
+  }
+  return carriedLineKeep(seeds, undos);
+}
+export function rollbackFromSnapshot(snapshotDir, createdPaths = [], trustedRoots = [], posts = null, leftOut = null, postTexts = null) {
   let manifest;
   // R46-2: bounded and contained to the folder the snapshot sits in, like recoverDangling's twin read (a link out reads as none).
   try { manifest = JSON.parse(readRepoFileBounded(path.join(snapshotDir, 'manifest.json'), path.dirname(snapshotDir), MAX_DOC_BYTES) ?? ''); } catch { return -1; }
@@ -862,6 +903,8 @@ export function rollbackFromSnapshot(snapshotDir, createdPaths = [], trustedRoot
   const snapPhys = physicalOrNull(snapshotDir);
   const roots = (Array.isArray(trustedRoots) ? trustedRoots : []).map((r) => physicalOrNull(r)).filter(Boolean);
   let failed = 0;
+  // ORDER 1208, CW-157 (F-49W-1): judged first, with no write, when the caller passes the texts; the loops below name and count what it keeps.
+  const keep = posts && postTexts ? keptByCarriedLines(manifest, createdPaths, snapshotDir, snapPhys, roots, posts, postTexts) : null;
   for (const m of manifest) {
     if (!m || typeof m.snap !== 'string' || typeof m.original !== 'string') { failed++; continue; }
     try {
@@ -890,6 +933,8 @@ export function rollbackFromSnapshot(snapshotDir, createdPaths = [], trustedRoot
           continue;
         }
       }
+      // ORDER 1208, CW-157 (F-49W-1): kept as RE-TIER wrote it, named and counted, when it holds a line this run took out of a file left as it is.
+      if (keep && keep.has(dstPhys)) { if (leftOut) leftOut.push({ path: m.original, reason: `kept as this run wrote it: it holds lines this run took out of ${keep.get(dstPhys)}`, snapshot: src }); failed++; continue; }
       if (!snapOut.buf) { failed++; continue; }
       restoreFile(lit, snapOut.buf, src, roots);
     } catch { failed++; }
@@ -910,6 +955,8 @@ export function rollbackFromSnapshot(snapshotDir, createdPaths = [], trustedRoot
         continue;
       }
     }
+    // ORDER 1208, CW-157 (F-49W-1): kept as RE-TIER wrote it, named with no snapshot, when it holds a line this run took out of a file left as it is.
+    if (keep && dstPhys && keep.has(dstPhys)) { if (leftOut) leftOut.push({ path: p, reason: `kept as this run wrote it: it holds lines this run took out of ${keep.get(dstPhys)}`, snapshot: null }); failed++; continue; }
     if (dstPhys && containedIn(dstPhys, roots)) { try { fs.rmSync(lit, { force: true }); continue; } catch { /* the lstat read below decides */ } }
     // Never rm outside a trusted root (a refusal removes nothing). A path that did not go is counted unless a metadata read answers ENOENT.
     let gone = false; try { fs.lstatSync(lit); } catch (e) { gone = !!e && e.code === 'ENOENT'; }
@@ -1173,7 +1220,7 @@ export function runRetier({
       const robbedThrow = stolen('the rollback', afterCommit(`the top-anchor survival probe threw (${e.message})`));
       if (robbedThrow) return robbedThrow;
       const leftFiles = [];
-      const failed = rollbackFromSnapshot(r.snapshotDir, createdPaths, roots, postsOfActions(actions), leftFiles); // ORDER 1192: the files left as they are
+      const failed = rollbackFromSnapshot(r.snapshotDir, createdPaths, roots, postsOfActions(actions), leftFiles, postTextsOfActions(actions)); // ORDER 1192: the files left as they are
       restorePostWashSnapshot(home, projectRoot, washSnap); // 29fd 696: a rolled-back run records nothing
       rmGz();
       return {
@@ -1195,7 +1242,7 @@ export function runRetier({
       const robbedMiss = stolen('the rollback', afterCommit(`the top-anchor survival probe missed ${misses.length} of ${anchors.length} anchor(s)`));
       if (robbedMiss) return { ...robbedMiss, anchorMisses: misses };
       const leftFiles = [];
-      const failed = rollbackFromSnapshot(r.snapshotDir, createdPaths, roots, postsOfActions(actions), leftFiles); // ORDER 1192: the files left as they are
+      const failed = rollbackFromSnapshot(r.snapshotDir, createdPaths, roots, postsOfActions(actions), leftFiles, postTextsOfActions(actions)); // ORDER 1192: the files left as they are
       restorePostWashSnapshot(home, projectRoot, washSnap); // 29fd 696: a rolled-back run records nothing
       rmGz();
       return {
