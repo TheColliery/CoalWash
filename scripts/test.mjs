@@ -61,6 +61,7 @@ const TESTS = [
   'scripts/lib/case-probe.test.mjs', // 989 (F3, round 7): the case probe reads a link at the flipped name as case-sensitive; pathWithin takes the refusing side per caller
   'scripts/lib/estate-kill.test.mjs',
   'scripts/lib/retier.test.mjs',
+  'scripts/lib/carried-table.test.mjs', // ORDER 1222 (CW-157): the carried-line contract's table, one test per cell
   'scripts/lib/writeguard-slot.test.mjs', // 655: a snapshot in a -N slot is listed and restored
   'scripts/lib/from-file-bom.test.mjs', // 656 F656-4: the --from and --to-file readers strip a leading byte order mark
   'scripts/lib/estate-evidence.test.mjs', // 670 (T-DREAM-1): the estate evidence lookup, read-only, project-scoped, capped
