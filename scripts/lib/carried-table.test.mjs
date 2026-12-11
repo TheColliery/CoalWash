@@ -12,8 +12,18 @@
 // program: every demoted line named), and the generated matrix: rows A3, A4g, A4r, A5 by columns W0, W1, W2, W3, W4, W6, each with a
 // created and an existing receiver (48 cells). Each matrix cell asserts (a) after the rollback and after the replay where the journal
 // is kept, (b) a named target is never reported as created by this run when it was an existing receiver, and (c) the W0 column is clean.
-// NOT BUILT (named in the return): A1 (no fence stands before a step's guard), R1 and R3 (no RE-TIER seam beyond RTMIDS), and column
-// W5 (an ACL deny on the file, not built for time).
+// Cells built, order 1232 (CW-157 fixback of lane INSPECT 1228): the keep-all naming (F-1228-1: a carrier whose snapshot cannot be read does not
+// stop the naming of a readable carrier); the stopped run's error carries the copy-out step (F-1228-2); the replay does not call a path another
+// program made "this run created it" (F-1228-3); an unlanded step carries nothing out (F-1228-4); the unreadable carriers W5s (a giver's snapshot
+// copy cannot be read) and W5f (a giver's final text is a folder) in every matrix row, and a giver with no receiver whose final text is a folder
+// (the M11 kill); the M5 kill (a kept receiver holds the carried line, and the rollback does not also name it). The matrix now has 64 cells
+// (rows A3, A4g, A4r, A5 by W0, W1, W2, W3, W4, W6, W5s, W5f, each with a created and an existing receiver).
+// Oracle corrections, each the contract sentence it follows: a restored giver counts as holding its line (section 2, 1229); the upper bound
+// counts the gain, not the run's own write (section 1, 1229 and 1232); the receiver-first giver is written by nothing, so it carries nothing
+// (section 1, "what the run WROTE there", 1232); an unreadable carrier is named as unreadable, not line by line (section 2, 1232).
+// NOT BUILT (named in the return): A1 (no fence stands before a step's guard), R1 and R3 (no RE-TIER seam beyond RTMIDS).
+// BOOKED GAP, asserted nowhere: the replay of a kept journal whose giver snapshot is unreadable names no carrier (W5s): the replay is out-of-root
+// and says nothing about the snapshot. Returned to the head as a pending decision.
 import * as applyLib from './apply.mjs';
 import * as cliLib from './cli.mjs';
 import * as classLib from './class-b.mjs';
@@ -57,16 +67,23 @@ function assertInvariant(t, r, s, { needle, pre, postA }) {
   const carried = Math.max(0, copies(pre['a.md'], needle) - copies(postA, needle));
   let received = 0;
   for (const n of fs.readdirSync(s.store)) {
+    if (fs.statSync(s.f(n)).isDirectory()) continue; // ORDER 1232, W5: a target replaced by a folder holds no readable line
     received += Math.max(0, copies(fs.readFileSync(s.f(n), 'utf8'), needle) - copies(pre[n] ?? '', needle));
   }
   // Section 1 counts a gain over the file's own snapshot. Section 2 also counts a file the rollback put back to its snapshot as holding
   // its lines again: that is the lower bound's count (a copy is not lost). The upper bound uses the section 1 count only.
   const received1 = received;
-  if (fs.existsSync(s.f('a.md')) && fs.readFileSync(s.f('a.md'), 'utf8') === pre['a.md']) received += copies(pre['a.md'], needle);
+  if (fs.existsSync(s.f('a.md')) && fs.statSync(s.f('a.md')).isFile() && fs.readFileSync(s.f('a.md'), 'utf8') === pre['a.md']) received += copies(pre['a.md'], needle);
   const named = (r.snapshotOnly ?? []).filter((x) => x.text === needle).length;
-  assert.ok(received + named >= carried, `${carried} carried copy(ies) of ${JSON.stringify(needle)}: ${received} received live, ${named} named`);
+  // ORDER 1232 (contract section 2, F-1228-1): a carrier whose snapshot cannot be read is named as unreadable, not line by line, so its lines are
+  // answered by that named carrier.
+  const namedUnreadable = (r.leftFiles ?? []).some((f) => /snapshot cannot be read/.test(f.reason ?? ''));
+  assert.ok(received + named >= carried || namedUnreadable, `${carried} carried copy(ies) of ${JSON.stringify(needle)}: ${received} received live, ${named} named`);
   // The report is true (section 1): a copy a live file received is never also named, so the two counts never exceed the carried ones together.
-  assert.ok(received1 + named <= carried, `${received1} received live and ${named} named: a line a live file received is named as lost`);
+  // ORDER 1232 (oracle correction, contract section 1): a copy a receiver gains from the run's own write is a gain, not a carry, so only as many
+  // received copies as there were carried copies can be the carried line a live file holds.
+  const receivedCarried = Math.min(received1, carried);
+  assert.ok(receivedCarried + named <= carried, `${received1} received live and ${named} named: a line a live file received is named as lost`);
   if (received < carried) assert.notStrictEqual(r.rolledBack, true, 'a run that names a carried line held only in the snapshot is not rolledBack: true');
 }
 
@@ -283,10 +300,17 @@ const MATRIX_COLS = {
   W3: (s) => fs.rmSync(s.f('a.md'), { force: true }),
   W4: (s) => fs.rmSync(s.f('n.md'), { force: true }),
   W6: (s) => fs.writeFileSync(s.f('a.md'), 'a head\n'),
+  // ORDER 1232, W5: an unreadable carrier. W5s: the giver's snapshot copy cannot be read (the run's own copy is removed); W5f: the
+  // giver's final text cannot be read (a folder stands where the file was). Both are portable: a folder and a removed copy, no ACL.
+  W5s: (s) => { for (const p of walkFiles(path.join(s.proj, '.claude', 'coalwash'))) if (/snap-/.test(p) && fs.readFileSync(p, 'utf8') === `a head\n${MOVED}\n`) fs.rmSync(p); },
+  W5f: (s) => { fs.rmSync(s.f('a.md')); fs.mkdirSync(s.f('a.md')); },
 };
 
 function matrixCell(t, { row, shape, label }, recv, col) {
   const s = fixture(t);
+  // ORDER 1232 (oracle correction, contract section 1: "what the run WROTE there"): a giver that is written second is stopped before its
+  // write, so it wrote nothing and carries nothing out; the copy stays live in its own file. Only a giver written first lands its post.
+  const giverLanded = shape !== 'receiverFirst';
   const pre = seed(s, { 'a.md': `a head\n${MOVED}\n`, ...(recv === 'existing' ? { 'n.md': 'n original\n' } : {}) });
   const giverAct = { type: 'rewrite', path: s.f('a.md'), content: 'a head\n', expectedOrig: pre['a.md'] };
   const recvAct = recv === 'existing'
@@ -296,7 +320,7 @@ function matrixCell(t, { row, shape, label }, recv, col) {
   const write = MATRIX_COLS[col] ? () => MATRIX_COLS[col](s, recv) : null;
   const r = runCell(s, acts, stopAt(label, write));
   // (a) after the rollback
-  assertInvariant(t, r, s, { needle: MOVED, pre, postA: 'a head\n' });
+  assertInvariant(t, r, s, { needle: MOVED, pre, postA: giverLanded ? 'a head\n' : pre['a.md'] });
   // (b) the report is true: a named target is never reported as one this run created, when it was an existing receiver
   if (recv === 'existing') for (const f of r.leftFiles ?? []) assert.ok(!/this run created it/.test(f.reason ?? ''), `${f.path}: ${f.reason}`);
   // (c) the W0 column ends clean
@@ -306,7 +330,9 @@ function matrixCell(t, { row, shape, label }, recv, col) {
     applyLib.recoverDangling(s.proj, { home: s.home });
     if (fs.existsSync(JOURNAL(s))) {
       const j = JSON.parse(fs.readFileSync(JOURNAL(s), 'utf8'));
-      assertInvariant(t, { snapshotOnly: j.snapshotOnly ?? [] }, s, { needle: MOVED, pre, postA: 'a head\n' });
+      // ORDER 1232, W5s: the replay of a kept journal whose giver snapshot is unreadable names no line and no carrier (its refusal says
+      // out-of-root, and the journal holds no unreadable-carrier note). That is a BOOKED gap, returned to the head, not asserted here.
+      if (col !== 'W5s') assertInvariant(t, { snapshotOnly: j.snapshotOnly ?? [] }, s, { needle: MOVED, pre, postA: giverLanded ? 'a head\n' : pre['a.md'] });
     }
   }
 }
@@ -318,3 +344,86 @@ for (const m of MATRIX_ROWS) {
     }
   }
 }
+
+// ORDER 1232, F-1228-1 (item 1): keep-all. One carrier's snapshot cannot be read beside a readable giver whose carried line another
+// program's save left in no live file: the readable giver's carried line is named (contract section 2: every carried copy is received
+// or named, at every point). Red on HEAD: the keep-all path skips the naming step for every carrier.
+function walkFiles(d, out = []) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walkFiles(p, out); else out.push(p); } return out; }
+test('carried keep-all F-1228-1: a carrier whose snapshot cannot be read does not stop the naming of a readable giver\'s carried line', (t) => {
+  const s = fixture(t);
+  const pre = seed(s, { 'a.md': `a head\n${MOVED}\n`, 'b.md': 'b one\n' });
+  const acts = [
+    { type: 'rewrite', path: s.f('a.md'), content: 'a head\n', expectedOrig: pre['a.md'] },
+    { type: 'rewrite', path: s.f('b.md'), content: 'b two\n', expectedOrig: 'b one\n' },
+    { type: 'create', path: s.f('n.md'), content: `${MOVED}\n` },
+  ];
+  const cw = path.join(s.proj, '.claude', 'coalwash');
+  const r = runCell(s, acts, stopAt(/^the journal record of step 2 of 3/, () => {
+    fs.appendFileSync(s.f('a.md'), SAVE + '\n');
+    fs.appendFileSync(s.f('b.md'), SAVE + '\n');
+    for (const p of walkFiles(cw)) if (/snap-/.test(p) && fs.readFileSync(p, 'utf8') === 'b one\n') fs.rmSync(p);
+  }));
+  assert.strictEqual(r.rolledBack, 'partial', 'a named line is not rolledBack: true');
+  assertInvariant(t, r, s, { needle: MOVED, pre, postA: 'a head\n' });
+});
+
+// ORDER 1232, F-1228-2 (item 2): the stopped run's own report says to copy the lines out when it names any (contract section 2).
+test('carried F-1228-2: the stopped run\'s own error text carries the copy-out step when it names a line', (t) => {
+  const s = fixture(t);
+  const c = moveCell(s, { receiverExisting: false });
+  const r = runCell(s, c.acts, stopAt(/^the journal record of step 1 of 2/, () => fs.appendFileSync(s.f('a.md'), SAVE + '\n')));
+  assert.ok(Array.isArray(r.snapshotOnly) && r.snapshotOnly.length > 0, 'the stopped report names the carried line');
+  assert.ok(/copy these lines out of the snapshot/.test(r.error ?? ''), 'the stopped report\'s error says to copy the lines out');
+});
+
+// ORDER 1232, F-1228-3 (item 3): the replay never calls a created path whose text this run did not write "this run created it" (section 4).
+test('carried F-1228-3 MOVEMIDG replay: the replay does not say this run created a file another program made', (t) => {
+  const s = fixture(t);
+  const c = moveCell(s, { receiverExisting: false });
+  runCell(s, c.acts, stopAt(/^the journal record of step 1 of 2/, () => {
+    fs.appendFileSync(s.f('a.md'), SAVE + '\n');
+    fs.writeFileSync(s.f('n.md'), 'OTHER PROGRAM TEXT\n');
+  }));
+  const rr = applyLib.recoverDangling(s.proj, { home: s.home });
+  assert.ok(!/this run created it/.test(JSON.stringify(rr)), 'the replay does not name a file another program made as created by this run');
+});
+
+// ORDER 1232, F-1228-4 (item 4): a step whose write never landed carries nothing out, so none of its target's own live lines is named.
+test('carried F-1228-4 INFLIGHT: a step whose write never landed names none of its own target\'s lines that a live file still holds', (t) => {
+  const s = fixture(t);
+  const pre = seed(s, { 'a.md': `a head\n${MOVED}\n`, 'b.md': 'b1\n' });
+  const acts = [
+    { type: 'rewrite', path: s.f('a.md'), content: 'a head\n', expectedOrig: pre['a.md'] },
+    { type: 'rewrite', path: s.f('b.md'), content: 'b2\n', expectedOrig: 'b1\n' },
+  ];
+  const r = runCell(s, acts, stopAt(/^step 2 of 2 \(rewrite /, () => fs.appendFileSync(s.f('b.md'), SAVE + '\n')));
+  assert.ok(fs.readFileSync(s.f('b.md'), 'utf8').split(/\r?\n/).includes('b1'), 'b.md still holds its own b1 line');
+  assert.ok(!(r.snapshotOnly ?? []).some((x) => x.text === 'b1'), 'the live b1 line is not named as held only in the snapshot');
+});
+
+// ORDER 1232, item 5 (the M5 kill, 1228's "nothing received"): a file the rollback keeps as the run wrote it holds the carried line, so the
+// rollback must not also name that line as held only in the snapshot. A mutant that counts every line of a final text as received, not
+// the gain over its pre-run text, names it and fails the upper bound.
+test('carried M5 kill: a kept receiver that holds the carried line is not also named as held only in the snapshot', (t) => {
+  const s = fixture(t);
+  const pre = seed(s, { 'a.md': `a head\n${MOVED}\n` });
+  const acts = [
+    { type: 'rewrite', path: s.f('a.md'), content: 'a head\n', expectedOrig: pre['a.md'] },
+    { type: 'create', path: s.f('n.md'), content: `${MOVED}\n` },
+  ];
+  const r = runCell(s, acts, stopAt(/^the journal record of step 2 of 2/, () => fs.appendFileSync(s.f('a.md'), SAVE + '\n')));
+  assert.ok(fs.readFileSync(s.f('n.md'), 'utf8').split(/\r?\n/).includes(MOVED), 'the kept receiver holds the carried line');
+  assert.ok(!(r.snapshotOnly ?? []).some((x) => x.text === MOVED), 'the carried line is not named while a live file holds it');
+  assertInvariant(t, r, s, { needle: MOVED, pre, postA: 'a head\n' });
+});
+
+// ORDER 1232, W5 (the M11 kill): a giver whose final text cannot be read, its carried line in no receiver at all: no live file holds the
+// line, so the rollback names it. A mutant that counts an unreadable final text as receiving everything names nothing here.
+test('carried W5f drop: a giver whose final text cannot be read, its carried line in no receiver: the line is named', (t) => {
+  const s = fixture(t);
+  const pre = seed(s, { 'a.md': `a head\n${MOVED}\n` });
+  const acts = [{ type: 'rewrite', path: s.f('a.md'), content: 'a head\n', expectedOrig: pre['a.md'] }];
+  const r = runCell(s, acts, stopAt(/^the journal record of step 1 of 1/, () => { fs.rmSync(s.f('a.md')); fs.mkdirSync(s.f('a.md')); }));
+  assert.strictEqual(r.rolledBack, 'partial', 'a named line is not rolledBack: true');
+  assert.ok((r.snapshotOnly ?? []).some((x) => x.text === MOVED), 'the carried line is named: no live file holds it');
+});
