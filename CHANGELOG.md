@@ -2,11 +2,13 @@
 
 All notable changes to CoalWash are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/) (the version lives in `.claude-plugin/plugin.json`).
 
-## [Unreleased]
+## [1.23.0] - 2026-12-11
+
+A stopped run's rollback puts back only what it wrote, and leaves a file saved meanwhile as it is
 
 ### Security
 
-- When a wash or a RE-TIER run stopped partway, its rollback put back every file it was going to change, the files it had not reached included, and removed every file it had created. A change you or another program saved to one of those files meanwhile was lost, and the report named at most the file that stopped the run. Now the rollback touches only the files the run wrote and still finds as it left them. A file changed meanwhile is left as it is and named in the report, with its snapshot where it has one. A file the run created is removed only where it still holds what the run wrote, and a file the run had not reached is not touched. A rollback that leaves a file keeps the wash's journal. This includes every stop caused by another program saving a file the wash was about to rewrite or delete. The next run then refuses to start until the gauge or you settle that journal. Before, that stop reported a clean rollback and the next run went ahead. — test: `scripts/lib/apply.test.mjs`, `scripts/lib/retier.test.mjs`
+- When a wash or a RE-TIER run stopped partway, its rollback put back every file it was going to change, the files it had not reached included, and removed every file it had created. A change you or another program saved to one of those files meanwhile was lost, and the report named at most the file that stopped the run. Now the rollback touches only the files the run wrote and still finds as it left them. A file changed meanwhile is left as it is and named in the report, with its snapshot where it has one. A file the run created is removed only where it still holds what the run wrote, and a file the run had not reached is not touched. A rollback that leaves a file keeps the wash's journal, and a stop caused by another program saving a file the wash was about to rewrite or delete leaves that file as the other program saved it. The next run then refuses to start, and the session-start gauge refuses to replay the journal; its message names each file it stopped on, the journal and the snapshot folder. To go on, either keep the files as they are now and remove the journal, or copy the original out of the snapshot over each named file, which drops the change saved meanwhile (a file the run created has no original: delete it instead); the next gauge then replays the journal and removes it. Before, that stop reported a clean rollback and the next run went ahead. — test: `scripts/lib/apply.test.mjs`, `scripts/lib/retier.test.mjs`
 
 ## [1.22.2] - 2026-12-11
 
