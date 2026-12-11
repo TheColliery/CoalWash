@@ -2365,7 +2365,7 @@ function recoverDanglingHeld(projectRoot, opts, held) {
         : now !== before && now !== step.post ? (snap && !copy ? 'unverifiable: its snapshot copy cannot be read' : 'changed since the journal was kept')
         : null;
       // ORDER 1208 (F-49W-5): a created file has no original in the snapshot, so the one way back is to delete it, and the reason says so.
-      const createdNote = snap ? '' : '; this run created it, so it has no original in the snapshot and can be deleted instead';
+      const createdNote = snap ? '' : '; this run created it, so it has no original in the snapshot: copy out anything saved in it that you want to keep, then it can be deleted';
       if (reason) { changed.push(p); reasons.push(`${JSON.stringify(p)} (${reason}${createdNote})`); }
     }
     if (changed.length) {
