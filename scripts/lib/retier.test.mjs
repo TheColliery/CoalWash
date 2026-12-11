@@ -2432,3 +2432,68 @@ test('ORDER 1211 M1 RE-TIER after the commit: an unreadable index keeps the over
     assert.deepStrictEqual(lost, [], `every demoted index line is in a live file (lost: ${lost.join(', ')})`);
   } finally { applyHooks.onFence = null; fs.openSync = realOpen; clean(home, proj); }
 });
+
+// ORDER 1218, N1 (the lane INSPECT's bounce; the reviewer's mutant C8): retier-overflow.md EXISTS before the run, so RE-TIER rewrites it and
+// it carries a snapshot row. The restore-side keep in rollbackFromSnapshot must keep it as the run wrote it, not put it back to its pre-run
+// text. Without the keep, the demoted index lines end in no live file. The 1211 M1 rows had no overflow file, so the overflow was always a
+// create and the restore side was never reached. Red with the restore-side keep removed.
+const OVERFLOW_PRE_1218 = '# Overflow\n\n- [[old-ov]] an older demoted line kept from an earlier run\n';
+test('ORDER 1218 N1 RE-TIER after the commit, the overflow file already exists: an index saved by another writer keeps the overflow as the run wrote it, named with its snapshot, and no demoted index line is lost', () => {
+  const { home, proj } = sandbox();
+  const now = Date.now();
+  try {
+    const { dir, overflow } = rt1196Fixture(home, proj);
+    write(overflow, OVERFLOW_PRE_1218);
+    const memPath = path.join(dir, 'MEMORY.md');
+    const before = fs.readFileSync(memPath, 'utf8');
+    const SAVE = 'USER SAVED THIS LINE into the index after the commit';
+    applyHooks.onFence = (w) => { if (w === 'removing the committed journal') fs.appendFileSync(memPath, '\n' + SAVE + '\n'); };
+    let res;
+    try {
+      res = runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home, { indexEnabled: true }), now });
+    } finally { applyHooks.onFence = null; }
+    assert.strictEqual(res.ok, false, runRetierReport(res));
+    assert.notStrictEqual(res.rolledBack, true, runRetierReport(res));
+    assert.ok(fs.readFileSync(memPath, 'utf8').includes(SAVE), 'the save made after the commit stays in the index');
+    const ovNow = fs.readFileSync(overflow, 'utf8');
+    assert.notStrictEqual(ovNow, OVERFLOW_PRE_1218, 'the overflow file is kept as the run wrote it, not put back to its pre-run text');
+    assert.ok(indexLinesIn(ovNow).length > 0, `the overflow file holds the demoted index lines: ${ovNow}`);
+    assert.ok(Array.isArray(res.leftFiles) && res.leftFiles.some((f) => f && path.basename(f.path).toLowerCase() === 'retier-overflow.md' && typeof f.snapshot === 'string' && /kept as this run wrote it/.test(f.reason)), `the overflow file is named with the kept reason and its snapshot path: ${JSON.stringify(res.leftFiles)}`);
+    const live = fs.readFileSync(memPath, 'utf8') + ovNow;
+    const lost = indexLinesIn(before).filter((l) => !live.includes(l));
+    assert.deepStrictEqual(lost, [], `every demoted index line is in a live file (lost: ${lost.join(', ')})`);
+  } finally { applyHooks.onFence = null; clean(home, proj); }
+});
+
+test('ORDER 1218 N1 RE-TIER after the commit, the overflow file already exists: an unreadable index keeps the overflow as the run wrote it, named with its snapshot, and no demoted index line is lost', () => {
+  const { home, proj } = sandbox();
+  const now = Date.now();
+  const realOpen = fs.openSync;
+  let committed = false;
+  try {
+    const { dir, overflow } = rt1196Fixture(home, proj);
+    write(overflow, OVERFLOW_PRE_1218);
+    const memPath = path.join(dir, 'MEMORY.md');
+    const before = fs.readFileSync(memPath, 'utf8');
+    applyHooks.onFence = (w) => { if (w === 'removing the committed journal') committed = true; };
+    fs.openSync = (p, flags, ...rest) => {
+      const writeBits = fs.constants.O_WRONLY | fs.constants.O_RDWR;
+      const readOnly = flags === undefined || flags === 'r' || flags === 'rs' || (typeof flags === 'number' && (flags & writeBits) === 0);
+      if (committed && String(p) === memPath && readOnly) { const e = new Error('EACCES: injected post-commit read fault on the index'); e.code = 'EACCES'; throw e; }
+      return realOpen(p, flags, ...rest);
+    };
+    let res;
+    try {
+      res = runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home, { indexEnabled: true }), now });
+    } finally { applyHooks.onFence = null; fs.openSync = realOpen; }
+    assert.strictEqual(res.ok, false, runRetierReport(res));
+    assert.notStrictEqual(res.rolledBack, true, runRetierReport(res));
+    const ovNow = fs.readFileSync(overflow, 'utf8');
+    assert.notStrictEqual(ovNow, OVERFLOW_PRE_1218, 'the overflow file is kept as the run wrote it, not put back to its pre-run text');
+    assert.ok(indexLinesIn(ovNow).length > 0, `the overflow file holds the demoted index lines: ${ovNow}`);
+    assert.ok(Array.isArray(res.leftFiles) && res.leftFiles.some((f) => f && path.basename(f.path).toLowerCase() === 'retier-overflow.md' && typeof f.snapshot === 'string' && /kept as this run wrote it/.test(f.reason)), `the overflow file is named with the kept reason and its snapshot path: ${JSON.stringify(res.leftFiles)}`);
+    const live = fs.readFileSync(memPath, 'utf8') + ovNow;
+    const lost = indexLinesIn(before).filter((l) => !live.includes(l));
+    assert.deepStrictEqual(lost, [], `every demoted index line is in a live file (lost: ${lost.join(', ')})`);
+  } finally { applyHooks.onFence = null; fs.openSync = realOpen; clean(home, proj); }
+});
