@@ -6996,4 +6996,54 @@ test('ORDER 1208 CW-157 gauge: a refused created file says it has no original in
   assert.notStrictEqual(rec.recovered, 'rolled-back', JSON.stringify(rec));
   assert.ok(String(rec.error || '').includes(JSON.stringify(c)), `the gauge names the created file: ${rec.error}`);
   assert.ok(/no original/.test(String(rec.error || '')) && /can be deleted/.test(String(rec.error || '')), `the gauge says a created file has no original and can be deleted: ${rec.error}`);
+  // ORDER 1211 (L2, the head's ruling): the note must not tell a user to delete a file that holds their own save without first copying it out.
+  assert.ok(/copy out anything saved in it/.test(String(rec.error || '')), `the gauge says to copy out anything saved in the file first: ${rec.error}`);
+}));
+
+// ---------------------------------------------------------------------------
+// ORDER 1211, CW-157 kept-line witnesses (the lane INSPECT's L1, the reviewer's witnesses MOVEEXIST, CHAIN and UNREADSNAP, from its w.mjs).
+// Each row names the contract sentence it pins: a kept rewrite of an existing file; the fixed point; the unreadable-snapshot keep-all branch.
+// Seam: onFence, as the ORDER 1208 rows above.
+// ---------------------------------------------------------------------------
+test('ORDER 1211 CW-157 kept rewrite: a line moved into an EXISTING file is kept as the run wrote it when the file it came from is saved by another writer', () => cw157((proj, store) => {
+  const a = path.join(store, 'a.md'); const b = path.join(store, 'b.md');
+  write(a, 'a head\nLINE-L\n'); write(b, 'b head\n');
+  const r = cw1208Abort(proj, store, [
+    { type: 'rewrite', path: a, content: 'a head\n', expectedOrig: 'a head\nLINE-L\n' },
+    { type: 'rewrite', path: b, content: 'b head\nLINE-L\n', expectedOrig: 'b head\n' },
+  ], () => fs.writeFileSync(a, 'a head\nUSER SAVE\n'));
+  assert.notStrictEqual(r.rolledBack, true, JSON.stringify(r));
+  assert.strictEqual(fs.readFileSync(b, 'utf8'), 'b head\nLINE-L\n', 'the rewritten file that holds the moved line is kept as the run wrote it, not restored');
+  assert.ok(cw157Left(r, b) || (Array.isArray(r.leftFiles) && r.leftFiles.some((f) => f.path === b)), `the kept file is named: ${JSON.stringify(r.leftFiles)}`);
+}));
+
+test('ORDER 1211 CW-157 fixed point: a kept file\'s own carried line keeps a third, created file that holds it', () => cw157((proj, store) => {
+  const a = path.join(store, 'a.md'); const b = path.join(store, 'b.md'); const c = path.join(store, 'c.md');
+  write(a, 'a head\nLINE-L\n'); write(b, 'b head\nLINE-M\n');
+  const r = cw1208Abort(proj, store, [
+    { type: 'rewrite', path: a, content: 'a head\n', expectedOrig: 'a head\nLINE-L\n' },
+    { type: 'rewrite', path: b, content: 'b head\nLINE-L\n', expectedOrig: 'b head\nLINE-M\n' },
+    { type: 'create', path: c, content: 'LINE-M\n' },
+  ], () => fs.writeFileSync(a, 'a head\nUSER SAVE\n'));
+  assert.notStrictEqual(r.rolledBack, true, JSON.stringify(r));
+  assert.strictEqual(fs.readFileSync(b, 'utf8'), 'b head\nLINE-L\n', 'b holds the line a took out, so it stays as the run wrote it');
+  assert.strictEqual(fs.readFileSync(c, 'utf8'), 'LINE-M\n', 'c holds the line b took out, so the fixed point keeps it too');
+  assert.ok(cw1196Left(r, c), `c is named with no snapshot: ${JSON.stringify(r.leftFiles)}`);
+}));
+
+test('ORDER 1211 CW-157 unreadable snapshot: a left file whose snapshot cannot be read keeps every other written step, since the lines it took out are unknown', () => cw157((proj, store) => {
+  const a = path.join(store, 'a.md'); const b = path.join(store, 'b.md');
+  write(a, 'a head\nLINE-L\n'); write(b, 'b head\nDEAD-LINK\n');
+  const r = cw1208Abort(proj, store, [
+    { type: 'rewrite', path: a, content: 'a head\n', expectedOrig: 'a head\nLINE-L\n' },
+    { type: 'rewrite', path: b, content: 'b head\n', expectedOrig: 'b head\nDEAD-LINK\n' },
+  ], () => {
+    fs.writeFileSync(a, 'a head\nUSER SAVE\n');
+    const j = JSON.parse(fs.readFileSync(path.join(txDirFor(proj), 'journal.json'), 'utf8'));
+    const man = JSON.parse(fs.readFileSync(path.join(j.snapDir, 'manifest.json'), 'utf8'));
+    const row = man.find((x) => path.basename(x.original) === 'a.md');
+    fs.rmSync(path.join(j.snapDir, row.snap));
+  });
+  assert.notStrictEqual(r.rolledBack, true, JSON.stringify(r));
+  assert.strictEqual(fs.readFileSync(b, 'utf8'), 'b head\n', 'b, an unrelated written file, is kept as the run wrote it: the lines a took out are unknown');
 }));
