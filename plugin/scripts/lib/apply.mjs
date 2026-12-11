@@ -1164,6 +1164,16 @@ export function receivedCopies(finalText, snapText) {
 // ORDER 1225, item 2 (CW-157 contract section 2): the lines a kept journal names as held only in its snapshot, and the sentence each
 // surface that reports a kept journal prints. The journal is untrusted, so an entry is taken only when its fields have the right type,
 // and only its path, its snapshot and its line number are printed, never its text (CWE-117: JSON.stringify neutralizes CR and LF).
+// ORDER 1234, F-1233-2: a target whose snapshot could not be read when the run rolled back. The lines it took out are unknown, so the step is to
+// copy out its snapshot by hand (the snapshot is named), never a line list. Shared by the stopped report, the replay and the new-run refusal.
+export function unreadableCarrierNote(list) {
+  if (!Array.isArray(list)) return '';
+  const ok = list.filter((x) => x && typeof x.path === 'string');
+  if (!ok.length) return '';
+  const named = ok.map((x) => `${JSON.stringify(x.path)}${typeof x.snapshot === 'string' ? ` (snapshot ${JSON.stringify(x.snapshot)})` : ''}`).join('; ');
+  return ` ${ok.length} target(s) whose snapshot could not be read when this run rolled back, so the lines they took out are unknown: copy out each one's snapshot by hand before you remove the journal: ${named}.`;
+}
+
 export function snapshotOnlyNote(list) {
   if (!Array.isArray(list)) return '';
   const ok = list.filter((x) => x && typeof x.path === 'string' && typeof x.snapshot === 'string' && Number.isInteger(x.line) && x.line > 0);
@@ -1663,7 +1673,7 @@ export function applyPlan(plan, opts = {}) {
       const pending = readTxJournal(txDir);
       if (pending.kind === 'dangling' || pending.kind === 'unreadable') {
         const state = pending.kind === 'dangling' ? `status '${pending.status}'` : `unreadable (${pending.why})`;
-        return { ok: false, refusedDanglingJournal: true, error: `a kept or unfinished journal stands at ${journalPath} (${state}): this run is refused and wrote no journal or snapshot; the journal and its snapshot are left as they are. Run the recovery (gauge) to settle them, or read them by hand${snapshotOnlyNote(pending.snapshotOnly)}` };
+        return { ok: false, refusedDanglingJournal: true, error: `a kept or unfinished journal stands at ${journalPath} (${state}): this run is refused and wrote no journal or snapshot; the journal and its snapshot are left as they are. Run the recovery (gauge) to settle them, or read them by hand${snapshotOnlyNote(pending.snapshotOnly)}${unreadableCarrierNote(pending.unreadableCarriers)}}` };
       }
       fence('the preflight snapshot retention');
       sweepSnapshots(txDir, opts.keepSnapshots == null ? KEEP_SNAPSHOTS : opts.keepSnapshots, pending);
@@ -1774,6 +1784,9 @@ export function applyPlan(plan, opts = {}) {
       let leftFiles = []; // ORDER 1192: the targets the rollback left as they are, each named with its snapshot
       // ORDER 1222 (CW-157 section 2): a carried line no file the rollback leaves holds is named here, with its snapshot and line number.
       let snapshotOnly = [];
+      // ORDER 1234, F-1233-2: the targets whose snapshot could not be read at the rollback, named with their snapshot, so the kept journal and
+      // the stopped report say what the run knew (the lines are unknown: the copy-out step names the snapshot, not the lines).
+      let unreadableCarriers = [];
       // ORDER 1222 (CW-157 section 4): the steps whose write RETURNED. A step attempted but not landed never wrote its target.
       const landedSteps = new Set();
       // Returns the count of snapshot restores that FAILED — a non-zero count
@@ -1789,6 +1802,7 @@ export function applyPlan(plan, opts = {}) {
         const stepOfTarget = new Map(journal.steps.filter((s) => s.type !== 'create').map((s) => [s.path, s])); // ORDER 1192: a row's step
         leftFiles = [];
         snapshotOnly = [];
+        unreadableCarriers = [];
         // ORDER 1208, CW-157 (F-49W-1): two passes. This pass only JUDGES every target, with no write. A target this run never wrote is
         // not touched; a target already holding its snapshot needs nothing; one holding its post is put back (a created file is removed);
         // anything else, or one that cannot be read, is left as it is, named and counted, and seeds the keep set below.
@@ -1836,6 +1850,8 @@ export function applyPlan(plan, opts = {}) {
         const allUndos = undos.concat(createdUndos);
         const detail = carriedLineKeepDetail(seeds, allUndos);
         const keep = detail.keep;
+        // ORDER 1234, F-1233-2: each target whose snapshot cannot be read, with the snapshot path the run had for it (null if it had none).
+        { const snapPathOf = new Map([...seeds, ...allUndos].map((t) => [t.key, t.snapPath ?? null])); unreadableCarriers = detail.unreadable.map((k) => ({ path: k, snapshot: snapPathOf.get(k) ?? null })); }
         for (const u of allUndos) {
           if (!keep.has(u.key)) continue;
           leftFiles.push({ path: u.key, reason: `kept as this run wrote it: it holds lines this run took out of ${keep.get(u.key)}`, snapshot: u.snapPath });
@@ -1914,6 +1930,7 @@ export function applyPlan(plan, opts = {}) {
         journal.status = failed ? 'rollback-failed' : 'rolled-back';
         if (failed) for (const s of journal.steps) noteKeptState(s, s.path); // T-36B-L1: this journal is kept
         if (snapshotOnly.length) journal.snapshotOnly = snapshotOnly; // ORDER 1225 item 2: the kept journal names the lines only its snapshot holds
+        if (unreadableCarriers.length) journal.unreadableCarriers = unreadableCarriers; // ORDER 1234, F-1233-2: the replay names them too
         fence(`the rollback's journal record (the rollback after: ${cause})`, `the rollback had tried every restore from ${snapDir} and every removal of a created file (${failed} failed), and its own journal record was not written; the journal on disk still says the run was applying unless another run has since written its own over it`);
         try { writeJournal(journal); } catch (e) {
           journalUnrecorded = `the rollback's journal record could not be written to ${journalPath} (${(e && e.code) || (e && e.message)}): the journal on disk still says the run was applying, so the next recoverDangling runs this rollback again from ${snapDir}, over the targets unchanged since the journal was kept (a changed target stops that replay and is named)`;
@@ -1974,7 +1991,7 @@ export function applyPlan(plan, opts = {}) {
         const failed = rollback(e.message);
         // ORDER 1192: the files the rollback left as they are, named with their snapshot; a result that names any is never rolledBack: true.
         const leftNote = leftFiles.length ? ` Left as they are, each with its snapshot: ${leftFiles.map((f) => `${JSON.stringify(f.path)} (${f.reason}; snapshot ${JSON.stringify(f.snapshot)})`).join('; ')}.` : '';
-        const res = failed ? { ok: false, rolledBack: 'partial', restoreFailures: failed, ...(leftFiles.length ? { leftFiles } : {}), ...(snapshotOnly.length ? { snapshotOnly } : {}), error: `apply failed AND rollback left ${failed} item(s) in a mixed state (an original that could not be restored, a created file that could not be removed, or a stranded tmp) — memory may be mixed; snapshot kept at ${snapDir}: ${e.message}${leftNote}${snapshotOnlyNote(snapshotOnly)}` }
+        const res = failed ? { ok: false, rolledBack: 'partial', restoreFailures: failed, ...(leftFiles.length ? { leftFiles } : {}), ...(snapshotOnly.length ? { snapshotOnly } : {}), error: `apply failed AND rollback left ${failed} item(s) in a mixed state (an original that could not be restored, a created file that could not be removed, or a stranded tmp) — memory may be mixed; snapshot kept at ${snapDir}: ${e.message}${leftNote}${snapshotOnlyNote(snapshotOnly)}${unreadableCarrierNote(unreadableCarriers)}` }
           : { ok: false, rolledBack: true, error: `apply failed at a step — snapshot restored: ${e.message}` };
         return journalUnrecorded ? { ...res, journalUnrecorded, error: withSentence(res.error, journalUnrecorded) } : res;
       }
@@ -2465,11 +2482,12 @@ function recoverDanglingHeld(projectRoot, opts, held) {
       // ORDER 1232, F-1228-3 (contract section 4): "this run created it" only where the run's own create step landed (the journal records it
       // done). A path another program had already made, whose create the guard refused, was never created by this run, so it gets no such
       // claim. (ORDER 1208's case, a create that landed and was then saved into, keeps the note: the run did create that file.)
-      const createdNote = snap || !step || step.status !== 'done' ? '' : '; this run created it, so it has no original in the snapshot: copy out anything saved in it that you want to keep, then it can be deleted';
+      // ORDER 1234, F-1233-3 (section 4, second sentence): a created path whose create did not land is named as one this run may not have created.
+      const createdNote = snap ? '' : !step || step.status !== 'done' ? '; this run may not have created it (its create did not land), so the replay does not say it did' : '; this run created it, so it has no original in the snapshot: copy out anything saved in it that you want to keep, then it can be deleted';
       if (reason) { changed.push(p); reasons.push(`${JSON.stringify(p)} (${reason}${createdNote})`); }
     }
     if (changed.length) {
-      return { recovered: 'none', refusedChanged: changed, error: `refusing to replay: ${reasons.join('; ')}. Nothing was restored or removed; journal + snapshot kept at ${snapDir}. To keep the files as they are, remove ${journalPath}; an original can be copied out of the snapshot by hand${snapshotOnlyNote(journal.snapshotOnly)}` };
+      return { recovered: 'none', refusedChanged: changed, error: `refusing to replay: ${reasons.join('; ')}. Nothing was restored or removed; journal + snapshot kept at ${snapDir}. To keep the files as they are, remove ${journalPath}; an original can be copied out of the snapshot by hand${snapshotOnlyNote(journal.snapshotOnly)}${unreadableCarrierNote(journal.unreadableCarriers)}` };
     }
     let restored = 0, failed = 0, refused = 0, refusedPinned = 0, refusedGit = 0;
     const replayed = new Set(); // CWK-162 B8: each distinct target is replayed once, however many manifest rows name it
