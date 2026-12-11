@@ -3,12 +3,21 @@
 // more than its own pre-run text did; a giver CARRIES a line out as many times as its snapshot holds it more than what the run
 // wrote there holds it. The invariant (a): the carried copies are received by live files or named in the report. (b): the report is
 // true. (c): a clean control ends rolledBack: true with nothing named.
-// Cells built: A4g W0 (control), A4g W1 created (MOVEMID), A4g W1 existing (MOVEEXISTMID), A4g W2 on a create (MOVEMIDG), A2 W1 on
-// a create (the step's own fence), A2 W1 on the giver in flight (INFLIGHT: the reason), A5 W0 (control), A5 W1 trailing blanks
-// trimmed (MOVETRIM), A5 W1 duplicate line (DUPMOVE), A5 W1 common line (COMMONC).
-// NOT BUILT (named in the return): RTMIDS (R2, RE-TIER fixture) and the rest of section 5's matrix (A1, A3, A4r, R1, R3).
+// Cells built, order 1222 and 1224: A4g W0 (control), A4g W1 created (MOVEMID), A4g W1 existing (MOVEEXISTMID), A4g W2 on a create
+// (MOVEMIDG), A2 W1 on a create (the step's own fence), A2 W1 on the giver in flight (INFLIGHT: the reason), A5 W0 (control), A5 W1
+// trailing blanks trimmed (MOVETRIM), A5 W1 duplicate line (DUPMOVE), A5 W1 common line (COMMONC).
+// Cells built, order 1225 (the written step): the kept journal's snapshotOnly field, the preflight sentence, the replay refusal and
+// the partial result, gauge --json through recoverDangling, and the note builder.
+// Cells built, order 1229: R2 W1 RTMIDS (RE-TIER stopped between its index write and its overflow write, the index saved by another
+// program: every demoted line named), and the generated matrix: rows A3, A4g, A4r, A5 by columns W0, W1, W2, W3, W4, W6, each with a
+// created and an existing receiver (48 cells). Each matrix cell asserts (a) after the rollback and after the replay where the journal
+// is kept, (b) a named target is never reported as created by this run when it was an existing receiver, and (c) the W0 column is clean.
+// NOT BUILT (named in the return): A1 (no fence stands before a step's guard), R1 and R3 (no RE-TIER seam beyond RTMIDS), and column
+// W5 (an ACL deny on the file, not built for time).
 import * as applyLib from './apply.mjs';
 import * as cliLib from './cli.mjs';
+import * as classLib from './class-b.mjs';
+import * as retierLib from './retier.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert';
 import fs from 'node:fs';
@@ -50,10 +59,14 @@ function assertInvariant(t, r, s, { needle, pre, postA }) {
   for (const n of fs.readdirSync(s.store)) {
     received += Math.max(0, copies(fs.readFileSync(s.f(n), 'utf8'), needle) - copies(pre[n] ?? '', needle));
   }
+  // Section 1 counts a gain over the file's own snapshot. Section 2 also counts a file the rollback put back to its snapshot as holding
+  // its lines again: that is the lower bound's count (a copy is not lost). The upper bound uses the section 1 count only.
+  const received1 = received;
+  if (fs.existsSync(s.f('a.md')) && fs.readFileSync(s.f('a.md'), 'utf8') === pre['a.md']) received += copies(pre['a.md'], needle);
   const named = (r.snapshotOnly ?? []).filter((x) => x.text === needle).length;
   assert.ok(received + named >= carried, `${carried} carried copy(ies) of ${JSON.stringify(needle)}: ${received} received live, ${named} named`);
   // The report is true (section 1): a copy a live file received is never also named, so the two counts never exceed the carried ones together.
-  assert.ok(received + named <= carried, `${received} received live and ${named} named: a line a live file received is named as lost`);
+  assert.ok(received1 + named <= carried, `${received1} received live and ${named} named: a line a live file received is named as lost`);
   if (received < carried) assert.notStrictEqual(r.rolledBack, true, 'a run that names a carried line held only in the snapshot is not rolledBack: true');
 }
 
@@ -220,3 +233,88 @@ test('the note builder prints nothing for no lines and ignores a malformed entry
   assert.strictEqual(applyLib.snapshotOnlyNote(undefined), '');
   assert.strictEqual(applyLib.snapshotOnlyNote([{ path: 1 }, null, { path: 'p', snapshot: 's', line: 'x', text: 't' }]), '');
 });
+
+// ORDER 1229 (B1, B2): RTMIDS and the matrix. Generated: rows A3, A4g, A4r, A5 by columns W0, W1, W2, W3, W4, W6, each with a created
+// and an existing receiver. NOT BUILT (named in the header): A1 (no fence stands before a step's guard), R1 and R3 (no RE-TIER seam),
+// and column W5 (an ACL deny is not built here, for time). Each cell asserts (a) the invariant after the rollback and after the replay
+// where the journal is kept, (b) the report is true, and (c) the W0 column ends clean.
+
+const RE_TIER_OPTS = (home, proj) => ({ projectRoot: proj, home, retier: { targetTokens: 500, armPct: 20, disarmPct: 10, headroomPct: 10 }, estate: { compressAfterDays: 14, purgeAfterDays: 180, deleteCold: false, archiveDir: path.join(home, 'archive'), indexEnabled: true }, now: Date.now() });
+
+// B1, RTMIDS (R2 W1): RE-TIER stops after its index write and before its overflow write, and another program saves the index. The
+// demoted index lines are carried out of MEMORY.md and no live file holds them: each must be NAMED. Red on 81d5f92 (no name).
+test('carried R2 W1 RTMIDS: RE-TIER stopped between its index write and its overflow write, index saved by another program: every demoted line is named', (t) => {
+  const s = fixture(t);
+  const mem = path.join(s.home, '.claude', 'projects', classLib.ccProjectSlug(s.proj), 'memory');
+  fs.mkdirSync(mem, { recursive: true });
+  const idx = ['# Memory index', '', '- [Alpha topic](alpha-topic.md) — the referenced pointer [[flock-law]] v9.9.9'];
+  for (let i = 0; i < 24; i++) idx.push(`- [[uniq-${i}]] bullet ${i} — a long index line carrying enough prose to be worth demoting when the envelope arms [[flock-law]] v9.9.9 key-${i}`);
+  const memPath = path.join(mem, 'MEMORY.md');
+  fs.writeFileSync(memPath, idx.join('\n') + '\n');
+  fs.writeFileSync(path.join(mem, 'alpha-topic.md'), 'ALPHA referenced by the index.\n');
+  let a = '# topicA\n\n'; for (let i = 0; i < 20; i++) a += `- [[a${i}]] co-anchor\n- [[a${i}]] again\n`; a += '- [[split anchor]] here\n- [[split anchor]] again\n';
+  let b = '# topicB\n\n'; for (let i = 0; i < 20; i++) b += `- [[b${i}]] co-anchor\n- [[b${i}]] again\n`; b += '- [[split anchor]] once\n';
+  fs.writeFileSync(path.join(mem, 'topic-a.md'), a); fs.writeFileSync(path.join(mem, 'topic-b.md'), b);
+  const preIndexLines = idx.filter((l) => /uniq-/.test(l));
+  applyLib.__testHooks.onFence = (w) => {
+    if (/^the journal record of step 1 of/.test(w)) { fs.appendFileSync(memPath, '\n' + SAVE + '\n'); throw new Error('LAB ABORT (RTMIDS) after step 1'); }
+  };
+  let r;
+  try { r = retierLib.runRetier(RE_TIER_OPTS(s.home, s.proj)); } finally { applyLib.__testHooks.onFence = null; }
+  assert.strictEqual(r.rolledBack, 'partial', 'the run names a demoted line, so it is not rolledBack: true');
+  const liveText = fs.readdirSync(mem).map((n) => fs.readFileSync(path.join(mem, n), 'utf8')).join('\n');
+  const demoted = preIndexLines.filter((l) => !liveText.split('\n').includes(l));
+  assert.ok(demoted.length > 0, 'the fixture demotes some index lines');
+  const named = (r.snapshotOnly ?? []).map((x) => x.text);
+  assert.deepStrictEqual([...named].sort(), [...demoted].sort(), 'every demoted line is named, and only those');
+});
+
+// The matrix: a plan with one line carried out of a giver into a receiver. Rows give the stop; columns give what another program did.
+const MATRIX_ROWS = [
+  { row: 'A3', shape: 'giverFirst', label: /^the journal record of step 1 of 2/ },
+  { row: 'A4g', shape: 'giverFirst', label: /^step 2 of 2 \(/ },
+  { row: 'A4r', shape: 'receiverFirst', label: /^step 2 of 2 \(/ },
+  { row: 'A5', shape: 'giverFirst', label: /^the journal record of step 2 of 2/ },
+];
+const MATRIX_COLS = {
+  W0: null,
+  W1: (s) => fs.appendFileSync(s.f('a.md'), SAVE + '\n'),
+  W2: (s, recv) => (recv === 'existing' ? fs.appendFileSync(s.f('n.md'), SAVE + '\n') : fs.writeFileSync(s.f('n.md'), SAVE + '\n')),
+  W3: (s) => fs.rmSync(s.f('a.md'), { force: true }),
+  W4: (s) => fs.rmSync(s.f('n.md'), { force: true }),
+  W6: (s) => fs.writeFileSync(s.f('a.md'), 'a head\n'),
+};
+
+function matrixCell(t, { row, shape, label }, recv, col) {
+  const s = fixture(t);
+  const pre = seed(s, { 'a.md': `a head\n${MOVED}\n`, ...(recv === 'existing' ? { 'n.md': 'n original\n' } : {}) });
+  const giverAct = { type: 'rewrite', path: s.f('a.md'), content: 'a head\n', expectedOrig: pre['a.md'] };
+  const recvAct = recv === 'existing'
+    ? { type: 'rewrite', path: s.f('n.md'), content: `n original\n${MOVED}\n`, expectedOrig: 'n original\n' }
+    : { type: 'create', path: s.f('n.md'), content: `${MOVED}\n` };
+  const acts = shape === 'giverFirst' ? [giverAct, recvAct] : [recvAct, giverAct];
+  const write = MATRIX_COLS[col] ? () => MATRIX_COLS[col](s, recv) : null;
+  const r = runCell(s, acts, stopAt(label, write));
+  // (a) after the rollback
+  assertInvariant(t, r, s, { needle: MOVED, pre, postA: 'a head\n' });
+  // (b) the report is true: a named target is never reported as one this run created, when it was an existing receiver
+  if (recv === 'existing') for (const f of r.leftFiles ?? []) assert.ok(!/this run created it/.test(f.reason ?? ''), `${f.path}: ${f.reason}`);
+  // (c) the W0 column ends clean
+  if (col === 'W0') assertClean(r);
+  // (a) again after the replay, where the journal is kept
+  if (fs.existsSync(JOURNAL(s))) {
+    applyLib.recoverDangling(s.proj, { home: s.home });
+    if (fs.existsSync(JOURNAL(s))) {
+      const j = JSON.parse(fs.readFileSync(JOURNAL(s), 'utf8'));
+      assertInvariant(t, { snapshotOnly: j.snapshotOnly ?? [] }, s, { needle: MOVED, pre, postA: 'a head\n' });
+    }
+  }
+}
+
+for (const m of MATRIX_ROWS) {
+  for (const recv of ['created', 'existing']) {
+    for (const col of Object.keys(MATRIX_COLS)) {
+      test(`carried ${m.row} ${col} ${recv} receiver: the carried line is live or named, and the report is true`, (t) => matrixCell(t, m, recv, col));
+    }
+  }
+}
