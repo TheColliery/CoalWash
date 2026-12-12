@@ -801,14 +801,20 @@ const letters = (i) => { let out = ''; let n = i; do { out = String.fromCharCode
 // A surface names a carried line when it carries the line, or its snapshot line number with the snapshot, and the copy-out step; or, past the
 // record's cap, when it names the GIVER with the count of lines it did not record and a whole-snapshot copy-out (the file's snapshot named).
 // In a refusal, either copy-out comes BEFORE the step that removes the journal.
-function assertLineOrGiverCopyOut(e, s, pre, label) {
+// ORDER 1257, F-1256-1: `removeStep` says whether the surface carries a step that removes the journal (the replay does, the preflight does not).
+// Where it does, the step must exist and the copy-out must come before it; where it does not, the cut sentence's own words ("by hand before you
+// remove the journal.", asserted to the sentence's end below) are the ordering. JOURNAL(s) stays UNRESOLVED: the product spells the journal from
+// the project root as given.
+function assertLineOrGiverCopyOut(e, s, pre, label, { removeStep }) {
   const lineNamed = surfaceNames(e, { needle: MOVED, pre });
   // The product prints the giver by its RESOLVED physical path (a runner's temp root can be an alias: 8.3 RUNNER~1, /var -> /private/var).
   const giver = JSON.stringify(fs.realpathSync.native(s.f('a.md')));
-  const cutNamed = new RegExp(`\\d+ more line\\(s\\) of ${giver.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')} were not recorded: copy that file out of the snapshot \\(".*?snap-`).test(e);
+  const cutNamed = new RegExp(`\\d+ more line\\(s\\) of ${giver.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')} were not recorded: copy that file out of the snapshot \\(".*?snap-[^"]*"\\) by hand before you remove the journal\\.`).test(e);
   assert.ok(lineNamed || cutNamed, `${label}: the line past the cap is named nowhere and the giver is not named with a whole-snapshot copy-out: ${e}`);
   const goOn = e.indexOf(`remove ${JOURNAL(s)}`);
   const copyAt = lineNamed ? e.search(/copy these lines out/i) : e.search(/more line\(s\) of/);
+  if (removeStep) assert.ok(goOn >= 0, `${label}: the replay names no remove <journal> step: ${e}`);
+  else assert.strictEqual(goOn, -1, `${label}: the preflight names a remove <journal> step, which it must not: ${e}`);
   if (goOn >= 0) assert.ok(copyAt >= 0 && copyAt < goOn, `${label}: the copy-out step does not come before the step that removes the journal: ${e}`);
 }
 
@@ -826,10 +832,10 @@ test('carried exit-path C9 (F-1252-1): more than 2,000 carried copies, a process
   assert.strictEqual(liveWith(s, MOVED).length, 0, 'the fixture: the giver wrote the line out and no file holds it');
   const rec = replayAfterDeath(s);
   assert.strictEqual(rec.recovered, 'none', 'the saved giver refuses the replay');
-  assertLineOrGiverCopyOut(String(rec.error), s, pre, 'C9 replay');
+  assertLineOrGiverCopyOut(String(rec.error), s, pre, 'C9 replay', { removeStep: true });
   const run = applyLib.applyPlan({ projectRoot: s.proj, roots: [s.store], actions: [{ type: 'create', path: s.f('z.md'), content: 'z\n' }], sessionId: 'c9-preflight' }, { projectRoot: s.proj, home: s.home });
   assert.strictEqual(run.refusedDanglingJournal, true, 'the new run is refused while the journal stands');
-  assertLineOrGiverCopyOut(String(run.error), s, pre, 'C9 preflight');
+  assertLineOrGiverCopyOut(String(run.error), s, pre, 'C9 preflight', { removeStep: false });
 });
 
 test('carried exit-path C10 control (F-1252-2): the in-process stop of the common-line plan names a.md\'s copy', (t) => {
