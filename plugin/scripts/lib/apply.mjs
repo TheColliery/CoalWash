@@ -1271,6 +1271,14 @@ export function namedLines(snapshotOnly, missing) {
 }
 // ORDER 1253: the snapshot copies of a kept journal by target (physical path), read bounded and contained to the transaction directory, for
 // the surface that has no judge of its own (a new run's preflight). null = that copy cannot be read.
+// CW-161 bounce 2 (F-1282-1): a wash copy is read only when its snapshot FOLDER resolves inside the tx folder. The folder is judged by its
+// resolution, so a folder swapped for a junction or link out of the tx folder is no copy of this run: the cause is named, and nothing is read.
+function snapshotCopyInTx(snapDir, txDir, name, maxBytes) {
+  const snapPhys = physicalOrNull(snapDir);
+  const txPhys = physicalOrNull(txDir);
+  if (!snapPhys || !txPhys || snapPhys === txPhys || !containedIn(snapPhys, [txPhys])) return { missing: 'not in the snapshot folder' };
+  return snapshotCopy(snapPhys, name, maxBytes);
+}
 export function snapTextsOf(snapDir, txDir) {
   const out = new Map();
   try {
@@ -1280,7 +1288,7 @@ export function snapTextsOf(snapDir, txDir) {
       if (!m || typeof m.original !== 'string' || typeof m.snap !== 'string') continue;
       const q = physicalForCreate(path.resolve(m.original));
       // CW-161 (ORDER 1279): a copy that is a link, a hard link or unreadable is no text, so its line counts as unknown, never as held.
-      const b = q ? snapshotCopy(physicalOrNull(snapDir), m.snap, MAX_DOC_BYTES).buf || null : null;
+      const b = q ? snapshotCopyInTx(snapDir, txDir, m.snap, MAX_DOC_BYTES).buf || null : null;
       if (q) out.set(q, b ? b.toString('utf8') : null);
     }
   } catch { /* a manifest that cannot be read leaves every copy unread, so nothing counts as received */ }
@@ -1943,7 +1951,7 @@ export function applyPlan(plan, opts = {}) {
           const now = replayState(m.original, step.type);
           // CW-161 (ORDER 1279): the copy is judged by its own entry (snapshotCopy): a link, a hard link or an unreadable entry at its name is
           // no copy, and the reason names that cause, never a generic "cannot be read".
-          const copyRes = snapshotCopy(physicalOrNull(snapDir), m.snap, MAX_DOC_BYTES);
+          const copyRes = snapshotCopyInTx(snapDir, txDir, m.snap, MAX_DOC_BYTES);
           const copyNow = copyRes.buf || null;
           if (now !== null && copyNow && now === digest(copyNow)) continue;
           const snapText = copyNow ? copyNow.toString('utf8') : null;
@@ -2011,12 +2019,12 @@ export function applyPlan(plan, opts = {}) {
           if (keep.has(u.key)) continue;
           fence(`restoring ${u.key} (the rollback after: ${cause})`, midway());
           tried++;
-          // R46-2: the copy is read contained to the tx dir and bounded, like verifySnapshot's read of the same file a moment
-          // earlier (so a legitimate run's copy always fits); a copy swapped for a link out is one failed restore, never copied.
+          // R46-2: the copy is read contained to the tx dir and bounded (snapshotCopyInTx binds the snapshot folder's resolution to the tx
+          // folder's first, CW-161 bounce 2), like verifySnapshot's read of the same file a moment earlier; a copy swapped for a link out is one failed restore, never copied.
           let ok = false;
           try {
             // CW-161 (site 5): the copy is read by its own entry in the snapshot folder, the same check the judge above applied.
-            const o = snapshotCopy(physicalOrNull(path.dirname(u.snapPath)), path.basename(u.snapPath), MAX_DOC_BYTES);
+            const o = snapshotCopyInTx(path.dirname(u.snapPath), txDir, path.basename(u.snapPath), MAX_DOC_BYTES);
             if (o.buf) { restoreFile(u.key, o.buf, u.snapPath, trustedRoots); ok = true; } // replaces a link at the target, never writes through it
           } catch { /* keep restoring the rest */ }
           gone.add(u.key);
@@ -2598,7 +2606,6 @@ function recoverDanglingHeld(projectRoot, opts, held) {
     // snapPhys is the tx-dir-BOUND canonical form resolved above — not a fresh
     // canonicalization of the raw journal string. Every read below goes through it,
     // so the manifest is loaded from the bound location, never the raw one.
-    const inSnap = (p) => { const q = physicalOrNull(p); return q && snapPhys && containedIn(q, [snapPhys]); };
     // CWK-137: bounded. E2-4: contained to txDir ITSELF; a refused or non-list manifest replays nothing and keeps the journal.
     const manifest = JSON.parse(readRepoFileBounded(path.join(snapPhys, 'manifest.json'), txDir, MAX_DOC_BYTES) ?? 'null');
     if (!Array.isArray(manifest)) return { recovered: 'none', error: 'snapshot manifest unreadable — refusing to replay (left for inspection)' };

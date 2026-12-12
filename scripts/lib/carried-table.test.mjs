@@ -1029,6 +1029,31 @@ test('carried CW-161 WR-SWAP: a wash copy swapped for a hard link after the judg
   assert.ok(swapped, 'the fixture: the wash restore fence was reached and the copy was swapped');
   assert.strictEqual(fs.readFileSync(s.f('a.md'), 'utf8'), c.postA, 'the wash restore refuses a swapped copy by its own entry: a.md keeps the run text, never the manifest bytes');
 });
+// CW-161 bounce 2 (F-1282-1): the snapshot FOLDER is swapped for a junction to a folder outside the tx folder, at the restore's own fence. The
+// folder's resolution leaves the tx folder, so the copy inside it is no copy of this run: a.md keeps the run text, and the outside text is never read.
+test('carried CW-161 WR-FOLDER: a wash snapshot folder swapped for a junction out of the tx folder keeps a.md as the run wrote it', (t) => {
+  const s = fixture(t);
+  const c = moveCell(s, { receiverExisting: true });
+  const outside = path.join(s.home, 'outside-snap');
+  let snapDir = null, stopped = false, swapped = false;
+  const hook = (w) => {
+    if (!stopped && /^the journal record of step 2 of 2/.test(w)) {
+      stopped = true;
+      snapDir = path.dirname(giverCopy(s, c.pre['a.md']));
+      throw new Error('LAB ABORT (carried-table cell)');
+    }
+    if (stopped && !swapped && snapDir && /^restoring .*a\.md/.test(w)) {
+      swapped = true;
+      fs.mkdirSync(outside);
+      fs.writeFileSync(path.join(outside, 'f0'), 'OUTSIDE TEXT\n');
+      fs.renameSync(snapDir, `${snapDir}.real`);
+      fs.symlinkSync(outside, snapDir, 'junction');
+    }
+  };
+  runCell(s, c.acts, hook);
+  assert.ok(swapped, 'the fixture: the wash restore fence was reached and the snapshot folder was swapped');
+  assert.strictEqual(fs.readFileSync(s.f('a.md'), 'utf8'), c.postA, 'the wash restore never reads a copy whose snapshot folder leaves the tx folder: a.md keeps the run text');
+});
 
 // ---- CW-161 (ORDER 1279), RE-TIER: the index's snapshot copy is faulted in its own entry at the journal's step 1 of 2 (the RTMIDS stop,
 // in-process), then the run's rollback judges it. RE-TIER keeps every file as it wrote it (the overflow stays), and names MEMORY.md with the
@@ -1132,6 +1157,28 @@ test('carried CW-161 RB-ALIAS: rollbackFromSnapshot reached through a junction t
   assert.strictEqual(failed, 0, `the aliased copy is restored, not refused: ${JSON.stringify(leftOut)}`);
   assert.strictEqual(fs.readFileSync(target, 'utf8'), 'ORIGINAL\n', 'the target holds the copy text after the aliased rollback');
   assert.deepStrictEqual(leftOut, [], 'nothing is left for the report');
+});
+
+// CW-161 bounce 2 (F-1280-3, mutant s6): the keep judge reads each undo copy by its own entry. An undo whose copy is a hard link has no
+// readable text, so keep-all keeps EVERY undo as the run wrote it: b.md keeps the run text. A judge that reads the link's bytes instead
+// (the reverted read) keeps nothing, and restores b.md to its snapshot text.
+test('carried CW-161 RB-KEEP: a rollback whose one undo copy is a hard link keeps the other undo as the run wrote it', (t) => {
+  const s = fixture(t);
+  const proj = fs.realpathSync.native(s.proj);
+  const snapDir = path.join(proj, '.claude', 'coalwash', 'snap-1');
+  fs.mkdirSync(snapDir, { recursive: true });
+  const a = path.join(proj, 'a.md');
+  const b = path.join(proj, 'b.md');
+  fs.writeFileSync(path.join(snapDir, 'x.txt'), 'OTHER BYTES\n');
+  fs.linkSync(path.join(snapDir, 'x.txt'), path.join(snapDir, 'f0'));
+  fs.writeFileSync(path.join(snapDir, 'f1'), 'B ORIGINAL\n');
+  fs.writeFileSync(path.join(snapDir, 'manifest.json'), JSON.stringify([{ snap: 'f0', original: a }, { snap: 'f1', original: b }]));
+  fs.writeFileSync(a, 'A RUN\n');
+  fs.writeFileSync(b, 'B RUN\n');
+  const actions = [{ path: a, type: 'write', content: 'A RUN\n' }, { path: b, type: 'write', content: 'B RUN\n' }];
+  const leftOut = [];
+  retierLib.rollbackFromSnapshot(snapDir, [], [proj], retierLib.postsOfActions(actions), leftOut, retierLib.postTextsOfActions(actions));
+  assert.strictEqual(fs.readFileSync(b, 'utf8'), 'B RUN\n', 'b.md keeps the run text: one undo copy that cannot be read keeps every undo as written');
 });
 
 // ---- CW-161 BOUNCE 1 (ORDER 1281), F-1280-4 (site 3, mutant s3): the preflight's snapshot text is unknown when the copy is a hard link.
