@@ -68,7 +68,7 @@ import { ownSandboxDir, openPlainFile, ensureCatchAllIgnore, fileModeOr600, prov
 // WARM path (one helper, called at both trust points — not a second copy). A
 // pure read-only metadata stat; apply keeps its OWN physicalOrNull/containedIn
 // (security-audit locality), but this stub-sniff is imported to stay single-source.
-import { isCloudPlaceholder, ccMemoryDir, ccProjectSlug, physicalForCreate, containedIn, heldPath } from './class-b.mjs';
+import { isCloudPlaceholder, ccMemoryDir, ccProjectSlug, physicalForCreate, containedIn, heldPath, snapshotCopy } from './class-b.mjs';
 // NOTE a deliberate module cycle: keeps.mjs imports txDirFor/ensureSelfIgnore
 // from THIS file. Both sides bind function declarations used only at CALL
 // time, so ESM resolves the cycle safely regardless of entry order. tailings.mjs
@@ -1279,7 +1279,8 @@ export function snapTextsOf(snapDir, txDir) {
     for (const m of man) {
       if (!m || typeof m.original !== 'string' || typeof m.snap !== 'string') continue;
       const q = physicalForCreate(path.resolve(m.original));
-      const b = q ? repoReadOutcome(path.join(snapDir, m.snap), txDir, MAX_DOC_BYTES).buf : null;
+      // CW-161 (ORDER 1279): a copy that is a link, a hard link or unreadable is no text, so its line counts as unknown, never as held.
+      const b = q ? snapshotCopy(physicalOrNull(snapDir), m.snap, MAX_DOC_BYTES).buf || null : null;
       if (q) out.set(q, b ? b.toString('utf8') : null);
     }
   } catch { /* a manifest that cannot be read leaves every copy unread, so nothing counts as received */ }
@@ -1940,13 +1941,24 @@ export function applyPlan(plan, opts = {}) {
           // ORDER 1192: put back only what this run wrote and still finds as it left it (the step's post). A target already holding
           // the snapshot text needs nothing. Anything else, or a target that cannot be read, is left as it is, named, and counted.
           const now = replayState(m.original, step.type);
-          const copyNow = repoReadOutcome(snapPath, txDir, MAX_DOC_BYTES).buf;
+          // CW-161 (ORDER 1279): the copy is judged by its own entry (snapshotCopy): a link, a hard link or an unreadable entry at its name is
+          // no copy, and the reason names that cause, never a generic "cannot be read".
+          const copyRes = snapshotCopy(physicalOrNull(snapDir), m.snap, MAX_DOC_BYTES);
+          const copyNow = copyRes.buf || null;
           if (now !== null && copyNow && now === digest(copyNow)) continue;
           const snapText = copyNow ? copyNow.toString('utf8') : null;
+          if (!copyNow && now !== null && now === step.post && landedSteps.has(step.i)) {
+            // the target holds what this run wrote and there is no copy to put back: it is kept as written, and named with the copy's cause
+            leftFiles.push({ path: m.original, reason: `its snapshot copy is ${copyRes.missing}`, snapshot: snapPath });
+            seeds.push({ key: m.original, snapText, postText: postTextOf.get(m.original) ?? '', snapPath }); // the carried-line judge still sees this target
+            failed++;
+            continue;
+          }
           if (now === null || now !== step.post) {
             // ORDER 1222 (section 4): a step whose write never returned did not write this target; its reason says another program changed it first.
             const why = !landedSteps.has(step.i) ? "it was changed by another program before this run's write landed" : (now === 'absent' ? 'it was deleted after this run wrote it' : 'it was changed after this run wrote it');
-            leftFiles.push({ path: m.original, reason: now === null ? 'it cannot be read at the rollback' : why, snapshot: snapPath });
+            // CW-161: with no copy the cause is the copy's, never "changed by another program" (F-52W-4's wrong cause, rewritten here)
+            leftFiles.push({ path: m.original, reason: !copyNow ? `its snapshot copy is ${copyRes.missing}` : (now === null ? 'it cannot be read at the rollback' : why), snapshot: snapPath });
             failed++;
             // ORDER 1232, F-1228-4: a step whose write never landed did not write this target, so it carries nothing out (its post is its snapshot).
             seeds.push({ key: m.original, snapText, postText: landedSteps.has(step.i) ? (postTextOf.get(m.original) ?? '') : (snapText ?? ''), snapPath });
@@ -2618,17 +2630,21 @@ function recoverDanglingHeld(projectRoot, opts, held) {
       // ORDER 1251, R1 (#16): a copy that does not resolve but sits where the snapshot's own row puts it is a MISSING copy. It is judged below
       // (it refuses the whole replay), never skipped here: a skipped row left the receiver the rollback had kept to be restored over the
       // last live copy of a moved line. A row whose copy path lies outside the snapshot is still skipped, and refused as out-of-root later.
-      const snapGone = !!snap && !inSnap(snap) && (() => { const q = physicalForCreate(snap); return !!q && containedIn(q, [snapPhys]); })();
-      if (!p || judged.has(p) || (snap && !inSnap(snap) && !snapGone) || !containedIn(p, trustedRoots) || !containedIn(p, jroots) || inGitDir(p, trustedRoots)) continue;
+      // CW-161 (ORDER 1279): a row's copy is judged by its OWN entry (snapshotCopy), whatever it resolves to. Its manifest name must be one
+      // plain name in the snapshot folder; an entry at that name that is a link, a hard link or unreadable is refused with its cause.
+      const copyName = snap ? path.basename(snap) : null;
+      const snapInside = !!snap && path.join(snapPhys, copyName) === path.resolve(snap);
+      const copyRes = snap && snapInside ? snapshotCopy(snapPhys, copyName, MAX_DOC_BYTES) : null;
+      if (!p || judged.has(p) || (snap && !snapInside) || !containedIn(p, trustedRoots) || !containedIn(p, jroots) || inGitDir(p, trustedRoots)) continue;
       judged.set(p, step);
       const now = replayState(p, snap ? 'rewrite' : 'create');
-      const copy = snap && !snapGone ? repoReadOutcome(snap, snapPhys, MAX_DOC_BYTES).buf : null;
+      const copy = copyRes && copyRes.buf ? copyRes.buf : null;
       judgedSnap.set(p, snap ? (copy ? copy.toString('utf8') : null) : '');
       const before = snap ? copy && digest(copy) : 'absent';
       // ORDER 1251, R1: a snapshot copy that is missing or cannot be read refuses the whole replay whatever the target holds, and the reason names
       // the copy. A target the replay would restore from a copy it cannot read is lost, and so is the receiver beside it.
       const reason = !step || typeof step.post !== 'string' ? 'unverifiable: the journal records no fingerprint for it'
-        : snap && !copy ? 'unverifiable: its snapshot copy cannot be read'
+        : snap && !copy ? `unverifiable: its snapshot copy cannot be read (${copyRes && copyRes.missing ? copyRes.missing : 'outside the snapshot'})`
         : now === null ? 'unverifiable: it cannot be read'
         : now !== before && now !== step.post ? 'changed since the journal was kept'
         : null;
@@ -2674,7 +2690,7 @@ function recoverDanglingHeld(projectRoot, opts, held) {
       // src must sit inside the snapshot dir; target must sit inside a
       // CALLER-TRUSTED root (the outer gate a poisoned journal can't widen) AND
       // the journal's own declared roots (secondary narrowing).
-      if (!inSnap(src) || !origPhys || !containedIn(origPhys, trustedRoots) || !containedIn(origPhys, jroots)) { refused++; continue; }
+      if (path.join(snapPhys, path.basename(src)) !== path.resolve(src) || !origPhys || !containedIn(origPhys, trustedRoots) || !containedIn(origPhys, jroots)) { refused++; continue; }
       // CWK-162 B8: the snapshot is taken BEFORE the first mutation of a file, so a legitimate manifest has one row per target and the
       // first row is the pre-transaction state; a repeated row is waste at best and a stale snapshot at worst.
       if (replayed.has(origPhys)) continue;
@@ -2705,7 +2721,7 @@ function recoverDanglingHeld(projectRoot, opts, held) {
       // would follow a link at the file: the rename would land where the link points. Do not change this to origPhys.
       try {
         // the snapshot is read contained and bounded, then restored the forward path's way (a link at the target is replaced).
-        const snapBuf = repoReadOutcome(src, snapPhys, MAX_DOC_BYTES);
+        const snapBuf = snapshotCopy(snapPhys, path.basename(src), MAX_DOC_BYTES);
         if (!snapBuf.buf) { failed++; continue; }
         restoreFile(lit, snapBuf.buf, src, trustedRoots);
         restored++;

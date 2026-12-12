@@ -915,3 +915,142 @@ test('carried exit-path C12 (F-1254-1): a giver that lost nothing (c, never writ
   assert.strictEqual(run.refusedDanglingJournal, true, 'the new run is refused while the journal stands');
   check(String(run.error), 'C12 preflight');
 });
+
+// ---- CW-161 (ORDER 1279): the replay's snapshot copy is faulted in its own entry. A deny ACE, a link (junction or symlink), a dangling
+// link, a link out, a file link inside and a hard link inside each make the copy untrustworthy at its own name. The replay must refuse
+// WHOLE (recovered 'none'), keep the journal, change no store file, and name the copy with its true cause. Stop at the journal's step 2
+// of 2, fault the copy, then replay once.
+const WINDOWS_ONLY = 'the deny ACE is made with icacls, which is Windows only';
+function faultedReplayCell(t, { fault, cause, skip = null }) {
+  if (skip) { t.skip(skip); return; }
+  const s = fixture(t);
+  const c = moveCell(s, { receiverExisting: true });
+  let copy = null;
+  runChild(s, { actions: c.acts, killAt: '^the journal record of step 1 of 2' });
+  copy = giverCopy(s, c.pre['a.md']);
+  assert.ok(copy, 'the fixture: the giver snapshot copy was found');
+  const snapDir = path.dirname(copy);
+  const manifest = path.join(snapDir, 'manifest.json');
+  const outside = path.join(s.home, 'outside-folder');
+  const outsideFile = path.join(s.home, 'outside-file.txt');
+  fs.mkdirSync(outside);
+  fs.writeFileSync(outsideFile, c.pre['a.md']);
+  const user = os.userInfo().username;
+  const mkLink = (target, kind) => { fs.rmSync(copy, { force: true }); fs.symlinkSync(target, copy, kind); };
+  if (fault === 'deny') {
+    execFileSync('icacls', [copy, '/deny', `${user}:(R)`], { windowsHide: true });
+    t.after(() => { try { execFileSync('icacls', [copy, '/reset'], { windowsHide: true }); } catch { /* lifted by the cell after its replay */ } });
+  } else if (fault === 'hard-link-inside') {
+    fs.rmSync(copy, { force: true });
+    fs.linkSync(manifest, copy);
+  } else if (fault === 'file-link-inside') {
+    try { mkLink(manifest, 'file'); } catch (e) { t.skip(`a file symlink needs a privilege this box lacks (${e.code})`); return; }
+  } else if (fault === 'dir-link-inside') {
+    mkLink(snapDir, 'junction');
+  } else if (fault === 'dangling-link') {
+    mkLink(path.join(s.home, 'no-such-folder'), 'junction');
+  } else if (fault === 'link-out') {
+    if (process.platform === 'win32') mkLink(outside, 'junction');
+    else mkLink(outsideFile, 'file');
+  } else throw new Error(`unknown fault ${fault}`);
+  const before = readStore(s);
+  const rec = replayAfterDeath(s);
+  if (fault === 'deny') execFileSync('icacls', [copy, '/reset'], { windowsHide: true }); // lifted before the fixture's own removal
+  assert.strictEqual(rec.recovered, 'none', `the replay refuses whole when its copy is faulted (${fault}), it does not roll back (recovered=${rec.recovered}): ${rec.error}`);
+  assert.strictEqual(fs.existsSync(JOURNAL(s)), true, `the replay keeps the journal when its copy is faulted (${fault}): ${rec.error}`);
+  assert.deepStrictEqual(readStore(s), before, `the replay changes no store file when its copy is faulted (${fault})`);
+  assert.match(String(rec.error), new RegExp(cause), `the replay names the copy's true cause (${cause}): ${rec.error}`);
+}
+
+test('carried CW-161 RP-DENY: a replay copy the process cannot read (a deny ACE) refuses the whole replay and names the copy as read-denied', (t) => {
+  faultedReplayCell(t, { fault: 'deny', cause: 'read-denied', skip: process.platform === 'win32' ? null : WINDOWS_ONLY });
+});
+test('carried CW-161 RP-DANG: a replay copy that is a dangling link refuses the whole replay and names the copy as a link', (t) => {
+  faultedReplayCell(t, { fault: 'dangling-link', cause: 'a link' });
+});
+test('carried CW-161 RP-OUT: a replay copy that is a link out of the snapshot refuses the whole replay and names the copy as a link', (t) => {
+  faultedReplayCell(t, { fault: 'link-out', cause: 'a link' });
+});
+test('carried CW-161 RP-DIR: a replay copy that is a link to a folder inside the snapshot refuses the whole replay and names the copy as a link', (t) => {
+  faultedReplayCell(t, { fault: 'dir-link-inside', cause: 'a link' });
+});
+test('carried CW-161 RP-FILE: a replay copy that is a file link to manifest.json refuses the whole replay and names the copy as a link', (t) => {
+  faultedReplayCell(t, { fault: 'file-link-inside', cause: 'a link' });
+});
+test('carried CW-161 RP-HL (W-HL): a replay copy that is a hard link to manifest.json refuses the whole replay and names the copy as a hard link', (t) => {
+  faultedReplayCell(t, { fault: 'hard-link-inside', cause: 'a hard link' });
+});
+
+// ---- CW-161 (ORDER 1279), the wash rollback: an in-process stop at the journal's step 2 of 2, the giver's copy faulted before the rollback
+// judges it. The target a.md holds what the run wrote and has no copy to go back to: it is kept as written, and the report names it with
+// the copy's own cause, never "changed by another program".
+function washFaultCell(t, { fault, cause, skip = null }) {
+  if (skip) { t.skip(skip); return; }
+  const s = fixture(t);
+  const c = moveCell(s, { receiverExisting: true });
+  let copy = null;
+  const r = runCell(s, c.acts, stopAt(/^the journal record of step 2 of 2/, () => {
+    copy = giverCopy(s, c.pre['a.md']);
+    if (fault === 'deny') execFileSync('icacls', [copy, '/deny', `${os.userInfo().username}:(R)`], { windowsHide: true });
+    else { fs.rmSync(copy, { force: true }); fs.linkSync(path.join(path.dirname(copy), 'manifest.json'), copy); }
+  }));
+  if (fault === 'deny') execFileSync('icacls', [copy, '/reset'], { windowsHide: true }); // lifted after the run, before the fixture's removal
+  assert.ok(copy, 'the fixture: the giver snapshot copy was found');
+  assert.strictEqual(fs.readFileSync(s.f('a.md'), 'utf8'), c.postA, `the wash rollback keeps a.md as the run wrote it when its copy is ${fault}`);
+  assert.match(String(r.error ?? ''), new RegExp(cause), `the wash rollback names a.md with the copy's cause (${cause}): ${r.error}`);
+  assert.doesNotMatch(String(r.error ?? ''), /changed by another program/, 'the cause is the copy\'s, never "changed by another program"');
+}
+
+test('carried CW-161 WR-DENY: a wash rollback whose copy is read-denied keeps the target as written and names the copy as read-denied', (t) => {
+  washFaultCell(t, { fault: 'deny', cause: 'read-denied', skip: process.platform === 'win32' ? null : WINDOWS_ONLY });
+});
+test('carried CW-161 WR-HL: a wash rollback whose copy is a hard link to manifest.json keeps the target as written and names the copy as a hard link', (t) => {
+  washFaultCell(t, { fault: 'hard-link', cause: 'a hard link' });
+});
+
+// ---- CW-161 (ORDER 1279), RE-TIER: the index's snapshot copy is faulted in its own entry at the journal's step 1 of 2 (the RTMIDS stop,
+// in-process), then the run's rollback judges it. RE-TIER keeps every file as it wrote it (the overflow stays), and names MEMORY.md with the
+// copy's cause; it never restores the faulted copy's text.
+function retierFaultCell(t, { fault, cause, skip = null }) {
+  if (skip) { t.skip(skip); return; }
+  const { s, mem, preIndexText } = retierFixture(t);
+  let copy = null;
+  const user = os.userInfo().username;
+  applyLib.__testHooks.onFence = (w) => {
+    if (copy || !/^the journal record of step 1 of/.test(w)) return;
+    copy = walkFiles(s.proj).concat(walkFiles(s.home)).find((p) => /snap-/.test(p) && fs.readFileSync(p, 'utf8') === preIndexText) ?? null;
+    if (!copy) return;
+    const snapDir = path.dirname(copy);
+    const manifest = path.join(snapDir, 'manifest.json');
+    const linkTo = (target, kind) => { fs.rmSync(copy, { force: true }); fs.symlinkSync(target, copy, kind); };
+    if (fault === 'deny') execFileSync('icacls', [copy, '/deny', `${user}:(R)`], { windowsHide: true });
+    else if (fault === 'hard-link') { fs.rmSync(copy, { force: true }); fs.linkSync(manifest, copy); }
+    else if (fault === 'dir-link-inside') { fs.rmSync(copy, { force: true }); fs.symlinkSync(snapDir, copy, 'junction'); }
+    else if (fault === 'dangling-link') { fs.rmSync(copy, { force: true }); fs.symlinkSync(path.join(s.home, 'no-such-folder'), copy, 'junction'); }
+    else if (fault === 'link-out') {
+      const outside = path.join(s.home, 'outside-folder');
+      fs.mkdirSync(outside, { recursive: true });
+      fs.rmSync(copy, { force: true });
+      if (process.platform === 'win32') fs.symlinkSync(outside, copy, 'junction');
+      else linkTo(path.join(s.home, 'outside-file.txt'), 'file');
+    } else if (fault === 'file-link-inside') linkTo(manifest, 'file');
+    throw new Error('LAB ABORT (RE-TIER CW-161)');
+  };
+  let r;
+  try { r = retierLib.runRetier(RE_TIER_OPTS(s.home, s.proj)); } finally { applyLib.__testHooks.onFence = null; }
+  if (fault === 'deny') execFileSync('icacls', [copy, '/reset'], { windowsHide: true });
+  assert.ok(copy, 'the fixture: the index snapshot copy was found at the fence');
+  assert.strictEqual(r.rolledBack, 'partial', `RE-TIER keeps every file as it wrote it when its copy is ${fault}: rolledBack=${r.rolledBack} error=${String(r.error).slice(0,300)} leftFiles=${JSON.stringify(r.leftFiles ?? [])}`);
+  assert.ok((r.leftFiles ?? []).some((f) => /MEMORY\.md$/.test(f.path ?? '') && new RegExp(cause).test(f.reason ?? '')), `RE-TIER names MEMORY.md with the copy's cause (${cause}): ${JSON.stringify(r.leftFiles ?? [])}`);
+}
+const RT_SKIP_DENY = process.platform === 'win32' ? null : WINDOWS_ONLY;
+test('carried CW-161 RT-DENY: RE-TIER whose index copy is read-denied and names MEMORY.md as read-denied', (t) => { retierFaultCell(t, { fault: 'deny', cause: 'read-denied', skip: RT_SKIP_DENY }); });
+test('carried CW-161 RT-DANG: RE-TIER whose index copy is a dangling link and names MEMORY.md as a link', (t) => { retierFaultCell(t, { fault: 'dangling-link', cause: 'a link' }); });
+test('carried CW-161 RT-OUT: RE-TIER whose index copy is a link out and names MEMORY.md as a link', (t) => { retierFaultCell(t, { fault: 'link-out', cause: 'a link' }); });
+test('carried CW-161 RT-DIR: RE-TIER whose index copy is a link to a folder inside and names MEMORY.md as a link', (t) => { retierFaultCell(t, { fault: 'dir-link-inside', cause: 'a link' }); });
+test('carried CW-161 RT-FILE: RE-TIER whose index copy is a file link inside and names MEMORY.md as a link', (t) => {
+  const probe = path.join(os.tmpdir(), `cw161-probe-${process.pid}`);
+  try { fs.symlinkSync(fileURLToPath(import.meta.url), probe, 'file'); fs.rmSync(probe, { force: true }); } catch (e) { t.skip(`a file symlink needs a privilege this box lacks (${e.code})`); return; }
+  retierFaultCell(t, { fault: 'file-link-inside', cause: 'a link' });
+});
+test('carried CW-161 RT-HL: RE-TIER whose index copy is a hard link inside and names MEMORY.md as a hard link', (t) => { retierFaultCell(t, { fault: 'hard-link', cause: 'a hard link' }); });
