@@ -1007,6 +1007,28 @@ test('carried CW-161 WR-DENY: a wash rollback whose copy is read-denied keeps th
 test('carried CW-161 WR-HL: a wash rollback whose copy is a hard link to manifest.json keeps the target as written and names the copy as a hard link', (t) => {
   washFaultCell(t, { fault: 'hard-link', cause: 'a hard link' });
 });
+// CW-161 bounce 1 (F-1280-4, site 5): the copy is judged good, then swapped for a hard link before the wash restore reads it, at the
+// restore's own fence. The restore reads the copy by its own entry (snapshotCopy), so it refuses the swapped copy and a.md keeps the run text.
+test('carried CW-161 WR-SWAP: a wash copy swapped for a hard link after the judge and before the restore keeps a.md as the run wrote it', (t) => {
+  const s = fixture(t);
+  const c = moveCell(s, { receiverExisting: true });
+  let copy = null, swapped = false, stopped = false;
+  const hook = (w) => {
+    if (!stopped && /^the journal record of step 2 of 2/.test(w)) {
+      stopped = true;
+      copy = giverCopy(s, c.pre['a.md']);
+      throw new Error('LAB ABORT (carried-table cell)');
+    }
+    if (stopped && !swapped && copy && /^restoring .*a\.md/.test(w)) {
+      swapped = true;
+      fs.rmSync(copy, { force: true });
+      fs.linkSync(path.join(path.dirname(copy), 'manifest.json'), copy);
+    }
+  };
+  runCell(s, c.acts, hook);
+  assert.ok(swapped, 'the fixture: the wash restore fence was reached and the copy was swapped');
+  assert.strictEqual(fs.readFileSync(s.f('a.md'), 'utf8'), c.postA, 'the wash restore refuses a swapped copy by its own entry: a.md keeps the run text, never the manifest bytes');
+});
 
 // ---- CW-161 (ORDER 1279), RE-TIER: the index's snapshot copy is faulted in its own entry at the journal's step 1 of 2 (the RTMIDS stop,
 // in-process), then the run's rollback judges it. RE-TIER keeps every file as it wrote it (the overflow stays), and names MEMORY.md with the
@@ -1054,3 +1076,80 @@ test('carried CW-161 RT-FILE: RE-TIER whose index copy is a file link inside and
   retierFaultCell(t, { fault: 'file-link-inside', cause: 'a link' });
 });
 test('carried CW-161 RT-HL: RE-TIER whose index copy is a hard link inside and names MEMORY.md as a hard link', (t) => { retierFaultCell(t, { fault: 'hard-link', cause: 'a hard link' }); });
+
+// ---- CW-161 BOUNCE 1 (ORDER 1281), F-1280-3: RE-TIER's post-commit probe miss reaches rollbackFromSnapshot (retier.mjs ~1235/~1257). The
+// index's snapshot copy is faulted at the fence that removes the committed journal; the closing check misses (forceProbeMiss), so the
+// rollback judges the copy. RE-TIER leaves MEMORY.md as it wrote it and names it with the copy's cause.
+function postCommitFaultCell(t, { fault, cause, skip = null }) {
+  if (skip) { t.skip(skip); return; }
+  const { s, mem, memPath, preIndexText } = retierFixture(t);
+  let copy = null;
+  let beforeRollback = null;
+  const user = os.userInfo().username;
+  applyLib.__testHooks.onFence = (w) => {
+    if (copy || !/^removing the committed journal/.test(w)) return;
+    copy = walkFiles(s.proj).concat(walkFiles(s.home)).find((p) => /snap-/.test(p) && fs.readFileSync(p, 'utf8') === preIndexText) ?? null;
+    if (!copy) return;
+    beforeRollback = fs.readFileSync(memPath, 'utf8');
+    const snapDir = path.dirname(copy);
+    const manifest = path.join(snapDir, 'manifest.json');
+    if (fault === 'deny') execFileSync('icacls', [copy, '/deny', `${user}:(R)`], { windowsHide: true });
+    else if (fault === 'hard-link') { fs.rmSync(copy, { force: true }); fs.linkSync(manifest, copy); }
+    else if (fault === 'dir-link-inside') { fs.rmSync(copy, { force: true }); fs.symlinkSync(snapDir, copy, 'junction'); }
+    else throw new Error(`unknown fault ${fault}`);
+  };
+  retierLib.__testHooks.forceProbeMiss = true;
+  let r;
+  try { r = retierLib.runRetier(RE_TIER_OPTS(s.home, s.proj)); } finally { applyLib.__testHooks.onFence = null; retierLib.__testHooks.forceProbeMiss = false; }
+  if (fault === 'deny' && copy) execFileSync('icacls', [copy, '/reset'], { windowsHide: true });
+  assert.ok(copy, 'the fixture: the index snapshot copy was found at the fence');
+  assert.strictEqual(fs.readFileSync(memPath, 'utf8'), beforeRollback, `the post-commit rollback leaves MEMORY.md as RE-TIER wrote it when its copy is ${fault}`);
+  assert.ok((r.leftFiles ?? []).some((f) => /MEMORY\.md$/.test(f.path ?? '') && new RegExp(cause).test(f.reason ?? '')), `the post-commit rollback names MEMORY.md with the copy's cause (${cause}): ${JSON.stringify(r.leftFiles ?? [])}`);
+}
+const PC_SKIP_DENY = process.platform === 'win32' ? null : WINDOWS_ONLY;
+test('carried CW-161 PC-HL: a post-commit rollback whose index copy is a hard link keeps MEMORY.md as RE-TIER wrote it and names the copy as a hard link', (t) => { postCommitFaultCell(t, { fault: 'hard-link', cause: 'a hard link' }); });
+test('carried CW-161 PC-DENY: a post-commit rollback whose index copy is read-denied keeps MEMORY.md and names the copy as read-denied', (t) => { postCommitFaultCell(t, { fault: 'deny', cause: 'read-denied', skip: PC_SKIP_DENY }); });
+test('carried CW-161 PC-DIR: a post-commit rollback whose index copy is a link to a folder inside keeps MEMORY.md and names the copy as a link', (t) => { postCommitFaultCell(t, { fault: 'dir-link-inside', cause: 'a link' }); });
+
+// ---- CW-161 BOUNCE 1 (ORDER 1281), F-1280-2: the copy is judged by its folder, both sides resolved. The witness built the way the reviewer's
+// was: a junction to the project root, the snapshot reached through it, and rollbackFromSnapshot called with the aliased folder. Red on
+// f8677e7 (the joined string compare fails), green on the fix.
+test('carried CW-161 RB-ALIAS: rollbackFromSnapshot reached through a junction to the project root restores the copy text and reports nothing left', (t) => {
+  const fx = fs.mkdtempSync(path.join(os.tmpdir(), 'cw161-alias-'));
+  t.after(() => fs.rmSync(fx, { recursive: true, force: true }));
+  const proj = path.join(fx, 'proj');
+  fs.mkdirSync(proj);
+  const alias = path.join(fx, 'alias');
+  fs.symlinkSync(proj, alias, 'junction');
+  const snapDir = path.join(proj, '.claude', 'coalwash', 'snap-1');
+  fs.mkdirSync(snapDir, { recursive: true });
+  fs.writeFileSync(path.join(snapDir, 'f0'), 'ORIGINAL\n');
+  const target = path.join(proj, 'a.md');
+  fs.writeFileSync(target, 'RETIER WROTE\n');
+  fs.writeFileSync(path.join(snapDir, 'manifest.json'), JSON.stringify([{ snap: 'f0', original: target }]));
+  const leftOut = [];
+  const failed = retierLib.rollbackFromSnapshot(path.join(alias, '.claude', 'coalwash', 'snap-1'), [], [alias], null, leftOut, null);
+  assert.strictEqual(failed, 0, `the aliased copy is restored, not refused: ${JSON.stringify(leftOut)}`);
+  assert.strictEqual(fs.readFileSync(target, 'utf8'), 'ORIGINAL\n', 'the target holds the copy text after the aliased rollback');
+  assert.deepStrictEqual(leftOut, [], 'nothing is left for the report');
+});
+
+// ---- CW-161 BOUNCE 1 (ORDER 1281), F-1280-4 (site 3, mutant s3): the preflight's snapshot text is unknown when the copy is a hard link.
+test('carried CW-161 PF-HL: the preflight reads a snapshot copy that is a hard link as unknown text, never as the manifest text', (t) => {
+  const fx = fs.mkdtempSync(path.join(os.tmpdir(), 'cw161-pf-'));
+  t.after(() => fs.rmSync(fx, { recursive: true, force: true }));
+  const proj = path.join(fx, 'proj');
+  fs.mkdirSync(proj);
+  const txDir = path.join(proj, '.claude', 'coalwash');
+  const snapDir = path.join(txDir, 'snap-1');
+  fs.mkdirSync(snapDir, { recursive: true });
+  const target = path.join(proj, 'a.md');
+  fs.writeFileSync(target, 'a head\n');
+  fs.writeFileSync(path.join(snapDir, 'f0'), 'ORIGINAL\n');
+  fs.writeFileSync(path.join(snapDir, 'manifest.json'), JSON.stringify([{ snap: 'f0', original: target }]));
+  fs.rmSync(path.join(snapDir, 'f0'));
+  fs.linkSync(path.join(snapDir, 'manifest.json'), path.join(snapDir, 'f0'));
+  const out = applyLib.snapTextsOf(snapDir, txDir);
+  assert.ok(out.size > 0, 'the fixture: the manifest row was read');
+  assert.deepStrictEqual([...out.values()], [null], 'the hard-linked copy counts as no text');
+});

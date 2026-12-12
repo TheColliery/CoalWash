@@ -868,8 +868,11 @@ export function postTextsOfActions(actions) {
 // (its text is unknown, so every target is kept as RE-TIER wrote it), never skipped. A path outside the snapshot is still skipped.
 // CW-161 (ORDER 1279): the copy is judged by its LITERAL name in the snapshot folder, whatever entry sits there. What the entry is, and
 // whether its text can be read, is snapshotCopy's answer (class-b.mjs), not a question of where it resolves.
+// CW-161 bounce 1 (F-1280-2): the copy is judged by its FOLDER, both sides resolved. A snapshot folder reached through a junction,
+// an 8.3 name or another spelling of the same folder resolves to snapPhys here, so the copy stays judged; the joined-string compare
+// it replaces refused every such row silently.
 function copyIsInSnapshot(src, snapPhys) {
-  return !!snapPhys && path.join(snapPhys, path.basename(src)) === path.resolve(src);
+  return !!snapPhys && physicalOrNull(path.dirname(path.resolve(src))) === snapPhys && path.basename(src) !== '';
 }
 function keptByCarriedLines(manifest, createdPaths, snapshotDir, snapPhys, roots, posts, postTexts) {
   const seeds = [], undos = [];
@@ -925,7 +928,8 @@ export function rollbackFromSnapshot(snapshotDir, createdPaths = [], trustedRoot
       const dstPhys = litFolder && path.join(litFolder, path.basename(lit));
       // ORDER 1192: a target this run never wrote is not touched, whatever it holds now.
       if (posts && dstPhys && !posts.has(dstPhys)) continue;
-      if (!snapPhys || !copyIsInSnapshot(src, snapPhys) || !dstPhys || !containedIn(dstPhys, roots)) { failed++; continue; } // ORDER 1251, R5: a missing copy goes on to the keep check below and is named there
+      if (!snapPhys || !copyIsInSnapshot(src, snapPhys)) { if (leftOut) leftOut.push({ path: m.original, reason: 'its snapshot copy is not in the snapshot folder', snapshot: src }); failed++; continue; } // CW-161 F-1280-2: a row whose copy is not in the folder is NAMED, never dropped
+      if (!dstPhys || !containedIn(dstPhys, roots)) { failed++; continue; } // ORDER 1251, R5: a missing copy goes on to the keep check below and is named there
       // The write goes to the literal target `lit`, not to `dstPhys`: restoreFile proves the literal folder equals its own
       // resolution, or refuses. Passing the resolved path back in would follow a link at the file. Do not change this to dstPhys.
       // the snapshot is read contained and bounded, then restored the forward path's way (a link at the target is replaced).

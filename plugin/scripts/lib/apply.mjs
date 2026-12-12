@@ -2015,7 +2015,8 @@ export function applyPlan(plan, opts = {}) {
           // earlier (so a legitimate run's copy always fits); a copy swapped for a link out is one failed restore, never copied.
           let ok = false;
           try {
-            const o = repoReadOutcome(u.snapPath, txDir, MAX_DOC_BYTES);
+            // CW-161 (site 5): the copy is read by its own entry in the snapshot folder, the same check the judge above applied.
+            const o = snapshotCopy(physicalOrNull(path.dirname(u.snapPath)), path.basename(u.snapPath), MAX_DOC_BYTES);
             if (o.buf) { restoreFile(u.key, o.buf, u.snapPath, trustedRoots); ok = true; } // replaces a link at the target, never writes through it
           } catch { /* keep restoring the rest */ }
           gone.add(u.key);
@@ -2644,7 +2645,7 @@ function recoverDanglingHeld(projectRoot, opts, held) {
       // ORDER 1251, R1: a snapshot copy that is missing or cannot be read refuses the whole replay whatever the target holds, and the reason names
       // the copy. A target the replay would restore from a copy it cannot read is lost, and so is the receiver beside it.
       const reason = !step || typeof step.post !== 'string' ? 'unverifiable: the journal records no fingerprint for it'
-        : snap && !copy ? `unverifiable: its snapshot copy cannot be read (${copyRes && copyRes.missing ? copyRes.missing : 'outside the snapshot'})`
+        : snap && !copy ? 'unverifiable: its snapshot copy cannot be read'
         : now === null ? 'unverifiable: it cannot be read'
         : now !== before && now !== step.post ? 'changed since the journal was kept'
         : null;
@@ -2655,7 +2656,9 @@ function recoverDanglingHeld(projectRoot, opts, held) {
       // ORDER 1234, F-1233-3 (section 4, second sentence): a created path whose create did not land is named as one this run may not have created.
       const createdNote = snap ? '' : !step || step.status !== 'done' ? '; this run may not have created it (its create did not land), so the replay does not say it did' : '; this run created it, so it has no original in the snapshot: copy out anything saved in it that you want to keep, then it can be deleted';
       // ORDER 1251, R1: a refusal for a copy that cannot be read names that copy beside the target, outside the reason's own parentheses.
-      const copyNote = snap && !copy && step && typeof step.post === 'string' ? ` (its snapshot copy: ${JSON.stringify(snap)})` : '';
+      // CW-161: the copy's cause (a link, a hard link, not a file, read-denied) rides in this note, so the reason's own wording stays as T-36B-L1 pins it.
+      const copyCause = copyRes && copyRes.missing ? ` is ${copyRes.missing}` : '';
+      const copyNote = snap && !copy && step && typeof step.post === 'string' ? ` (its snapshot copy${copyCause}: ${JSON.stringify(snap)})` : '';
       if (reason) { changed.push(p); reasons.push(`${JSON.stringify(p)} (${reason}${createdNote})${copyNote}`); }
     }
     if (changed.length) {

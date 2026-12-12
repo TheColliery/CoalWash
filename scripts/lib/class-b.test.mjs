@@ -1741,3 +1741,11 @@ test('snapshotCopy refuses a copy name that is not one plain segment', (t) => {
   assert.strictEqual(snapshotCopyRow(snap, '..', 1 << 20).missing, 'not a copy name');
   assert.strictEqual(snapshotCopyRow(snap, 'a/b', 1 << 20).missing, 'not a copy name');
 });
+// CW-161 bounce 1 (F-1280-4, pReal): a manifest copy name that differs from the entry on disk only in case is refused as a link. Windows only:
+// a case-folding volume answers the lstat of the other spelling, and realpath returns the on-disk spelling. Elsewhere the name is absent.
+test('snapshotCopy refuses a copy name that differs from the on-disk entry only in case, as a link', (t) => {
+  if (process.platform !== 'win32') { t.skip('a case-variant name is found only on a case-folding volume, which this box is (win32)'); return; }
+  const { snap, file } = copyFixture(t);
+  fs.writeFileSync(file, 'copy text\n');
+  assert.strictEqual(snapshotCopyRow(snap, 'F0', 1 << 20).missing, 'a link');
+});
