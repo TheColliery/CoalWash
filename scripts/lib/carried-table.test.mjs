@@ -1142,8 +1142,12 @@ test('carried CW-161 PC-DIR: a post-commit rollback whose index copy is a link t
 test('carried CW-161 RB-ALIAS: rollbackFromSnapshot reached through a junction to the project root restores the copy text and reports nothing left', (t) => {
   const fx = fs.mkdtempSync(path.join(os.tmpdir(), 'cw161-alias-'));
   t.after(() => fs.rmSync(fx, { recursive: true, force: true }));
-  const proj = path.join(fx, 'proj');
-  fs.mkdirSync(proj);
+  // CW-161 bounce 3 (ORDER 1289): the project is built from its RESOLVED path, as RB-KEEP does. The temp root can be an alias itself (a
+  // runner's /var -> /private/var, or an 8.3 name); the literal target the restore writes to must resolve to itself, or restoreFile refuses.
+  // The alias under test is the junction below, which is the cell's subject.
+  const projLit = path.join(fx, 'proj');
+  fs.mkdirSync(projLit);
+  const proj = fs.realpathSync.native(projLit);
   const alias = path.join(fx, 'alias');
   fs.symlinkSync(proj, alias, 'junction');
   const snapDir = path.join(proj, '.claude', 'coalwash', 'snap-1');
