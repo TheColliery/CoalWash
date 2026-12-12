@@ -2,6 +2,22 @@
 
 All notable changes to CoalWash are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/) (the version lives in `.claude-plugin/plugin.json`).
 
+## [1.23.1] - 2026-12-12
+
+A replay, a RE-TIER rollback and a killed run leave each moved line in a live file or named
+
+### Security
+
+- A replay over a kept journal now refuses whole, restoring and removing nothing, while a target's snapshot copy is missing or cannot be read. It names that target and its copy, and keeps the journal and the snapshot. Before, it skipped that one target and replayed the rest. — test: `scripts/lib/apply.test.mjs`, `scripts/lib/carried-table.test.mjs`
+- When a restore fails inside a stopped run's rollback, its file is left as it is and named. The rollback then judges again which files it keeps, so a line the run moved out of a file is kept in a live file or named. Before, a failed restore was only counted. — test: `scripts/lib/carried-table.test.mjs`
+- RE-TIER's rollback, when a snapshot copy of one of its files is missing or cannot be read, keeps every file RE-TIER wrote, its overflow included, names the copy, and reports a partial rollback. — test: `scripts/lib/retier.test.mjs`
+- The journal now records, before its first write, the lines a run moves out of each file. If the CoalWash process is killed and another program then saves a file the run was changing, the replay's refusal and the next run's preflight name each recorded line that is in no live file, with the step to copy it out of the snapshot before the step to remove the journal. Past 2,000 recorded lines in one giver file, that file is named for a whole-file copy out of the snapshot. — test: `scripts/lib/carried-table.test.mjs`
+- The journal format is now version 2. CoalWash 1.23.0 and 1.22.2 refuse a version-2 journal and leave it and its snapshot untouched: they lose nothing, and they cannot settle it. A version-1 journal, as 1.23.0 writes it, is still read by 1.23.1, and a journal with a version above 2 is refused. — test: `scripts/lib/carried-table.test.mjs`
+
+Supersedes [1.23.0]'s "After the rollback of a wash, or of a RE-TIER run before its commit, every line the run moved out of a file is in a live file or named with the file, its snapshot and the line's number there." note: true when written, but a restore that failed inside the rollback was only counted, so a line it held could be in no live file and unnamed, and a RE-TIER rollback whose snapshot copy could not be read did not keep the files that held the lines. Both are fixed in 1.23.1, as the bullets above say.
+
+Supersedes [1.23.0]'s "A file whose snapshot cannot be read is named with its snapshot instead, since the lines it took out are unknown; it is named in the stopped run's report, the kept journal and the replay's refusal, but not in the replay's partial result or a new run's refusal." note: true when written; the replay now refuses whole when such a copy is missing or unreadable, so no partial result arises for it. A new run's refusal still does not name such a copy (T-49W14-UC, booked).
+
 ## [1.23.0] - 2026-12-12
 
 A stopped wash or RE-TIER run's rollback leaves a file saved meanwhile
