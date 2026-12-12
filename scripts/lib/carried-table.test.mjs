@@ -39,7 +39,8 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gitEnv } from './git-env.mjs';
 
 const SAVE = 'THE USER SAVED THIS LINE MID-RUN';
@@ -68,8 +69,18 @@ function seed(s, pre) {
   return pre;
 }
 
+// ORDER 1250: a line is NAMED on a text surface (a replay's report, a stopped run's error) when the surface carries the line itself, or the
+// giver's snapshot (a path under a snap- folder) with the line's number there, AND the copy-out step. The wording is the fix's to choose; the
+// facts the user needs are not. `pre` is the giver's pre-run text.
+function surfaceNames(surface, { needle, pre }) {
+  const text = String(surface ?? '');
+  const lineNo = String(pre['a.md']).split(/\r?\n/).indexOf(needle) + 1;
+  const names = text.includes(needle) || (lineNo > 0 && /snap-/.test(text) && new RegExp(`line ${lineNo}\\b`).test(text));
+  return names && /copy/i.test(text);
+}
+
 // (a) and (b): the carried copies of needle (a.md's pre text less what the run wrote there) are received live or named.
-function assertInvariant(t, r, s, { needle, pre, postA }) {
+function assertInvariant(t, r, s, { needle, pre, postA, unreadableGiver = false, surface = '' }) {
   const carried = Math.max(0, copies(pre['a.md'], needle) - copies(postA, needle));
   let received = 0;
   for (const n of fs.readdirSync(s.store)) {
@@ -85,14 +96,13 @@ function assertInvariant(t, r, s, { needle, pre, postA }) {
   // answered by that named carrier.
   // ORDER 1233, F-1233-1: the waiver covers only the copies whose GIVER (a.md, every cell here) is the unreadable carrier. An unreadable carrier
   // of another target (keep-all, b.md) leaves a readable giver's carried copies under the lower bound, so they must be received or named.
-  // The waiver reads whose snapshot is unreadable: a kept reason that names ANOTHER target ("took out of \"b.md\" (its snapshot cannot be read)")
-  // is b's unreadability, never a.md's, so it does not waive a.md's copies.
-  const giverUnreadable = (r.leftFiles ?? []).some((f) => {
-    if (!/a\.md$/.test(f.path ?? '') || !/snapshot cannot be read/.test(f.reason ?? '')) return false;
-    const from = /took out of "([^"]*)"/.exec(f.reason ?? '');
-    return !from || /a\.md$/.test(from[1]);
-  });
-  assert.ok(received + named >= carried || giverUnreadable, `${carried} carried copy(ies) of ${JSON.stringify(needle)}: ${received} received live, ${named} named`);
+  // ORDER 1250, C7 (contract section 6): the waiver is taken from the CELL, never from the result's own reason text. The fixture knows it made
+  // the giver's snapshot copy unreadable (`unreadableGiver`); a result whose reason merely says "snapshot cannot be read" waives nothing, so a
+  // defect that writes those words cannot grant itself a pass. The cell's claim is still checked: the result must NAME the giver (a left file
+  // for a.md), so a carried copy is answered by a named carrier, never by silence.
+  const giverNamedAsLeft = (r.leftFiles ?? []).some((f) => /a\.md$/.test(f.path ?? ''));
+  const namedBySurface = surfaceNames(surface, { needle, pre }) ? 1 : 0; // lower bound only: the upper bound counts the report's own entries
+  assert.ok(received + Math.max(named, namedBySurface) >= carried || (unreadableGiver && giverNamedAsLeft), `${carried} carried copy(ies) of ${JSON.stringify(needle)}: ${received} received live, ${named} named`);
   // The report is true (section 1): a copy a live file received is never also named, so the two counts never exceed the carried ones together.
   // ORDER 1232 (oracle correction, contract section 1): a copy a receiver gains from the run's own write is a gain, not a carry, so only as many
   // received copies as there were carried copies can be the carried line a live file holds.
@@ -274,19 +284,26 @@ const RE_TIER_OPTS = (home, proj) => ({ projectRoot: proj, home, retier: { targe
 
 // B1, RTMIDS (R2 W1): RE-TIER stops after its index write and before its overflow write, and another program saves the index. The
 // demoted index lines are carried out of MEMORY.md and no live file holds them: each must be NAMED. Red on 81d5f92 (no name).
-test('carried R2 W1 RTMIDS: RE-TIER stopped between its index write and its overflow write, index saved by another program: every demoted line is named', (t) => {
+// ORDER 1250: the RE-TIER fixture of RTMIDS, shared with the post-commit cells (C5, C6): a memory index of 24 demotable lines, a referenced
+// topic and two topics. Returns the memory folder, the index path, its pre-run text and the lines the envelope demotes.
+function retierFixture(t) {
   const s = fixture(t);
   const mem = path.join(s.home, '.claude', 'projects', classLib.ccProjectSlug(s.proj), 'memory');
   fs.mkdirSync(mem, { recursive: true });
   const idx = ['# Memory index', '', '- [Alpha topic](alpha-topic.md) — the referenced pointer [[flock-law]] v9.9.9'];
   for (let i = 0; i < 24; i++) idx.push(`- [[uniq-${i}]] bullet ${i} — a long index line carrying enough prose to be worth demoting when the envelope arms [[flock-law]] v9.9.9 key-${i}`);
   const memPath = path.join(mem, 'MEMORY.md');
-  fs.writeFileSync(memPath, idx.join('\n') + '\n');
+  const preIndexText = idx.join('\n') + '\n';
+  fs.writeFileSync(memPath, preIndexText);
   fs.writeFileSync(path.join(mem, 'alpha-topic.md'), 'ALPHA referenced by the index.\n');
   let a = '# topicA\n\n'; for (let i = 0; i < 20; i++) a += `- [[a${i}]] co-anchor\n- [[a${i}]] again\n`; a += '- [[split anchor]] here\n- [[split anchor]] again\n';
   let b = '# topicB\n\n'; for (let i = 0; i < 20; i++) b += `- [[b${i}]] co-anchor\n- [[b${i}]] again\n`; b += '- [[split anchor]] once\n';
   fs.writeFileSync(path.join(mem, 'topic-a.md'), a); fs.writeFileSync(path.join(mem, 'topic-b.md'), b);
-  const preIndexLines = idx.filter((l) => /uniq-/.test(l));
+  return { s, mem, memPath, preIndexText, preIndexLines: idx.filter((l) => /uniq-/.test(l)) };
+}
+
+test('carried R2 W1 RTMIDS: RE-TIER stopped between its index write and its overflow write, index saved by another program: every demoted line is named', (t) => {
+  const { s, mem, memPath, preIndexLines } = retierFixture(t);
   applyLib.__testHooks.onFence = (w) => {
     if (/^the journal record of step 1 of/.test(w)) { fs.appendFileSync(memPath, '\n' + SAVE + '\n'); throw new Error('LAB ABORT (RTMIDS) after step 1'); }
   };
@@ -333,21 +350,21 @@ function matrixCell(t, { row, shape, label }, recv, col) {
   const acts = shape === 'giverFirst' ? [giverAct, recvAct] : [recvAct, giverAct];
   const write = MATRIX_COLS[col] ? () => MATRIX_COLS[col](s, recv) : null;
   const r = runCell(s, acts, stopAt(label, write));
-  // (a) after the rollback
-  assertInvariant(t, r, s, { needle: MOVED, pre, postA: giverLanded ? 'a head\n' : pre['a.md'] });
+  // (a) after the rollback. ORDER 1250, C7: the W5s waiver comes from this cell (it removed the giver's snapshot copy), not from the result.
+  assertInvariant(t, r, s, { needle: MOVED, pre, postA: giverLanded ? 'a head\n' : pre['a.md'], unreadableGiver: col === 'W5s' });
   // (b) the report is true: a named target is never reported as one this run created, when it was an existing receiver
   if (recv === 'existing') for (const f of r.leftFiles ?? []) assert.ok(!/this run created it/.test(f.reason ?? ''), `${f.path}: ${f.reason}`);
   // (c) the W0 column ends clean
   if (col === 'W0') assertClean(r);
-  // (a) again after the replay, where the journal is kept
+  // (a) again after the replay, wherever a journal stood before it. ORDER 1250: C1 removes the old `col !== 'W5s'` skip (the one column that
+  // held #16 was switched off here), and C7 runs the invariant also when the replay REMOVED the journal (the live files alone answer then).
+  // There is no waiver after the replay: a carried copy is in a live file, or named in the journal or in the replay's own report.
   if (fs.existsSync(JOURNAL(s))) {
-    applyLib.recoverDangling(s.proj, { home: s.home });
-    if (fs.existsSync(JOURNAL(s))) {
-      const j = JSON.parse(fs.readFileSync(JOURNAL(s), 'utf8'));
-      // ORDER 1232, W5s: the replay of a kept journal whose giver snapshot is unreadable names no line and no carrier (its refusal says
-      // out-of-root, and the journal holds no unreadable-carrier note). That is a BOOKED gap, returned to the head, not asserted here.
-      if (col !== 'W5s') assertInvariant(t, { snapshotOnly: j.snapshotOnly ?? [] }, s, { needle: MOVED, pre, postA: giverLanded ? 'a head\n' : pre['a.md'] });
-    }
+    const rec = applyLib.recoverDangling(s.proj, { home: s.home });
+    const j = fs.existsSync(JOURNAL(s)) ? JSON.parse(fs.readFileSync(JOURNAL(s), 'utf8')) : null;
+    assertInvariant(t, { snapshotOnly: j?.snapshotOnly ?? [] }, s, { needle: MOVED, pre, postA: giverLanded ? 'a head\n' : pre['a.md'], surface: JSON.stringify(rec) });
+    // C1: a missing copy is not "out-of-root" (the replay's cause text for it was false: nothing here is outside the root).
+    if (col === 'W5s' && row !== 'A4r') assert.ok(!/out-of-root/.test(rec.error ?? ''), `the replay calls a missing snapshot copy out-of-root: ${rec.error}`);
   }
 }
 
@@ -508,4 +525,393 @@ test('carried keep-all F1b: a readable restore candidate beside an unreadable ca
   }));
   assert.strictEqual(r.rolledBack, 'partial', 'a named line is not rolledBack: true');
   assertInvariant(t, r, s, { needle: MOVED, pre, postA: 'a head\n' });
+});
+
+// =====================================================================================================================================
+// ORDER 1250 (unit 1.23.1, step B): class 61, EXIT-PATH LINE CONSERVATION (contract section 6, the head's rulings R1 to R7). The table grows
+// before any fix. Every cell states the behaviour the fix owes and is RED on fc8bfdb for the reason in its comment, except the controls
+// (C2a, C7's oracle self-tests, C8-3 to C8-5) and C6, which asserts the named limit as the docs state it. No cell writes a journal by hand to
+// imitate a death: a death is a CHILD process killed with SIGKILL at a fence (C4, C4b, C8).
+// =====================================================================================================================================
+const APPLY_URL = pathToFileURL(fileURLToPath(new URL('./apply.mjs', import.meta.url))).href;
+const liveWith = (s, needle) => fs.readdirSync(s.store).filter((n) => fs.statSync(s.f(n)).isFile() && copies(fs.readFileSync(s.f(n), 'utf8'), needle) > 0);
+const readStore = (s) => Object.fromEntries(fs.readdirSync(s.store).map((n) => [n, fs.statSync(s.f(n)).isFile() ? fs.readFileSync(s.f(n), 'utf8') : '<dir>']));
+const giverCopy = (s, text) => walkFiles(path.join(s.proj, '.claude', 'coalwash')).find((p) => /snap-/.test(p) && fs.readFileSync(p, 'utf8') === text);
+// The F-1233-2 LOCK model: the copy is renamed aside and a folder stands at its name, so it cannot be read; lifting puts it back.
+const denyCopy = (p) => { fs.renameSync(p, p + '.aside'); fs.mkdirSync(p); };
+const liftCopy = (p) => { fs.rmSync(p, { recursive: true, force: true }); fs.renameSync(p + '.aside', p); };
+
+// A child process runs the plan and dies by SIGKILL at a fence: no catch, no finally, no rollback, no exit handler runs. `stopAt` (optional)
+// first stops the run in-process at that fence, after the other program's save of the giver (`saveText` appended to `savePath`), so the
+// child's own rollback then runs until `killAt` kills it. The parent never writes a journal: the bytes on disk are what the code left.
+const CHILD_SOURCE = [
+  "import fs from 'node:fs';",
+  'const cfg = JSON.parse(process.argv[2]);',
+  'const applyLib = await import(cfg.applyUrl);',
+  'let stage = 0;',
+  'applyLib.__testHooks.onFence = (w) => {',
+  "  if (cfg.stopAt && stage === 0 && new RegExp(cfg.stopAt).test(w)) { stage = 1; if (cfg.saveText) fs.appendFileSync(cfg.savePath, cfg.saveText); throw new Error('LAB ABORT (child stop)'); }",
+  '  if (new RegExp(cfg.killAt).test(w) && (!cfg.stopAt || stage === 1)) {',
+  "    process.kill(process.pid, 'SIGKILL');",
+  '    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10000); // never run on past the kill',
+  '  }',
+  '};',
+  "applyLib.applyPlan({ projectRoot: cfg.proj, roots: [cfg.store], actions: cfg.actions, sessionId: 'carried-table-child' }, { projectRoot: cfg.proj, home: cfg.home });",
+  "process.stdout.write('CHILD-SURVIVED');",
+].join('\n');
+
+// A killed process leaves its lock file; the replay defers until that lock is stale (30 minutes by the code's own window). The wait is the
+// real behaviour and is not slept here: the replay is handed a 1 ms window, which is the same code path with the 30 minutes already gone.
+const replayAfterDeath = (s) => applyLib.recoverDangling(s.proj, { home: s.home, staleMs: 1 });
+
+function runChild(s, cfg) {
+  const file = path.join(path.dirname(s.proj), 'child.mjs'); // inside the fixture folder, which the cell's t.after removes
+  fs.writeFileSync(file, CHILD_SOURCE);
+  const out = spawnSync(process.execPath, [file, JSON.stringify({ ...cfg, applyUrl: APPLY_URL, proj: s.proj, store: s.store, home: s.home })], {
+    timeout: 120000, killSignal: 'SIGKILL', encoding: 'utf8', windowsHide: true, env: { ...process.env, NODE_OPTIONS: '--max-old-space-size=2048' },
+  });
+  assert.ok(!/CHILD-SURVIVED/.test(out.stdout ?? ''), `the child was killed at its fence and never reached its end: ${out.stderr ?? ''}`);
+  assert.strictEqual(JSON.parse(fs.readFileSync(JOURNAL(s), 'utf8')).status, 'applying', 'the death left the journal as the run wrote it: no rollback ran to its record');
+  return out;
+}
+
+// After a replay: every carried copy is in a live file, or the replay's own report names it, and when it names it the copy-out step comes
+// BEFORE the go-on step (remove the journal), so a user who follows the sentences in order loses nothing.
+function assertReplayConserves(s, pre, rec, label) {
+  const live = liveWith(s, MOVED).length > 0;
+  const named = surfaceNames(JSON.stringify(rec), { needle: MOVED, pre });
+  assert.ok(live || named, `${label}: the carried line is in no live file and the replay names it nowhere: ${rec.error}`);
+  const e = String(rec.error ?? '');
+  const goOn = e.search(/remove [^;]*journal/i);
+  const copyOut = e.search(/\bcopy\b/i);
+  if (!live && goOn >= 0) assert.ok(copyOut >= 0 && copyOut < goOn, `${label}: the go-on step (remove the journal) comes before any copy-out step: ${e}`);
+}
+
+// ---- C2a (control) and C2b (#16): the giver's snapshot copy is DENIED at the stop (renamed aside, a folder at its name). A5, existing receiver.
+function deniedAtA5(t) {
+  const s = fixture(t);
+  const c = moveCell(s, { receiverExisting: true });
+  let copy = null;
+  const r = runCell(s, c.acts, stopAt(/^the journal record of step 2 of 2/, () => { copy = giverCopy(s, c.pre['a.md']); denyCopy(copy); }));
+  assert.ok(copy, 'the fixture: the giver snapshot copy was found and denied');
+  return { s, c, r, copy };
+}
+
+test('carried exit-path C2a control: a snapshot copy denied at the stop and lifted before the replay still rolls back clean, the carried line live in the giver', (t) => {
+  const { s, c, copy } = deniedAtA5(t);
+  liftCopy(copy);
+  applyLib.recoverDangling(s.proj, { home: s.home });
+  assert.strictEqual(fs.existsSync(JOURNAL(s)), false, 'the replay settled the journal');
+  assert.strictEqual(fs.readFileSync(s.f('a.md'), 'utf8'), c.pre['a.md'], 'the giver is back to its snapshot: the carried line is live in it');
+  assert.strictEqual(fs.readFileSync(s.f('n.md'), 'utf8'), c.pre['n.md'], 'the receiver is back to its own snapshot');
+});
+
+test('carried exit-path C2b (#16): a snapshot copy still denied at the first replay: the replay restores nothing and keeps the journal, and a second replay after the lift rolls back clean', (t) => {
+  const { s, c, copy } = deniedAtA5(t);
+  const before = readStore(s);
+  assert.ok(liveWith(s, MOVED).includes('n.md'), 'the fixture: the kept receiver holds the carried line');
+  const rec1 = applyLib.recoverDangling(s.proj, { home: s.home });
+  assert.strictEqual(fs.existsSync(JOURNAL(s)), true, 'the first replay kept the journal');
+  assert.deepStrictEqual(readStore(s), before, `the first replay restored nothing while a carrier's copy cannot be read: ${rec1.error}`);
+  liftCopy(copy);
+  applyLib.recoverDangling(s.proj, { home: s.home });
+  assert.strictEqual(fs.existsSync(JOURNAL(s)), false, 'the second replay settled the journal');
+  assert.strictEqual(fs.readFileSync(s.f('a.md'), 'utf8'), c.pre['a.md'], 'the carried line is live in the giver after the second replay');
+});
+
+// ---- C3 (#18): a restore that fails inside the rollback. A5. At the rollback's fence `restoring <a.md>` the giver's copy is moved aside, so
+// that restore fails; the copy is put back after the run. The go-on step the stopped report prints (remove the journal) is taken before any gauge.
+for (const recv of ['created', 'existing']) {
+  test(`carried exit-path C3 (#18) ${recv} receiver: a restore that fails inside the rollback keeps the line live or names it, before and after the printed go-on step`, (t) => {
+    const s = fixture(t);
+    const c = moveCell(s, { receiverExisting: recv === 'existing' });
+    let copy = null;
+    let stage = 0;
+    const r = runCell(s, c.acts, (w) => {
+      if (stage === 0 && /^the journal record of step 2 of 2/.test(w)) { stage = 1; copy = giverCopy(s, c.pre['a.md']); throw new Error('LAB ABORT (carried-table cell)'); }
+      if (stage === 1 && /^restoring .*a\.md \(the rollback after/.test(w)) { stage = 2; fs.renameSync(copy, copy + '.aside'); }
+    });
+    assert.strictEqual(stage, 2, 'the fixture: the rollback reached the restore of a.md and its copy was moved aside');
+    fs.renameSync(copy + '.aside', copy); // put back after the run
+    assertInvariant(t, r, s, { needle: MOVED, pre: c.pre, postA: c.postA });
+    fs.rmSync(JOURNAL(s), { force: true }); // the go-on step, taken before any gauge
+    const named = (r.snapshotOnly ?? []).some((x) => x.text === MOVED) && /copy these lines out/.test(r.error ?? '');
+    assert.ok(liveWith(s, MOVED).length > 0 || named, 'after the go-on step the carried line is in no live file and the stopped report did not name it');
+  });
+}
+
+// ---- C4 (CW-159): a PROCESS DEATH between the giver's write and the receiver's (A4g). The giver is then saved by another program, and the
+// next gauge replays the kept journal. Red on fc8bfdb: the journal carries no record of the lines, the replay refuses the saved giver and names
+// none, and its step (remove the journal) leaves the line only in the snapshot.
+for (const recv of ['created', 'existing']) {
+  test(`carried exit-path C4 (CW-159) ${recv} receiver: a process killed between the giver's write and the receiver's, the giver then saved: the replay leaves the carried line live or names it before its go-on step`, (t) => {
+    const s = fixture(t);
+    const c = moveCell(s, { receiverExisting: recv === 'existing' });
+    runChild(s, { actions: c.acts, killAt: '^the journal record of step 1 of 2' });
+    fs.appendFileSync(s.f('a.md'), SAVE + '\n'); // another program saves the giver
+    assert.strictEqual(liveWith(s, MOVED).length, 0, 'the fixture: the giver wrote the line out and no file holds it yet');
+    assertReplayConserves(s, c.pre, replayAfterDeath(s), 'C4');
+  });
+}
+
+// ---- C4b: a death INSIDE the rollback, before its record. An in-process stop at A4g after another program saved the giver; the child's own
+// rollback computes what it names in memory, then the child dies at `the rollback's journal record`, before that record is written. Red on
+// fc8bfdb: the kept journal has no snapshotOnly (it is written after the rollback), so the replay names nothing.
+for (const recv of ['created', 'existing']) {
+  test(`carried exit-path C4b ${recv} receiver: a process killed inside its own rollback before the rollback's record: the replay leaves the carried line live or names it before its go-on step`, (t) => {
+    const s = fixture(t);
+    const c = moveCell(s, { receiverExisting: recv === 'existing' });
+    runChild(s, { actions: c.acts, stopAt: '^step 2 of 2 \\(', savePath: s.f('a.md'), saveText: SAVE + '\n', killAt: "^the rollback's journal record" });
+    assert.strictEqual(liveWith(s, MOVED).length, 0, 'the fixture: the giver wrote the line out, was saved, and no file holds it');
+    assertReplayConserves(s, c.pre, replayAfterDeath(s), 'C4b');
+  });
+}
+
+// ---- C5 (#29): RE-TIER AFTER ITS COMMIT with its index snapshot copy unreadable. At `removing the committed journal` the index copy is removed,
+// and the test seam makes the closing check miss, so RE-TIER's own rollback runs. Red on fc8bfdb: the index row is skipped, the created overflow
+// is removed, and the demoted lines are left in store.old and the snapshot only.
+test('carried R3 C5 (#29): RE-TIER after its commit with its index snapshot copy unreadable keeps the overflow, keeps every demoted line live, and names the unreadable copy', (t) => {
+  const { s, mem, preIndexText, preIndexLines } = retierFixture(t);
+  let removed = 0;
+  applyLib.__testHooks.onFence = (w) => {
+    if (!/^removing the committed journal/.test(w)) return;
+    for (const p of [...walkFiles(s.proj), ...walkFiles(s.home)]) if (/snap-/.test(p) && fs.readFileSync(p, 'utf8') === preIndexText) { fs.rmSync(p); removed++; }
+  };
+  retierLib.__testHooks.forceProbeMiss = true;
+  let r;
+  try { r = retierLib.runRetier(RE_TIER_OPTS(s.home, s.proj)); } finally { applyLib.__testHooks.onFence = null; retierLib.__testHooks.forceProbeMiss = false; }
+  assert.strictEqual(removed, 1, 'the fixture: the index snapshot copy was found and removed at the commit');
+  assert.strictEqual(r.rolledBack, 'partial', 'an unreadable copy is a failed restore: not rolledBack: true');
+  assert.ok(fs.existsSync(path.join(mem, retierLib.OVERFLOW_BASENAME)), 'RE-TIER kept its overflow while a snapshot copy cannot be read');
+  const live = fs.readdirSync(mem).map((n) => fs.readFileSync(path.join(mem, n), 'utf8')).join('\n').split('\n');
+  assert.deepStrictEqual(preIndexLines.filter((l) => !live.includes(l)), [], 'every demoted line is still live in a file');
+  assert.ok((r.leftFiles ?? []).some((f) => /MEMORY\.md$/.test(f.path ?? '')), 'the index whose copy cannot be read is named');
+});
+
+// ---- C6 (R3, T-49W-RJ-B): the NAMED LIMIT, asserted as the docs state it (SECURITY.md: the naming covers a RE-TIER run before its commit; a
+// RE-TIER run after its commit keeps no journal). Another program saves the index and deletes the created overflow at the commit; the closing
+// check then misses by itself. GREEN on fc8bfdb by design: it turns red if this behaviour changes without the docs.
+test('carried R3 C6 NAMED LIMIT T-49W-RJ-B: RE-TIER after its commit, the index saved and the overflow deleted by another program: the demoted lines are named nowhere and no journal stands', (t) => {
+  const { s, mem, memPath, preIndexLines } = retierFixture(t);
+  applyLib.__testHooks.onFence = (w) => {
+    if (!/^removing the committed journal/.test(w)) return;
+    fs.appendFileSync(memPath, '\n' + SAVE + '\n');
+    fs.rmSync(path.join(mem, retierLib.OVERFLOW_BASENAME), { force: true });
+  };
+  let r;
+  try { r = retierLib.runRetier(RE_TIER_OPTS(s.home, s.proj)); } finally { applyLib.__testHooks.onFence = null; }
+  assert.strictEqual(r.rolledBack, 'partial', 'the run counts the failed rollback');
+  const live = fs.readdirSync(mem).map((n) => fs.readFileSync(path.join(mem, n), 'utf8')).join('\n').split('\n');
+  assert.ok(preIndexLines.some((l) => !live.includes(l)), 'the fixture: some demoted lines are held by no live file');
+  assert.deepStrictEqual(r.snapshotOnly ?? [], [], 'the limit as the docs state it: no line is named after RE-TIER\'s commit');
+  assert.strictEqual(fs.existsSync(JOURNAL(s)), false, 'and no journal stands (RE-TIER keeps none after its commit)');
+});
+
+// ---- C7 (the oracle): self-tests. The waiver comes from the cell, never from the result's own words; a replay's text names a line only with the
+// line (or its snapshot line number) AND the copy-out step. GREEN on fc8bfdb: they prove the oracle above cannot be talked into a pass.
+test('carried C7 oracle: a result that merely says "snapshot cannot be read" waives nothing, and only a cell-declared unreadable giver that is also named does', (t) => {
+  const s = fixture(t);
+  const pre = seed(s, { 'a.md': `a head\n${MOVED}\n` });
+  fs.writeFileSync(s.f('a.md'), 'a head\n'); // the run wrote the giver and nothing holds the line
+  const fake = { rolledBack: 'partial', leftFiles: [{ path: s.f('a.md'), reason: 'its snapshot cannot be read, so the lines it took out are unknown' }] };
+  assert.throws(() => assertInvariant(t, fake, s, { needle: MOVED, pre, postA: 'a head\n' }), /carried copy/, 'the result\'s own words are no waiver');
+  assertInvariant(t, fake, s, { needle: MOVED, pre, postA: 'a head\n', unreadableGiver: true }); // the cell declares it and the result names a.md
+  assert.throws(() => assertInvariant(t, { rolledBack: 'partial' }, s, { needle: MOVED, pre, postA: 'a head\n', unreadableGiver: true }), /carried copy/, 'a declared waiver still needs the giver named');
+});
+
+test('carried C7 oracle: a replay report names a carried line only with the line or its snapshot line number and the copy-out step', (t) => {
+  const s = fixture(t);
+  const pre = seed(s, { 'a.md': `a head\n${MOVED}\n` });
+  fs.writeFileSync(s.f('a.md'), 'a head\n');
+  const base = { needle: MOVED, pre, postA: 'a head\n' };
+  assertInvariant(t, {}, s, { ...base, surface: `${MOVED} is held only in snap-1/f0: copy it out before you remove the journal` });
+  assertInvariant(t, {}, s, { ...base, surface: 'a.md line 2 (in snap-1/f0): copy these lines out of the snapshot' });
+  assert.throws(() => assertInvariant(t, {}, s, { ...base, surface: `${MOVED} is held only in snap-1/f0` }), /carried copy/, 'no copy-out step, no name');
+  assert.throws(() => assertInvariant(t, {}, s, { ...base, surface: 'refusing to replay: a.md changed. To keep the files as they are, remove the journal' }), /carried copy/, 'a refusal that names no line names nothing');
+});
+
+// ---- C8 (R4): the journal's version. The journals are the ones a killed child leaves (a real death); only `version` and one unknown field are
+// edited, which is the whole point of the cell. Red on fc8bfdb: the run stamps 1, and a version-2 journal is refused as newer. Controls (green on
+// fc8bfdb, they must stay green): a version-3 journal and a version-2 journal with an unknown field are refused whole; a version-1 journal replays.
+function killedJournal(t) {
+  const s = fixture(t);
+  const c = moveCell(s, { receiverExisting: false });
+  runChild(s, { actions: c.acts, killAt: '^the journal record of step 1 of 2' });
+  return { s, c };
+}
+function editJournal(s, edit) {
+  const j = JSON.parse(fs.readFileSync(JOURNAL(s), 'utf8'));
+  edit(j);
+  fs.writeFileSync(JOURNAL(s), JSON.stringify(j));
+}
+function assertRefusedWhole(s, c) {
+  const before = readStore(s);
+  const rec = replayAfterDeath(s);
+  assert.strictEqual(rec.recovered, 'none', `the replay refuses a journal it cannot read whole: ${rec.error}`);
+  assert.deepStrictEqual(readStore(s), before, 'no file was restored, removed or swept');
+  assert.strictEqual(fs.existsSync(JOURNAL(s)), true, 'the journal is left as it is');
+  assert.ok(walkFiles(path.join(s.proj, '.claude', 'coalwash')).some((p) => /snap-/.test(p)), 'its snapshot is left as it is');
+  const r2 = applyLib.applyPlan({ projectRoot: s.proj, roots: [s.store], actions: [{ type: 'create', path: s.f('z.md'), content: 'z\n' }], sessionId: 'carried-table-2' }, { projectRoot: s.proj, home: s.home });
+  assert.strictEqual(r2.refusedDanglingJournal, true, 'a new run is refused while the journal stands');
+  assert.strictEqual(fs.existsSync(s.f('z.md')), false, 'the refused run wrote nothing');
+  void c;
+}
+function assertReplaysClean(s, c) {
+  replayAfterDeath(s);
+  assert.strictEqual(fs.existsSync(JOURNAL(s)), false, 'the replay settled the journal');
+  assert.strictEqual(fs.readFileSync(s.f('a.md'), 'utf8'), c.pre['a.md'], 'the giver is back to its snapshot: the carried line is live in it');
+}
+
+test('carried C8 (R4): the journal a run writes is stamped version 2', (t) => {
+  const { s } = killedJournal(t);
+  assert.strictEqual(JSON.parse(fs.readFileSync(JOURNAL(s), 'utf8')).version, 2);
+});
+test('carried C8 (R4): a version-2 journal whose fields are all known is replayed', (t) => {
+  const { s, c } = killedJournal(t);
+  editJournal(s, (j) => { j.version = 2; });
+  assertReplaysClean(s, c);
+});
+test('carried C8 (R4) control: a version-3 journal is refused whole, fail closed', (t) => {
+  const { s, c } = killedJournal(t);
+  editJournal(s, (j) => { j.version = 3; });
+  assertRefusedWhole(s, c);
+});
+test('carried C8 (R4) control: a version-2 journal with a field this code does not know is refused whole, fail closed', (t) => {
+  const { s, c } = killedJournal(t);
+  editJournal(s, (j) => { j.version = 2; j.futureVersionSensitiveField = { from: 'a later version' }; });
+  assertRefusedWhole(s, c);
+});
+test('carried C8 (R4) control: a version-1 journal, as 1.23.0 writes it, is still replayed', (t) => {
+  const { s, c } = killedJournal(t);
+  editJournal(s, (j) => { j.version = 1; });
+  assertReplaysClean(s, c);
+});
+
+// =====================================================================================================================================
+// ORDER 1253 (unit 1.23.1, bounce 1): the three findings of the lane INSPECT 1252, each a cell RED on 9d761d9. Fresh cells in the room's
+// shape (a child killed with SIGKILL at a fence is the death; no journal is written by hand).
+//   F-1252-1 (C9): past the 2,000-entry cap of the carried-line record a moved line was neither live nor named, and nothing said so.
+//   F-1252-2 (C10): the replay judged a recorded line live by PRESENCE in any step target; contract section 1 COUNTS (a line a target
+//     already held before the run does not answer for the giver's copy).
+//   F-1252-3 (C11): a replay whose restore fails part-way named no line from the record.
+// =====================================================================================================================================
+// Letters only, so that no line carries a structured token the fidelity gate would refuse.
+const letters = (i) => { let out = ''; let n = i; do { out = String.fromCharCode(97 + (n % 26)) + out; n = Math.floor(n / 26) - 1; } while (n >= 0); return out; };
+
+// A surface names a carried line when it carries the line, or its snapshot line number with the snapshot, and the copy-out step; or, past the
+// record's cap, when it names the GIVER with the count of lines it did not record and a whole-snapshot copy-out (the file's snapshot named).
+// In a refusal, either copy-out comes BEFORE the step that removes the journal.
+// ORDER 1257, F-1256-1: `removeStep` says whether the surface carries a step that removes the journal (the replay does, the preflight does not).
+// Where it does, the step must exist and the copy-out must come before it; where it does not, the cut sentence's own words ("by hand before you
+// remove the journal.", asserted to the sentence's end below) are the ordering. JOURNAL(s) stays UNRESOLVED: the product spells the journal from
+// the project root as given.
+function assertLineOrGiverCopyOut(e, s, pre, label, { removeStep }) {
+  const lineNamed = surfaceNames(e, { needle: MOVED, pre });
+  // The product prints the giver by its RESOLVED physical path (a runner's temp root can be an alias: 8.3 RUNNER~1, /var -> /private/var).
+  const giver = JSON.stringify(fs.realpathSync.native(s.f('a.md')));
+  const cutNamed = new RegExp(`\\d+ more line\\(s\\) of ${giver.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')} were not recorded: copy that file out of the snapshot \\(".*?snap-[^"]*"\\) by hand before you remove the journal\\.`).test(e);
+  assert.ok(lineNamed || cutNamed, `${label}: the line past the cap is named nowhere and the giver is not named with a whole-snapshot copy-out: ${e}`);
+  const goOn = e.indexOf(`remove ${JOURNAL(s)}`);
+  const copyAt = lineNamed ? e.search(/copy these lines out/i) : e.search(/more line\(s\) of/);
+  if (removeStep) assert.ok(goOn >= 0, `${label}: the replay names no remove <journal> step: ${e}`);
+  else assert.strictEqual(goOn, -1, `${label}: the preflight names a remove <journal> step, which it must not: ${e}`);
+  if (goOn >= 0) assert.ok(copyAt >= 0 && copyAt < goOn, `${label}: the copy-out step does not come before the step that removes the journal: ${e}`);
+}
+
+test('carried exit-path C9 (F-1252-1): more than 2,000 carried copies, a process killed between the giver and the receiver, the giver saved: the replay and the preflight name the line past the cap, or its giver with a whole-snapshot copy-out', (t) => {
+  const s = fixture(t);
+  const fat = Array.from({ length: 2001 }, (_, i) => `note ${letters(i)} here`);
+  const preA = ['a head', ...fat, MOVED].join('\n') + '\n';
+  const pre = seed(s, { 'a.md': preA });
+  const acts = [
+    { type: 'rewrite', path: s.f('a.md'), content: 'a head\n', expectedOrig: preA },
+    { type: 'create', path: s.f('n.md'), content: `${MOVED}\n` },
+  ];
+  runChild(s, { actions: acts, killAt: '^the journal record of step 1 of 2' });
+  fs.appendFileSync(s.f('a.md'), SAVE + '\n');
+  assert.strictEqual(liveWith(s, MOVED).length, 0, 'the fixture: the giver wrote the line out and no file holds it');
+  const rec = replayAfterDeath(s);
+  assert.strictEqual(rec.recovered, 'none', 'the saved giver refuses the replay');
+  assertLineOrGiverCopyOut(String(rec.error), s, pre, 'C9 replay', { removeStep: true });
+  const run = applyLib.applyPlan({ projectRoot: s.proj, roots: [s.store], actions: [{ type: 'create', path: s.f('z.md'), content: 'z\n' }], sessionId: 'c9-preflight' }, { projectRoot: s.proj, home: s.home });
+  assert.strictEqual(run.refusedDanglingJournal, true, 'the new run is refused while the journal stands');
+  assertLineOrGiverCopyOut(String(run.error), s, pre, 'C9 preflight', { removeStep: false });
+});
+
+test('carried exit-path C10 control (F-1252-2): the in-process stop of the common-line plan names a.md\'s copy', (t) => {
+  const s = fixture(t);
+  const pre = seed(s, { 'a.md': 'a head\nCOMMON-LINE-L\n', 'b.md': 'b head\nCOMMON-LINE-L\n' });
+  const acts = [
+    { type: 'rewrite', path: s.f('a.md'), content: 'a head\n', expectedOrig: pre['a.md'] },
+    { type: 'rewrite', path: s.f('b.md'), content: 'b head\nCOMMON-LINE-L\nb extra\n', expectedOrig: pre['b.md'] },
+    { type: 'create', path: s.f('n.md'), content: 'COMMON-LINE-L\n' },
+  ];
+  const r = runCell(s, acts, stopAt(/^the journal record of step 2 of 3/, () => fs.appendFileSync(s.f('a.md'), SAVE + '\n')));
+  assert.ok((r.snapshotOnly ?? []).some((x) => x.text === 'COMMON-LINE-L' && /a\.md$/.test(x.path)), `the in-process exit names a.md's copy: ${JSON.stringify(r.snapshotOnly)}`);
+});
+
+test('carried exit-path C10 (F-1252-2): a line another step target already held, a death between the writes, the giver saved: the replay and the preflight COUNT, and name a.md\'s copy', (t) => {
+  const s = fixture(t);
+  const pre = seed(s, { 'a.md': 'a head\nCOMMON-LINE-L\n', 'b.md': 'b head\nCOMMON-LINE-L\n' });
+  const acts = [
+    { type: 'rewrite', path: s.f('a.md'), content: 'a head\n', expectedOrig: pre['a.md'] },
+    { type: 'rewrite', path: s.f('b.md'), content: 'b head\nCOMMON-LINE-L\nb extra\n', expectedOrig: pre['b.md'] },
+    { type: 'create', path: s.f('n.md'), content: 'COMMON-LINE-L\n' },
+  ];
+  runChild(s, { actions: acts, killAt: '^the journal record of step 2 of 3' });
+  fs.appendFileSync(s.f('a.md'), SAVE + '\n');
+  assert.deepStrictEqual(liveWith(s, 'COMMON-LINE-L'), ['b.md'], 'the fixture: only b.md holds the line, and it held it before the run');
+  const rec = replayAfterDeath(s);
+  assert.strictEqual(rec.recovered, 'none', 'the saved giver refuses the replay');
+  const named = (e) => surfaceNames(e, { needle: 'COMMON-LINE-L', pre });
+  assert.ok(named(String(rec.error)), `the replay does not name a.md's copy of the common line: ${String(rec.error)}`);
+  const run = applyLib.applyPlan({ projectRoot: s.proj, roots: [s.store], actions: [{ type: 'create', path: s.f('z.md'), content: 'z\n' }], sessionId: 'c10-preflight' }, { projectRoot: s.proj, home: s.home });
+  assert.strictEqual(run.refusedDanglingJournal, true, 'the new run is refused while the journal stands');
+  assert.ok(named(String(run.error)), `the preflight does not name a.md's copy of the common line: ${String(run.error)}`);
+});
+
+test('carried exit-path C11 (F-1252-3): a death at A5 with the giver not saved, the replay\'s restore of the giver fails while the receiver\'s is removed: the partial result names the moved line, and the journal is kept', (t) => {
+  const s = fixture(t);
+  const c = moveCell(s, { receiverExisting: false });
+  runChild(s, { actions: c.acts, killAt: '^the journal record of step 2 of 2' });
+  const copy = giverCopy(s, c.pre['a.md']);
+  assert.ok(copy, 'the fixture: the giver snapshot copy is on disk');
+  let judged = 0;
+  applyLib.__testHooks.onReplayJudged = () => { judged++; fs.renameSync(copy, copy + '.aside'); }; // after the judge read the copy, before any restore
+  let rec;
+  try { rec = replayAfterDeath(s); } finally { applyLib.__testHooks.onReplayJudged = null; }
+  assert.strictEqual(judged, 1, 'the seam ran once, between the replay\'s judge and its restores');
+  assert.strictEqual(rec.recovered, 'partial', `the giver's restore failed: ${rec.error}`);
+  assert.strictEqual(fs.existsSync(JOURNAL(s)), true, 'the journal is kept');
+  assert.strictEqual(liveWith(s, MOVED).length, 0, 'the fixture: the receiver was removed and the giver was not restored, so no live file holds the line');
+  assert.ok(surfaceNames(String(rec.error), { needle: MOVED, pre: c.pre }), `the partial result does not name the moved line: ${String(rec.error)}`);
+});
+
+// ORDER 1255, F-1254-1 (the reviewer's plan of 1254): the clause of `recordedLinesInNoLiveFile` that keeps a giver which lost NOTHING out of the
+// report had no cell. Here a second giver c is never written (the death comes before its step), so its recorded line is live in c itself and
+// must not be named, while the moved line, held only in a.md's snapshot, is named.
+test('carried exit-path C12 (F-1254-1): a giver that lost nothing (c, never written) is not named by the replay or the preflight, and the moved line is', (t) => {
+  const s = fixture(t);
+  const preA = 'a head\n' + MOVED + '\n';
+  const preC = 'c head\nC-ONLY-LINE-L\n';
+  const pre = seed(s, { 'a.md': preA, 'c.md': preC });
+  const acts = [
+    { type: 'rewrite', path: s.f('a.md'), content: 'a head\n', expectedOrig: preA },
+    { type: 'create', path: s.f('n.md'), content: MOVED + '\n' },
+    { type: 'rewrite', path: s.f('c.md'), content: 'c head\n', expectedOrig: preC },
+  ];
+  runChild(s, { actions: acts, killAt: '^the journal record of step 1 of 3' }); // the record of step 1 comes after its write: a.md is out, n.md and c.md are not reached
+  fs.appendFileSync(s.f('a.md'), SAVE + '\n');
+  assert.strictEqual(liveWith(s, MOVED).length, 0, 'the fixture: a.md wrote the line out and the receiver was never created, so no file holds it');
+  assert.strictEqual(fs.readFileSync(s.f('c.md'), 'utf8'), preC, 'the fixture: c.md was never written, so it still holds its own line');
+  const check = (e, label) => {
+    assert.ok(surfaceNames(e, { needle: MOVED, pre }), `${label}: the moved line is not named: ${e}`);
+    assert.ok(!/c\.md/.test(e), `${label}: the giver c.md lost nothing and is named as if it had: ${e}`);
+  };
+  const rec = replayAfterDeath(s);
+  assert.strictEqual(rec.recovered, 'none', 'the saved giver refuses the replay');
+  check(String(rec.error), 'C12 replay');
+  const run = applyLib.applyPlan({ projectRoot: s.proj, roots: [s.store], actions: [{ type: 'create', path: s.f('z.md'), content: 'z\n' }], sessionId: 'c12-preflight' }, { projectRoot: s.proj, home: s.home });
+  assert.strictEqual(run.refusedDanglingJournal, true, 'the new run is refused while the journal stands');
+  check(String(run.error), 'C12 preflight');
 });
