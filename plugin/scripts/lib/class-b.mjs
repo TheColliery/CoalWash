@@ -320,6 +320,25 @@ function unreadableEntry(held, candidate) {
   if (!parent || !containedIn(path.join(parent, path.basename(p)), [held])) return null;
   return { unreadable: code };
 }
+// CW-161 (ORDER 1279): a snapshot copy is judged by its OWN entry at its literal name, never by where it resolves. A link (a junction or a
+// symbolic link), a hard link (nlink > 1: another name for a file elsewhere in the snapshot), a non-file, a real path that is not the
+// literal name, or a path that cannot be resolved (a deny-read ACE: realpath throws EPERM) is MISSING, with its cause in words. Only then
+// is the copy read, contained to the snapshot folder. `name` is ONE segment (the manifest's copy name), refused if it is not.
+export function snapshotCopy(snapPhys, name, maxBytes) {
+  if (typeof snapPhys !== 'string' || !isCanonicalShape(snapPhys) || typeof name !== 'string' || name === '' || name === '.' || name === '..' || /[\\/]/.test(name)) return { missing: 'not a copy name' };
+  const lit = path.join(snapPhys, name);
+  let st;
+  try { st = fs.lstatSync(lit); } catch (e) { return { missing: e && e.code === 'ENOENT' ? 'absent' : 'unreadable' }; }
+  if (st.isSymbolicLink()) return { missing: 'a link' };
+  if (!st.isFile()) return { missing: 'not a file' };
+  if (st.nlink > 1) return { missing: 'a hard link' };
+  let real;
+  try { real = fs.realpathSync.native(lit); } catch (e) { return { missing: 'read-denied' }; }
+  if (real !== lit) return { missing: 'a link' };
+  const o = repoReadOutcome(lit, snapPhys, maxBytes);
+  if (!o.buf) return { missing: o.why || 'unreadable' };
+  return { buf: o.buf };
+}
 export function heldPath(rootPhys, names, candidate, read = null, opts = null) {
   const refuse = read ? { why: 'outside-root' } : null;
   try {

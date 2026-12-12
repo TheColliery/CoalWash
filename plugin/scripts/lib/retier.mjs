@@ -48,7 +48,7 @@ import path from 'node:path';
 import os from 'node:os';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
-import { ccProjectSlug, ccMemoryDir, physicalOrNull, containedIn, physicalForCreate, detectPlatform, UNKNOWN_PLATFORM_FLAG, heldPath } from './class-b.mjs';
+import { ccProjectSlug, ccMemoryDir, physicalOrNull, containedIn, physicalForCreate, detectPlatform, UNKNOWN_PLATFORM_FLAG, heldPath, snapshotCopy } from './class-b.mjs';
 import { tokensEst, postWashSnapshot, restorePostWashSnapshot } from './caliper.mjs';
 import { claudeBaseDir, readRepoFileBounded, repoReadOutcome, MAX_DOC_BYTES, pathExists, repoEntryKind } from './config-load.mjs';
 import { gateFiles, checkFidelity, inventoryDropKeys } from './fidelity-gate.mjs';
@@ -866,11 +866,13 @@ export function postTextsOfActions(actions) {
 // back or remove that holds a line this run took out of a file the rollback leaves. Returns the carriedLineKeep Map, keyed by physical target.
 // ORDER 1251, R5 (#29): a snapshot copy that does not resolve but sits where the snapshot's own row puts it is a MISSING copy: the row is judged
 // (its text is unknown, so every target is kept as RE-TIER wrote it), never skipped. A path outside the snapshot is still skipped.
+// CW-161 (ORDER 1279): the copy is judged by its LITERAL name in the snapshot folder, whatever entry sits there. What the entry is, and
+// whether its text can be read, is snapshotCopy's answer (class-b.mjs), not a question of where it resolves.
+// CW-161 bounce 1 (F-1280-2): the copy is judged by its FOLDER, both sides resolved. A snapshot folder reached through a junction,
+// an 8.3 name or another spelling of the same folder resolves to snapPhys here, so the copy stays judged; the joined-string compare
+// it replaces refused every such row silently.
 function copyIsInSnapshot(src, snapPhys) {
-  const srcPhys = physicalOrNull(src);
-  if (srcPhys) return containedIn(srcPhys, [snapPhys]);
-  const q = physicalForCreate(src);
-  return !!q && containedIn(q, [snapPhys]);
+  return !!snapPhys && physicalOrNull(path.dirname(path.resolve(src))) === snapPhys && path.basename(src) !== '';
 }
 function keptByCarriedLines(manifest, createdPaths, snapshotDir, snapPhys, roots, posts, postTexts) {
   const seeds = [], undos = [];
@@ -882,7 +884,7 @@ function keptByCarriedLines(manifest, createdPaths, snapshotDir, snapPhys, roots
       const litFolder = physicalForCreate(path.dirname(lit));
       const dstPhys = litFolder && path.join(litFolder, path.basename(lit));
       if (!dstPhys || !posts.has(dstPhys) || !snapPhys || !copyIsInSnapshot(src, snapPhys) || !containedIn(dstPhys, roots)) continue;
-      const snapOut = repoReadOutcome(src, snapPhys, MAX_DOC_BYTES);
+      const snapOut = snapshotCopy(snapPhys, path.basename(src), MAX_DOC_BYTES);
       const snapText = snapOut.buf ? snapOut.buf.toString('utf8') : null;
       const before = snapOut.buf ? digestOf(snapOut.buf) : null;
       const now = targetStateOf(lit);
@@ -926,11 +928,12 @@ export function rollbackFromSnapshot(snapshotDir, createdPaths = [], trustedRoot
       const dstPhys = litFolder && path.join(litFolder, path.basename(lit));
       // ORDER 1192: a target this run never wrote is not touched, whatever it holds now.
       if (posts && dstPhys && !posts.has(dstPhys)) continue;
-      if (!snapPhys || !copyIsInSnapshot(src, snapPhys) || !dstPhys || !containedIn(dstPhys, roots)) { failed++; continue; } // ORDER 1251, R5: a missing copy goes on to the keep check below and is named there
+      if (!snapPhys || !copyIsInSnapshot(src, snapPhys)) { if (leftOut) leftOut.push({ path: m.original, reason: 'its snapshot copy is not in the snapshot folder', snapshot: src }); failed++; continue; } // CW-161 F-1280-2: a row whose copy is not in the folder is NAMED, never dropped
+      if (!dstPhys || !containedIn(dstPhys, roots)) { failed++; continue; } // ORDER 1251, R5: a missing copy goes on to the keep check below and is named there
       // The write goes to the literal target `lit`, not to `dstPhys`: restoreFile proves the literal folder equals its own
       // resolution, or refuses. Passing the resolved path back in would follow a link at the file. Do not change this to dstPhys.
       // the snapshot is read contained and bounded, then restored the forward path's way (a link at the target is replaced).
-      const snapOut = repoReadOutcome(src, snapPhys, MAX_DOC_BYTES);
+      const snapOut = snapshotCopy(snapPhys, path.basename(src), MAX_DOC_BYTES); // CW-161: the copy by its own entry, never where it resolves
       // ORDER 1192, CW-157: put back only what this run wrote and still finds as it left it. A target already holding the snapshot text needs
       // nothing; any other state, or one that cannot be read, is left as it is, named with its snapshot, and counted.
       if (posts) {
@@ -943,6 +946,8 @@ export function rollbackFromSnapshot(snapshotDir, createdPaths = [], trustedRoot
           continue;
         }
       }
+      // CW-161: a copy that is a link, a hard link or unreadable is no text: the target is kept as RE-TIER wrote it and named with the copy's cause
+      if (!snapOut.buf) { if (leftOut) leftOut.push({ path: m.original, reason: `its snapshot copy is ${snapOut.missing}`, snapshot: src }); failed++; continue; }
       // ORDER 1208, CW-157 (F-49W-1): kept as RE-TIER wrote it, named and counted, when it holds a line this run took out of a file left as it is.
       if (keep && keep.has(dstPhys)) { if (leftOut) leftOut.push({ path: m.original, reason: `kept as this run wrote it: it holds lines this run took out of ${keep.get(dstPhys)}`, snapshot: src }); failed++; continue; }
       if (!snapOut.buf) { failed++; continue; }

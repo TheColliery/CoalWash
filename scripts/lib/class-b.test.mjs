@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { ccProjectSlug, ccMemoryDir, parseImports, discoverClassB, discoverRoleMemories, detectPlatform, containedIn, relLabel, physicalOrNull, physicalForCreate, isCloudPlaceholder } from './class-b.mjs';
 import { measureEntries } from './caliper.mjs';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, execFileSync } from 'node:child_process';
 
 // Hermetic: the real machine's CLAUDE_CONFIG_DIR must never leak into
 // sandbox-home resolution (node --test runs each file in its own process).
@@ -1697,4 +1697,55 @@ test('D1 antigravity: the discovery lists exactly the rule files agy loads, the 
     assert.ok(d.entries.filter((e) => e.scope === 'global').every((e) => e.managed === true), 'the global AG files are measured but never a wash candidate');
     assert.ok(d.entries.filter((e) => e.scope === 'project').every((e) => e.managed === false), 'the project walk files are knife-eligible');
   } finally { clean(parent, home); }
+});
+
+// ---- CW-161 (ORDER 1279): snapshotCopy judges a snapshot copy by its own entry, one row per clause.
+import { snapshotCopy as snapshotCopyRow } from './class-b.mjs';
+function copyFixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cw161-copy-'));
+  t.after(() => { try { execFileSync('icacls', [root, '/reset', '/T'], { windowsHide: true }); } catch { /* not set on this platform */ } fs.rmSync(root, { recursive: true, force: true }); });
+  const snap = fs.realpathSync.native(root);
+  return { snap, file: path.join(snap, 'f0') };
+}
+test('snapshotCopy reads a plain copy at its own name and returns its bytes', (t) => {
+  const { snap, file } = copyFixture(t);
+  fs.writeFileSync(file, 'copy text\n');
+  assert.strictEqual(String(snapshotCopyRow(snap, 'f0', 1 << 20).buf), 'copy text\n');
+});
+test('snapshotCopy says absent when no entry stands at the copy name', (t) => {
+  const { snap } = copyFixture(t);
+  assert.strictEqual(snapshotCopyRow(snap, 'f0', 1 << 20).missing, 'absent');
+});
+test('snapshotCopy says a hard link when the copy name is another name for a file', (t) => {
+  const { snap, file } = copyFixture(t);
+  fs.writeFileSync(path.join(snap, 'manifest.json'), '[]');
+  fs.linkSync(path.join(snap, 'manifest.json'), file);
+  assert.strictEqual(snapshotCopyRow(snap, 'f0', 1 << 20).missing, 'a hard link');
+});
+test('snapshotCopy says not a file when a folder stands at the copy name', (t) => {
+  const { snap, file } = copyFixture(t);
+  fs.mkdirSync(file);
+  assert.strictEqual(snapshotCopyRow(snap, 'f0', 1 << 20).missing, 'not a file');
+});
+test('snapshotCopy says read-denied when a deny ACE stops the copy from resolving', (t) => {
+  if (process.platform !== 'win32') { t.skip('the deny ACE is made with icacls, which is Windows only'); return; }
+  const { snap, file } = copyFixture(t);
+  fs.writeFileSync(file, 'copy text\n');
+  execFileSync('icacls', [file, '/deny', `${os.userInfo().username}:(R)`], { windowsHide: true });
+  const got = snapshotCopyRow(snap, 'f0', 1 << 20);
+  execFileSync('icacls', [file, '/reset'], { windowsHide: true });
+  assert.strictEqual(got.missing, 'read-denied');
+});
+test('snapshotCopy refuses a copy name that is not one plain segment', (t) => {
+  const { snap } = copyFixture(t);
+  assert.strictEqual(snapshotCopyRow(snap, '..', 1 << 20).missing, 'not a copy name');
+  assert.strictEqual(snapshotCopyRow(snap, 'a/b', 1 << 20).missing, 'not a copy name');
+});
+// CW-161 bounce 1 (F-1280-4, pReal): a manifest copy name that differs from the entry on disk only in case is refused as a link. Windows only:
+// a case-folding volume answers the lstat of the other spelling, and realpath returns the on-disk spelling. Elsewhere the name is absent.
+test('snapshotCopy refuses a copy name that differs from the on-disk entry only in case, as a link', (t) => {
+  if (process.platform !== 'win32') { t.skip('a case-variant name is found only on a case-folding volume, which this box is (win32)'); return; }
+  const { snap, file } = copyFixture(t);
+  fs.writeFileSync(file, 'copy text\n');
+  assert.strictEqual(snapshotCopyRow(snap, 'F0', 1 << 20).missing, 'a link');
 });
