@@ -2,6 +2,19 @@
 
 All notable changes to CoalWash are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/) (the version lives in `.claude-plugin/plugin.json`).
 
+## [1.23.2] - 2026-12-13
+
+A snapshot copy is read only where it is itself, so a link or a hard link at its name cannot put another file's text into your file
+
+### Security
+
+- A link or a hard link at a snapshot copy's name could make a rollback or a replay write another file's text into your file, and then remove the journal. The replay restored that text, reported a clean rollback and removed the journal, so the moved line was in no file and no record named it. The actor is a program with write access to CoalWash's own snapshot folder during a run. Affected: v0.1.0-beta.1 through v1.23.1. Fixed in the open, with no advisory. — test: `scripts/lib/carried-table.test.mjs`, `scripts/lib/class-b.test.mjs`
+- What this release does: a snapshot copy is used only where it is itself, a plain file with one name inside the run's own snapshot folder, which lies inside its own transaction folder. A link, a hard link, a copy that does not resolve to its own name, or a copy that cannot be read is treated as missing, and its cause is named. The wash rollback, the replay and RE-TIER's rollback judge a copy the same way (`snapshotCopy`, `scripts/lib/class-b.mjs`). The replay refuses whole, and restores nothing, while a copy is missing. The wash rollback keeps the target and names it. RE-TIER keeps every file it wrote, and names the copy in `leftOut`. — test: `scripts/lib/carried-table.test.mjs`
+- Supersedes [1.23.1]'s "A copy replaced by a link that leads out of the snapshot, or by a link that does not resolve, is still skipped and the rest replayed; the moved line is then named in the partial result, and the rest replayed can remove the last live copy of that line, which is then named at a copy that no longer holds it" sentence in its first bullet — true when written; a link at the copy's name is now a missing copy, so the replay refuses whole and no skip arises for it.
+- Supersedes [1.23.1]'s "A copy that is still there but cannot be read is not covered: on Windows, a copy whose read is denied is skipped and the rest replayed" sentence in its first bullet — true when written; a copy whose read is denied is now a missing copy, so the replay refuses whole.
+- Supersedes [1.23.1]'s "A copy that is still there but cannot be read (Windows only, not run on POSIX) is not covered: the rollback after a failed closing check then removes the overflow and names nothing, and the demoted lines stay in the `store.old` bin and in that copy" sentence in its third bullet — true when written; such a copy is now a missing copy, so RE-TIER keeps every file it wrote and names the copy (read from the code, the same route as a gone copy, not run).
+- Supersedes [1.23.1]'s "copy replaced by a link that leads out of the snapshot, or by a link that does not resolve, is skipped and the rest replayed, and its moved line is named in the partial result, while the rest replayed can remove the last live copy of that line" sentence in its Known limits — true when written; a link at the copy's name is now refused whole, so no partial result arises for it.
+
 ## [1.23.1] - 2026-12-12
 
 A replay, a RE-TIER rollback and a killed run leave more moved lines in a live file or named
