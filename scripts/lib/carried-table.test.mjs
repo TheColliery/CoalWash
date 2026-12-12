@@ -59,6 +59,52 @@ function fixture(t) {
   return { proj, home, store, f: (n) => path.join(store, n) };
 }
 
+// CW-161 E1 round (ORDER 1293, findings #2 and #3): a cell that needs a link or a deny ACE decides whether it can run by TRYING that operation
+// on its own fixture volume, never by the platform name. The probe makes the same kind of link or the same deny the cell makes, before the
+// fault is installed. A probe that fails skips the cell by name with its cause; one that works lets the cell run. An assertion is never caught.
+function probeLink(t, dir, kind) {
+  const target = path.join(dir, `link-probe-target-${kind}`);
+  const link = path.join(dir, `link-probe-${kind}`);
+  let why = null;
+  try {
+    if (kind === 'hard') { fs.writeFileSync(target, 'probe\n'); fs.linkSync(target, link); }
+    else if (kind === 'junction') { fs.mkdirSync(target); fs.symlinkSync(target, link, 'junction'); }
+    else { fs.writeFileSync(target, 'probe\n'); fs.symlinkSync(target, link, 'file'); }
+  } catch (e) {
+    why = `this volume cannot make a ${kind} link here (${e.code ?? e.message})`;
+  } finally {
+    fs.rmSync(link, { force: true });
+    fs.rmSync(target, { recursive: true, force: true });
+  }
+  if (why) { t.skip(why); return false; }
+  return true;
+}
+function probeDeny(t, dir) {
+  const probe = path.join(dir, 'deny-probe.txt');
+  fs.writeFileSync(probe, 'probe\n');
+  let why = null;
+  try {
+    execFileSync('icacls', [probe, '/deny', `${os.userInfo().username}:(R)`], { windowsHide: true });
+    try { fs.readFileSync(probe); why = 'a read of the denied probe was not refused on this volume'; }
+    catch (e) { if (e.code !== 'EPERM' && e.code !== 'EACCES') why = `a read of the denied probe failed with ${e.code}, not a refusal`; }
+  } catch (e) {
+    why = `icacls cannot make a deny ACE on this volume (${e.code ?? `exit ${e.status}`}); the deny is Windows only`;
+  } finally {
+    try { execFileSync('icacls', [probe, '/reset'], { windowsHide: true }); } catch { /* a probe whose deny never landed has nothing to reset */ }
+    fs.rmSync(probe, { force: true });
+  }
+  if (why) { t.skip(why); return false; }
+  return true;
+}
+// The probe a fault needs: a deny ACE, or the link kind the fault installs (a link out is a file link on POSIX, a junction on Windows).
+function capable(t, dir, fault) {
+  if (fault === 'deny') return probeDeny(t, dir);
+  if (fault === 'file-link-inside') return probeLink(t, dir, 'file');
+  if (fault === 'hard-link' || fault === 'hard-link-inside') return probeLink(t, dir, 'hard');
+  if (fault === 'link-out' && process.platform !== 'win32') return probeLink(t, dir, 'file');
+  return probeLink(t, dir, 'junction');
+}
+
 // A line as the contract compares it: trailing CR and blanks removed, blank lines not counted.
 const normLines = (text) => String(text ?? '').split(/\r?\n/).map((l) => l.replace(/[ \t\r]+$/, '')).filter((l) => l.trim() !== '');
 const copies = (text, needle) => normLines(text).filter((l) => l === needle).length;
@@ -920,10 +966,9 @@ test('carried exit-path C12 (F-1254-1): a giver that lost nothing (c, never writ
 // link, a link out, a file link inside and a hard link inside each make the copy untrustworthy at its own name. The replay must refuse
 // WHOLE (recovered 'none'), keep the journal, change no store file, and name the copy with its true cause. Stop at the journal's step 2
 // of 2, fault the copy, then replay once.
-const WINDOWS_ONLY = 'the deny ACE is made with icacls, which is Windows only';
-function faultedReplayCell(t, { fault, cause, skip = null }) {
-  if (skip) { t.skip(skip); return; }
+function faultedReplayCell(t, { fault, cause }) {
   const s = fixture(t);
+  if (!capable(t, s.home, fault)) return;
   const c = moveCell(s, { receiverExisting: true });
   let copy = null;
   runChild(s, { actions: c.acts, killAt: '^the journal record of step 1 of 2' });
@@ -963,7 +1008,7 @@ function faultedReplayCell(t, { fault, cause, skip = null }) {
 }
 
 test('carried CW-161 RP-DENY: a replay copy the process cannot read (a deny ACE) refuses the whole replay and names the copy as read-denied', (t) => {
-  faultedReplayCell(t, { fault: 'deny', cause: 'read-denied', skip: process.platform === 'win32' ? null : WINDOWS_ONLY });
+  faultedReplayCell(t, { fault: 'deny', cause: 'read-denied' });
 });
 test('carried CW-161 RP-DANG: a replay copy that is a dangling link refuses the whole replay and names the copy as a link', (t) => {
   faultedReplayCell(t, { fault: 'dangling-link', cause: 'a link' });
@@ -984,9 +1029,9 @@ test('carried CW-161 RP-HL (W-HL): a replay copy that is a hard link to manifest
 // ---- CW-161 (ORDER 1279), the wash rollback: an in-process stop at the journal's step 2 of 2, the giver's copy faulted before the rollback
 // judges it. The target a.md holds what the run wrote and has no copy to go back to: it is kept as written, and the report names it with
 // the copy's own cause, never "changed by another program".
-function washFaultCell(t, { fault, cause, skip = null }) {
-  if (skip) { t.skip(skip); return; }
+function washFaultCell(t, { fault, cause }) {
   const s = fixture(t);
+  if (!capable(t, s.home, fault)) return;
   const c = moveCell(s, { receiverExisting: true });
   let copy = null;
   const r = runCell(s, c.acts, stopAt(/^the journal record of step 2 of 2/, () => {
@@ -1002,7 +1047,7 @@ function washFaultCell(t, { fault, cause, skip = null }) {
 }
 
 test('carried CW-161 WR-DENY: a wash rollback whose copy is read-denied keeps the target as written and names the copy as read-denied', (t) => {
-  washFaultCell(t, { fault: 'deny', cause: 'read-denied', skip: process.platform === 'win32' ? null : WINDOWS_ONLY });
+  washFaultCell(t, { fault: 'deny', cause: 'read-denied' });
 });
 test('carried CW-161 WR-HL: a wash rollback whose copy is a hard link to manifest.json keeps the target as written and names the copy as a hard link', (t) => {
   washFaultCell(t, { fault: 'hard-link', cause: 'a hard link' });
@@ -1011,6 +1056,7 @@ test('carried CW-161 WR-HL: a wash rollback whose copy is a hard link to manifes
 // restore's own fence. The restore reads the copy by its own entry (snapshotCopy), so it refuses the swapped copy and a.md keeps the run text.
 test('carried CW-161 WR-SWAP: a wash copy swapped for a hard link after the judge and before the restore keeps a.md as the run wrote it', (t) => {
   const s = fixture(t);
+  if (!probeLink(t, s.home, 'hard')) return;
   const c = moveCell(s, { receiverExisting: true });
   let copy = null, swapped = false, stopped = false;
   const hook = (w) => {
@@ -1020,9 +1066,9 @@ test('carried CW-161 WR-SWAP: a wash copy swapped for a hard link after the judg
       throw new Error('LAB ABORT (carried-table cell)');
     }
     if (stopped && !swapped && copy && /^restoring .*a\.md/.test(w)) {
-      swapped = true;
       fs.rmSync(copy, { force: true });
       fs.linkSync(path.join(path.dirname(copy), 'manifest.json'), copy);
+      swapped = true; // set only after the link exists: a failed swap leaves it false, and the assertion below fails
     }
   };
   runCell(s, c.acts, hook);
@@ -1033,6 +1079,7 @@ test('carried CW-161 WR-SWAP: a wash copy swapped for a hard link after the judg
 // folder's resolution leaves the tx folder, so the copy inside it is no copy of this run: a.md keeps the run text, and the outside text is never read.
 test('carried CW-161 WR-FOLDER: a wash snapshot folder swapped for a junction out of the tx folder keeps a.md as the run wrote it', (t) => {
   const s = fixture(t);
+  if (!probeLink(t, s.home, 'junction')) return;
   const c = moveCell(s, { receiverExisting: true });
   const outside = path.join(s.home, 'outside-snap');
   let snapDir = null, stopped = false, swapped = false;
@@ -1043,11 +1090,11 @@ test('carried CW-161 WR-FOLDER: a wash snapshot folder swapped for a junction ou
       throw new Error('LAB ABORT (carried-table cell)');
     }
     if (stopped && !swapped && snapDir && /^restoring .*a\.md/.test(w)) {
-      swapped = true;
       fs.mkdirSync(outside);
       fs.writeFileSync(path.join(outside, 'f0'), 'OUTSIDE TEXT\n');
       fs.renameSync(snapDir, `${snapDir}.real`);
       fs.symlinkSync(outside, snapDir, 'junction');
+      swapped = true; // set only after the junction exists: a failed swap leaves it false, and the assertion below fails
     }
   };
   runCell(s, c.acts, hook);
@@ -1058,9 +1105,9 @@ test('carried CW-161 WR-FOLDER: a wash snapshot folder swapped for a junction ou
 // ---- CW-161 (ORDER 1279), RE-TIER: the index's snapshot copy is faulted in its own entry at the journal's step 1 of 2 (the RTMIDS stop,
 // in-process), then the run's rollback judges it. RE-TIER keeps every file as it wrote it (the overflow stays), and names MEMORY.md with the
 // copy's cause; it never restores the faulted copy's text.
-function retierFaultCell(t, { fault, cause, skip = null }) {
-  if (skip) { t.skip(skip); return; }
+function retierFaultCell(t, { fault, cause }) {
   const { s, mem, preIndexText } = retierFixture(t);
+  if (!capable(t, s.home, fault)) return;
   let copy = null;
   const user = os.userInfo().username;
   applyLib.__testHooks.onFence = (w) => {
@@ -1090,24 +1137,19 @@ function retierFaultCell(t, { fault, cause, skip = null }) {
   assert.strictEqual(r.rolledBack, 'partial', `RE-TIER keeps every file as it wrote it when its copy is ${fault}: rolledBack=${r.rolledBack} error=${String(r.error).slice(0,300)} leftFiles=${JSON.stringify(r.leftFiles ?? [])}`);
   assert.ok((r.leftFiles ?? []).some((f) => /MEMORY\.md$/.test(f.path ?? '') && new RegExp(cause).test(f.reason ?? '')), `RE-TIER names MEMORY.md with the copy's cause (${cause}): ${JSON.stringify(r.leftFiles ?? [])}`);
 }
-const RT_SKIP_DENY = process.platform === 'win32' ? null : WINDOWS_ONLY;
-test('carried CW-161 RT-DENY: RE-TIER whose index copy is read-denied and names MEMORY.md as read-denied', (t) => { retierFaultCell(t, { fault: 'deny', cause: 'read-denied', skip: RT_SKIP_DENY }); });
+test('carried CW-161 RT-DENY: RE-TIER whose index copy is read-denied and names MEMORY.md as read-denied', (t) => { retierFaultCell(t, { fault: 'deny', cause: 'read-denied' }); });
 test('carried CW-161 RT-DANG: RE-TIER whose index copy is a dangling link and names MEMORY.md as a link', (t) => { retierFaultCell(t, { fault: 'dangling-link', cause: 'a link' }); });
 test('carried CW-161 RT-OUT: RE-TIER whose index copy is a link out and names MEMORY.md as a link', (t) => { retierFaultCell(t, { fault: 'link-out', cause: 'a link' }); });
 test('carried CW-161 RT-DIR: RE-TIER whose index copy is a link to a folder inside and names MEMORY.md as a link', (t) => { retierFaultCell(t, { fault: 'dir-link-inside', cause: 'a link' }); });
-test('carried CW-161 RT-FILE: RE-TIER whose index copy is a file link inside and names MEMORY.md as a link', (t) => {
-  const probe = path.join(os.tmpdir(), `cw161-probe-${process.pid}`);
-  try { fs.symlinkSync(fileURLToPath(import.meta.url), probe, 'file'); fs.rmSync(probe, { force: true }); } catch (e) { t.skip(`a file symlink needs a privilege this box lacks (${e.code})`); return; }
-  retierFaultCell(t, { fault: 'file-link-inside', cause: 'a link' });
-});
+test('carried CW-161 RT-FILE: RE-TIER whose index copy is a file link inside and names MEMORY.md as a link', (t) => { retierFaultCell(t, { fault: 'file-link-inside', cause: 'a link' }); });
 test('carried CW-161 RT-HL: RE-TIER whose index copy is a hard link inside and names MEMORY.md as a hard link', (t) => { retierFaultCell(t, { fault: 'hard-link', cause: 'a hard link' }); });
 
 // ---- CW-161 BOUNCE 1 (ORDER 1281), F-1280-3: RE-TIER's post-commit probe miss reaches rollbackFromSnapshot (retier.mjs ~1235/~1257). The
 // index's snapshot copy is faulted at the fence that removes the committed journal; the closing check misses (forceProbeMiss), so the
 // rollback judges the copy. RE-TIER leaves MEMORY.md as it wrote it and names it with the copy's cause.
-function postCommitFaultCell(t, { fault, cause, skip = null }) {
-  if (skip) { t.skip(skip); return; }
+function postCommitFaultCell(t, { fault, cause }) {
   const { s, mem, memPath, preIndexText } = retierFixture(t);
+  if (!capable(t, s.home, fault)) return;
   let copy = null;
   let beforeRollback = null;
   const user = os.userInfo().username;
@@ -1131,9 +1173,8 @@ function postCommitFaultCell(t, { fault, cause, skip = null }) {
   assert.strictEqual(fs.readFileSync(memPath, 'utf8'), beforeRollback, `the post-commit rollback leaves MEMORY.md as RE-TIER wrote it when its copy is ${fault}`);
   assert.ok((r.leftFiles ?? []).some((f) => /MEMORY\.md$/.test(f.path ?? '') && new RegExp(cause).test(f.reason ?? '')), `the post-commit rollback names MEMORY.md with the copy's cause (${cause}): ${JSON.stringify(r.leftFiles ?? [])}`);
 }
-const PC_SKIP_DENY = process.platform === 'win32' ? null : WINDOWS_ONLY;
 test('carried CW-161 PC-HL: a post-commit rollback whose index copy is a hard link keeps MEMORY.md as RE-TIER wrote it and names the copy as a hard link', (t) => { postCommitFaultCell(t, { fault: 'hard-link', cause: 'a hard link' }); });
-test('carried CW-161 PC-DENY: a post-commit rollback whose index copy is read-denied keeps MEMORY.md and names the copy as read-denied', (t) => { postCommitFaultCell(t, { fault: 'deny', cause: 'read-denied', skip: PC_SKIP_DENY }); });
+test('carried CW-161 PC-DENY: a post-commit rollback whose index copy is read-denied keeps MEMORY.md and names the copy as read-denied', (t) => { postCommitFaultCell(t, { fault: 'deny', cause: 'read-denied' }); });
 test('carried CW-161 PC-DIR: a post-commit rollback whose index copy is a link to a folder inside keeps MEMORY.md and names the copy as a link', (t) => { postCommitFaultCell(t, { fault: 'dir-link-inside', cause: 'a link' }); });
 
 // ---- CW-161 BOUNCE 1 (ORDER 1281), F-1280-2: the copy is judged by its folder, both sides resolved. The witness built the way the reviewer's
@@ -1142,6 +1183,7 @@ test('carried CW-161 PC-DIR: a post-commit rollback whose index copy is a link t
 test('carried CW-161 RB-ALIAS: rollbackFromSnapshot reached through a junction to the project root restores the copy text and reports nothing left', (t) => {
   const fx = fs.mkdtempSync(path.join(os.tmpdir(), 'cw161-alias-'));
   t.after(() => fs.rmSync(fx, { recursive: true, force: true }));
+  if (!probeLink(t, fx, 'junction')) return;
   // CW-161 bounce 3 (ORDER 1289): the project is built from its RESOLVED path, as RB-KEEP does. The temp root can be an alias itself (a
   // runner's /var -> /private/var, or an 8.3 name); the literal target the restore writes to must resolve to itself, or restoreFile refuses.
   // The alias under test is the junction below, which is the cell's subject.
@@ -1168,6 +1210,7 @@ test('carried CW-161 RB-ALIAS: rollbackFromSnapshot reached through a junction t
 // (the reverted read) keeps nothing, and restores b.md to its snapshot text.
 test('carried CW-161 RB-KEEP: a rollback whose one undo copy is a hard link keeps the other undo as the run wrote it', (t) => {
   const s = fixture(t);
+  if (!probeLink(t, s.home, 'hard')) return;
   const proj = fs.realpathSync.native(s.proj);
   const snapDir = path.join(proj, '.claude', 'coalwash', 'snap-1');
   fs.mkdirSync(snapDir, { recursive: true });
@@ -1189,6 +1232,7 @@ test('carried CW-161 RB-KEEP: a rollback whose one undo copy is a hard link keep
 test('carried CW-161 PF-HL: the preflight reads a snapshot copy that is a hard link as unknown text, never as the manifest text', (t) => {
   const fx = fs.mkdtempSync(path.join(os.tmpdir(), 'cw161-pf-'));
   t.after(() => fs.rmSync(fx, { recursive: true, force: true }));
+  if (!probeLink(t, fx, 'hard')) return;
   const proj = path.join(fx, 'proj');
   fs.mkdirSync(proj);
   const txDir = path.join(proj, '.claude', 'coalwash');

@@ -1707,6 +1707,35 @@ function copyFixture(t) {
   const snap = fs.realpathSync.native(root);
   return { snap, file: path.join(snap, 'f0') };
 }
+// CW-161 E1 round (ORDER 1293, findings #2, #3, #5): a cell that needs a hard link or a deny ACE TRIES that operation on its fixture volume
+// first, and skips by name when the volume refuses it. No platform name decides it. Only the probe is wrapped; an assertion is never caught.
+function probeHardLink(t, snap) {
+  const target = path.join(snap, 'link-probe-target');
+  const link = path.join(snap, 'link-probe');
+  let why = null;
+  try { fs.writeFileSync(target, 'probe\n'); fs.linkSync(target, link); }
+  catch (e) { why = `this volume cannot make a hard link here (${e.code ?? e.message})`; }
+  finally { fs.rmSync(link, { force: true }); fs.rmSync(target, { force: true }); }
+  if (why) { t.skip(why); return false; }
+  return true;
+}
+function probeDenyOn(t, snap) {
+  const probe = path.join(snap, 'deny-probe');
+  fs.writeFileSync(probe, 'probe\n');
+  let why = null;
+  try {
+    execFileSync('icacls', [probe, '/deny', `${os.userInfo().username}:(R)`], { windowsHide: true });
+    try { fs.readFileSync(probe); why = 'a read of the denied probe was not refused on this volume'; }
+    catch (e) { if (e.code !== 'EPERM' && e.code !== 'EACCES') why = `a read of the denied probe failed with ${e.code}, not a refusal`; }
+  } catch (e) {
+    why = `icacls cannot make a deny ACE on this volume (${e.code ?? `exit ${e.status}`}); the deny is Windows only`;
+  } finally {
+    try { execFileSync('icacls', [probe, '/reset'], { windowsHide: true }); } catch { /* a probe whose deny never landed has nothing to reset */ }
+    fs.rmSync(probe, { force: true });
+  }
+  if (why) { t.skip(why); return false; }
+  return true;
+}
 test('snapshotCopy reads a plain copy at its own name and returns its bytes', (t) => {
   const { snap, file } = copyFixture(t);
   fs.writeFileSync(file, 'copy text\n');
@@ -1718,6 +1747,7 @@ test('snapshotCopy says absent when no entry stands at the copy name', (t) => {
 });
 test('snapshotCopy says a hard link when the copy name is another name for a file', (t) => {
   const { snap, file } = copyFixture(t);
+  if (!probeHardLink(t, snap)) return;
   fs.writeFileSync(path.join(snap, 'manifest.json'), '[]');
   fs.linkSync(path.join(snap, 'manifest.json'), file);
   assert.strictEqual(snapshotCopyRow(snap, 'f0', 1 << 20).missing, 'a hard link');
@@ -1728,8 +1758,8 @@ test('snapshotCopy says not a file when a folder stands at the copy name', (t) =
   assert.strictEqual(snapshotCopyRow(snap, 'f0', 1 << 20).missing, 'not a file');
 });
 test('snapshotCopy says read-denied when a deny ACE stops the copy from resolving', (t) => {
-  if (process.platform !== 'win32') { t.skip('the deny ACE is made with icacls, which is Windows only'); return; }
   const { snap, file } = copyFixture(t);
+  if (!probeDenyOn(t, snap)) return;
   fs.writeFileSync(file, 'copy text\n');
   execFileSync('icacls', [file, '/deny', `${os.userInfo().username}:(R)`], { windowsHide: true });
   const got = snapshotCopyRow(snap, 'f0', 1 << 20);
@@ -1741,11 +1771,13 @@ test('snapshotCopy refuses a copy name that is not one plain segment', (t) => {
   assert.strictEqual(snapshotCopyRow(snap, '..', 1 << 20).missing, 'not a copy name');
   assert.strictEqual(snapshotCopyRow(snap, 'a/b', 1 << 20).missing, 'not a copy name');
 });
-// CW-161 bounce 1 (F-1280-4, pReal): a manifest copy name that differs from the entry on disk only in case is refused as a link. Windows only:
-// a case-folding volume answers the lstat of the other spelling, and realpath returns the on-disk spelling. Elsewhere the name is absent.
+// CW-161 bounce 1 (F-1280-4, pReal): a manifest copy name that differs from the entry on disk only in case is refused as a link. The cell runs
+// only where the other spelling names the created entry: a case-folding directory. The fixture is built first, then the probe below decides
+// it (an lstat of 'F0' against the created 'f0'), never the platform name; where the probe fails the cell skips by name.
 test('snapshotCopy refuses a copy name that differs from the on-disk entry only in case, as a link', (t) => {
-  if (process.platform !== 'win32') { t.skip('a case-variant name is found only on a case-folding volume, which this box is (win32)'); return; }
   const { snap, file } = copyFixture(t);
   fs.writeFileSync(file, 'copy text\n');
+  try { fs.lstatSync(path.join(snap, 'F0')); }
+  catch (e) { t.skip(`the other spelling does not name the created entry on this volume (${e.code ?? e.message}): a case-sensitive directory`); return; }
   assert.strictEqual(snapshotCopyRow(snap, 'F0', 1 << 20).missing, 'a link');
 });
