@@ -60,6 +60,10 @@ import { anchorDiff, anchorDiffLine } from './anchor-diff.mjs';
 import { offRefusal, offRefusalPrint } from './off-gate.mjs';
 import { escapeRawControls } from './receipt.mjs'; // the printed store label goes through the room's one escaper
 
+// A test-only seam, the shape of apply.mjs's __testHooks: forceProbeMiss, when truthy, makes the closing check report one miss (read once
+// before probeAnchors, so a test can reach the post-commit rollback for RE-TIER's own reason). Unset it changes nothing.
+export const __testHooks = { forceProbeMiss: false };
+
 export const OVERFLOW_BASENAME = 'retier-overflow.md';
 export const OVERFLOW_POINTER = `- [RE-TIER overflow](${OVERFLOW_BASENAME}) — index lines demoted by the envelope (lossless; move a line back to re-promote it)`;
 const OVERFLOW_HEADER = `# RE-TIER overflow — index lines demoted by the envelope\n\n> Byte-identical lines moved down from MEMORY.md by RE-TIER. Move a line back to re-promote it; nothing here was summarized or deleted.\n\n`;
@@ -860,17 +864,24 @@ export function postTextsOfActions(actions) {
 }
 // ORDER 1208: the keep set of one rollback, judged with no write (the same judge the two loops below apply): a target the rollback would put
 // back or remove that holds a line this run took out of a file the rollback leaves. Returns the carriedLineKeep Map, keyed by physical target.
+// ORDER 1251, R5 (#29): a snapshot copy that does not resolve but sits where the snapshot's own row puts it is a MISSING copy: the row is judged
+// (its text is unknown, so every target is kept as RE-TIER wrote it), never skipped. A path outside the snapshot is still skipped.
+function copyIsInSnapshot(src, snapPhys) {
+  const srcPhys = physicalOrNull(src);
+  if (srcPhys) return containedIn(srcPhys, [snapPhys]);
+  const q = physicalForCreate(src);
+  return !!q && containedIn(q, [snapPhys]);
+}
 function keptByCarriedLines(manifest, createdPaths, snapshotDir, snapPhys, roots, posts, postTexts) {
   const seeds = [], undos = [];
   for (const m of manifest) {
     if (!m || typeof m.snap !== 'string' || typeof m.original !== 'string') continue;
     try {
       const src = path.join(snapshotDir, m.snap);
-      const srcPhys = physicalOrNull(src);
       const lit = path.resolve(m.original);
       const litFolder = physicalForCreate(path.dirname(lit));
       const dstPhys = litFolder && path.join(litFolder, path.basename(lit));
-      if (!dstPhys || !posts.has(dstPhys) || !snapPhys || !srcPhys || !containedIn(srcPhys, [snapPhys]) || !containedIn(dstPhys, roots)) continue;
+      if (!dstPhys || !posts.has(dstPhys) || !snapPhys || !copyIsInSnapshot(src, snapPhys) || !containedIn(dstPhys, roots)) continue;
       const snapOut = repoReadOutcome(src, snapPhys, MAX_DOC_BYTES);
       const snapText = snapOut.buf ? snapOut.buf.toString('utf8') : null;
       const before = snapOut.buf ? digestOf(snapOut.buf) : null;
@@ -909,14 +920,13 @@ export function rollbackFromSnapshot(snapshotDir, createdPaths = [], trustedRoot
     if (!m || typeof m.snap !== 'string' || typeof m.original !== 'string') { failed++; continue; }
     try {
       const src = path.join(snapshotDir, m.snap);
-      const srcPhys = physicalOrNull(src);
       // the folder is resolved, the last name is not; `lit` is the literal target the restore writes to.
       const lit = path.resolve(m.original);
       const litFolder = physicalForCreate(path.dirname(lit));
       const dstPhys = litFolder && path.join(litFolder, path.basename(lit));
       // ORDER 1192: a target this run never wrote is not touched, whatever it holds now.
       if (posts && dstPhys && !posts.has(dstPhys)) continue;
-      if (!snapPhys || !srcPhys || !containedIn(srcPhys, [snapPhys]) || !dstPhys || !containedIn(dstPhys, roots)) { failed++; continue; }
+      if (!snapPhys || !copyIsInSnapshot(src, snapPhys) || !dstPhys || !containedIn(dstPhys, roots)) { failed++; continue; } // ORDER 1251, R5: a missing copy goes on to the keep check below and is named there
       // The write goes to the literal target `lit`, not to `dstPhys`: restoreFile proves the literal folder equals its own
       // resolution, or refuses. Passing the resolved path back in would follow a link at the file. Do not change this to dstPhys.
       // the snapshot is read contained and bounded, then restored the forward path's way (a link at the target is replaced).
@@ -1214,8 +1224,9 @@ export function runRetier({
     // against any OTHER error surfacing here, same rollback, no thrown
     // exception escaping a "committed" run.
     let misses;
+    const forceProbeMiss = __testHooks.forceProbeMiss;
     try {
-      misses = probeAnchors(anchors, postTexts);
+      misses = forceProbeMiss ? ['(forced by __testHooks.forceProbeMiss)'] : probeAnchors(anchors, postTexts);
     } catch (e) {
       const robbedThrow = stolen('the rollback', afterCommit(`the top-anchor survival probe threw (${e.message})`));
       if (robbedThrow) return robbedThrow;
