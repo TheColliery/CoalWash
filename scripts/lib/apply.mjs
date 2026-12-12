@@ -258,7 +258,7 @@ export function trackedInOwnFolder(dir) {
   return `git tracks ${n} file(s) in ${dir} — CoalWash writes nothing into its own folder while the repository tracks files there, since a write over a tracked file would reach the next commit (see them with: git ls-files -- .claude/coalwash)`;
 }
 // onFence (fire 119): called with the fence's label just before applyPlan re-reads its locks, so a test can steal one there.
-export const __testHooks = { collectMdFiles, normPostTextsBuilds: 0, isGitSegment, inGitDir, isGitMarker, STAGED_BYTES_MAX, gitMaxBuffer: GIT_TRACKED_MAX_BYTES, gitMaxPaths: GIT_TRACKED_MAX_PATHS, onFence: null };
+export const __testHooks = { collectMdFiles, normPostTextsBuilds: 0, isGitSegment, inGitDir, isGitMarker, STAGED_BYTES_MAX, gitMaxBuffer: GIT_TRACKED_MAX_BYTES, gitMaxPaths: GIT_TRACKED_MAX_PATHS, onFence: null, onReplayJudged: null };
 const JOURNAL_NAME = 'journal.json'; // CoalHearth-visible WAL location: <project>/.claude/coalwash/journal.json
 const LOCK_NAME = '.coalwash.lock';
 const GLOBAL_LOCK_NAME = '.coalwash-global.lock'; // the global-slice lock, at the ~/.claude root (an inert engine primitive; task #13 moved only the per-project state + update stamp, not this lock)
@@ -1185,7 +1185,7 @@ export function snapshotOnlyNote(list) {
 // closed: no replay, no sweep, a new run refused) a version above 2, and a version-2 journal with a top-level field it does not write: a
 // newer code's version-sensitive field is never read as "unknown, ignored". Returns null when the journal can be read, else the reason.
 export const JOURNAL_VERSION = 2;
-const JOURNAL_FIELDS = new Set(['version', 'sessionId', 'startedAt', 'snapDir', 'roots', 'status', 'steps', 'snapshotOnly', 'unreadableCarriers', 'carriedRecord', 'carriedRecordCut']);
+const JOURNAL_FIELDS = new Set(['version', 'sessionId', 'startedAt', 'snapDir', 'roots', 'status', 'steps', 'snapshotOnly', 'unreadableCarriers', 'carriedRecord', 'carriedRecordCuts']);
 export function journalSchemaProblem(j) {
   if (!j || typeof j !== 'object') return 'not a version-1 or version-2 journal';
   const v = Number(j.version);
@@ -1199,11 +1199,12 @@ export function journalSchemaProblem(j) {
 // ORDER 1251, R3 (CW-159): the lines a plan takes out of a file (section 1 of the contract: per giver, the copies its snapshot holds more
 // than its post holds), recorded in the journal BEFORE the first write, as { path, snapshot, line, d } with d the digest of the line's text.
 // A process death leaves no rollback and no `snapshotOnly`; this record is what a refusing replay and a new run's preflight name from.
-// shortcut: at most RECORD_MAX entries, the rest counted in `cut`: a journal is rewritten after every step, so its size is bounded.
+// shortcut: at most RECORD_MAX entries, so the journal, which is rewritten after every step, stays bounded. ORDER 1253, F-1252-1: the lines
+// past the cap are kept PER GIVER (`cuts`: { path, snapshot, more }), and every surface that names the record names each such giver too.
 const RECORD_MAX = 2000;
 export function recordCarriedLines(ordered, snapOf) {
   const list = [];
-  let cut = 0;
+  const cuts = new Map();
   for (const a of ordered) {
     if (a.type === 'create' || !snapOf.get(a.phys)) continue;
     const snapText = a.baseBuf.toString('utf8');
@@ -1212,23 +1213,50 @@ export function recordCarriedLines(ordered, snapOf) {
       const line = carriedLineText(raw);
       if (line.trim() === '' || !(need.get(line) > 0)) return;
       need.set(line, need.get(line) - 1);
-      if (list.length >= RECORD_MAX) { cut++; return; }
+      if (list.length >= RECORD_MAX) { const c = cuts.get(a.phys) || { path: a.phys, snapshot: snapOf.get(a.phys), more: 0 }; c.more++; cuts.set(a.phys, c); return; }
       list.push({ path: a.phys, snapshot: snapOf.get(a.phys), line: idx + 1, d: digest(Buffer.from(line, 'utf8')) });
     });
   }
-  return { list, cut };
+  return { list, cuts: [...cuts.values()] };
 }
-// The recorded lines that no live target holds now (a line present anywhere in `livePaths` counts as live). The caller passes only paths it
-// has already contained to its trusted roots. The journal is untrusted, so an entry is taken only with the right field types.
-export function recordedLinesInNoLiveFile(record, livePaths) {
+// ORDER 1253, F-1252-1: the sentence for each giver whose recorded lines were cut at the cap: its whole snapshot is the copy-out step, before the
+// step that removes the journal. The journal is untrusted: an entry is taken only with the right field types.
+export function recordCutNote(cuts) {
+  if (!Array.isArray(cuts)) return '';
+  return cuts.filter((x) => x && typeof x.path === 'string' && typeof x.snapshot === 'string' && Number.isInteger(x.more) && x.more > 0)
+    .map((x) => ` ${x.more} more line(s) of ${JSON.stringify(x.path)} were not recorded: copy that file out of the snapshot (${JSON.stringify(x.snapshot)}) by hand before you remove the journal.`).join('');
+}
+// The recorded lines that no live target answers for now, COUNTED as contract section 1 and the in-process rollback count (ORDER 1253,
+// F-1252-2): a target receives a line only for the live copies beyond what its OWN snapshot copy held (a created target held none, a target
+// whose copy cannot be read receives nothing), and a recorded line is named when its received count is below the copies the givers lost.
+// `targets` are { path, snapText } the caller has already contained to its trusted roots. The journal is untrusted: an entry is taken only
+// with the right field types.
+const digestCounts = (text) => { const m = new Map(); for (const l of carriedLines(text)) { const d = digest(Buffer.from(l, 'utf8')); m.set(d, (m.get(d) || 0) + 1); } return m; };
+export function recordedLinesInNoLiveFile(record, targets) {
   const rec = Array.isArray(record) ? record.filter((x) => x && typeof x.path === 'string' && typeof x.snapshot === 'string' && Number.isInteger(x.line) && x.line > 0 && typeof x.d === 'string') : [];
   if (!rec.length) return [];
-  const live = new Set();
-  for (const p of livePaths) {
-    const b = repoReadOutcome(p, null, MAX_DOC_BYTES).buf;
-    if (b) for (const l of carriedLines(b.toString('utf8'))) live.add(digest(Buffer.from(l, 'utf8')));
+  const received = new Map(); // digest -> copies the targets hold beyond their own snapshot copies
+  const lost = new Map(); // path + digest -> copies a giver's snapshot held that its live text no longer holds
+  const unknown = new Set(); // a target whose copy or live text cannot be read: it may have lost any line, so its recorded lines are named
+  for (const tg of targets) {
+    const b = repoReadOutcome(tg.path, null, MAX_DOC_BYTES).buf;
+    if (tg.snapText === null || (!b && tg.snapText !== '')) { unknown.add(tg.path); continue; }
+    const own = digestCounts(tg.snapText ?? '');
+    const live = b ? digestCounts(b.toString('utf8')) : new Map();
+    for (const [d, n] of live) { const gain = Math.max(0, n - (own.get(d) || 0)); if (gain) received.set(d, (received.get(d) || 0) + gain); }
+    for (const [d, n] of own) { const gone = n - (live.get(d) || 0); if (gone > 0) lost.set(JSON.stringify([tg.path, d]), gone); }
   }
-  return rec.filter((x) => !live.has(x.d)).map((x) => ({ path: x.path, snapshot: x.snapshot, line: x.line }));
+  return rec.filter((x) => {
+    if (!unknown.has(x.path)) { // a giver that still holds every copy it lost nothing: a restored giver is not a carrier
+      const k = JSON.stringify([x.path, x.d]);
+      const l = lost.get(k) || 0;
+      if (l <= 0 && targets.some((tg) => tg.path === x.path)) return false;
+      lost.set(k, l - 1);
+    }
+    const r = received.get(x.d) || 0;
+    if (r > 0) { received.set(x.d, r - 1); return false; }
+    return true;
+  }).map((x) => ({ path: x.path, snapshot: x.snapshot, line: x.line }));
 }
 // The journal's own `snapshotOnly` and the recorded lines in no live file, each (path, line) once.
 export function namedLines(snapshotOnly, missing) {
@@ -1241,9 +1269,34 @@ export function namedLines(snapshotOnly, missing) {
     return true;
   });
 }
-// The journal's step paths that sit inside the trusted roots: the only files a recorded line is looked for in.
-export function livePathsIn(steps, roots) {
-  return (Array.isArray(steps) ? steps : []).map((s) => (s && typeof s.path === 'string' ? physicalForCreate(path.resolve(s.path)) : null)).filter((q) => q && containedIn(q, roots));
+// ORDER 1253: the snapshot copies of a kept journal by target (physical path), read bounded and contained to the transaction directory, for
+// the surface that has no judge of its own (a new run's preflight). null = that copy cannot be read.
+export function snapTextsOf(snapDir, txDir) {
+  const out = new Map();
+  try {
+    const man = JSON.parse(readRepoFileBounded(path.join(snapDir, 'manifest.json'), txDir, MAX_DOC_BYTES) ?? 'null');
+    if (!Array.isArray(man)) return out;
+    for (const m of man) {
+      if (!m || typeof m.original !== 'string' || typeof m.snap !== 'string') continue;
+      const q = physicalForCreate(path.resolve(m.original));
+      const b = q ? repoReadOutcome(path.join(snapDir, m.snap), txDir, MAX_DOC_BYTES).buf : null;
+      if (q) out.set(q, b ? b.toString('utf8') : null);
+    }
+  } catch { /* a manifest that cannot be read leaves every copy unread, so nothing counts as received */ }
+  return out;
+}
+// The journal's step targets that sit inside the trusted roots, each with its snapshot text (a created target held none).
+export function liveTargetsIn(steps, roots, snapTexts) {
+  const seen = new Set();
+  const out = [];
+  for (const s of Array.isArray(steps) ? steps : []) {
+    if (!s || typeof s.path !== 'string') continue;
+    const q = physicalForCreate(path.resolve(s.path));
+    if (!q || !containedIn(q, roots) || seen.has(q)) continue;
+    seen.add(q);
+    out.push({ path: q, snapText: s.type === 'create' ? '' : (snapTexts.has(q) ? snapTexts.get(q) : null) });
+  }
+  return out;
 }
 export function carriedLineKeep(seeds, undos) { return carriedLineKeepDetail(seeds, undos).keep; }
 // Returns { keep, carriers, carried, origin, complete }: carried = copies carried out per line, counted over every giver; complete is false
@@ -1738,8 +1791,9 @@ export function applyPlan(plan, opts = {}) {
       if (pending.kind === 'dangling' || pending.kind === 'unreadable') {
         const state = pending.kind === 'dangling' ? `status '${pending.status}'` : `unreadable (${pending.why})`;
         // ORDER 1251, R3: the lines the journal records as taken out and that no live target holds are named here too (the line's other two notes are as before).
-        const pendingNamed = pending.kind === 'dangling' ? namedLines(pending.snapshotOnly, recordedLinesInNoLiveFile(pending.carriedRecord, livePathsIn(pending.steps, trustedRoots))) : [];
-        return { ok: false, refusedDanglingJournal: true, error: `a kept or unfinished journal stands at ${journalPath} (${state}): this run is refused and wrote no journal or snapshot; the journal and its snapshot are left as they are. Run the recovery (gauge) to settle them, or read them by hand${snapshotOnlyNote(pendingNamed)}${unreadableCarrierNote(pending.unreadableCarriers)}}` };
+        const recorded = pending.kind === 'dangling' && Array.isArray(pending.carriedRecord) && pending.carriedRecord.length > 0;
+        const pendingNamed = pending.kind === 'dangling' ? namedLines(pending.snapshotOnly, recorded ? recordedLinesInNoLiveFile(pending.carriedRecord, liveTargetsIn(pending.steps, trustedRoots, snapTextsOf(pending.snapDir, txDir))) : []) : [];
+        return { ok: false, refusedDanglingJournal: true, error: `a kept or unfinished journal stands at ${journalPath} (${state}): this run is refused and wrote no journal or snapshot; the journal and its snapshot are left as they are. Run the recovery (gauge) to settle them, or read them by hand${snapshotOnlyNote(pendingNamed)}${recordCutNote(pending.carriedRecordCuts)}${unreadableCarrierNote(pending.unreadableCarriers)}}` };
       }
       fence('the preflight snapshot retention');
       sweepSnapshots(txDir, opts.keepSnapshots == null ? KEEP_SNAPSHOTS : opts.keepSnapshots, pending);
@@ -1832,7 +1886,7 @@ export function applyPlan(plan, opts = {}) {
       const journal = {
         version: JOURNAL_VERSION,
         ...(carriedRec.list.length ? { carriedRecord: carriedRec.list } : {}),
-        ...(carriedRec.cut ? { carriedRecordCut: carriedRec.cut } : {}),
+        ...(carriedRec.cuts.length ? { carriedRecordCuts: carriedRec.cuts } : {}),
         sessionId: plan.sessionId || null,
         startedAt: now,
         snapDir,
@@ -2351,7 +2405,7 @@ function readTxJournal(txDir) {
   const bad = journalSchemaProblem(j); // ORDER 1251, R4: every reader of the journal asks the one question
   if (bad) return { kind: 'unreadable', why: bad };
   if (j.status === 'committed' || j.status === 'rolled-back') return { kind: 'terminal', status: j.status };
-  return { kind: 'dangling', status: String(j.status), snapDir: String(j.snapDir || ''), snapshotOnly: j.snapshotOnly, carriedRecord: j.carriedRecord, steps: j.steps };
+  return { kind: 'dangling', status: String(j.status), snapDir: String(j.snapDir || ''), snapshotOnly: j.snapshotOnly, carriedRecord: j.carriedRecord, carriedRecordCuts: j.carriedRecordCuts, steps: j.steps };
 }
 export function sweepSnapshots(txDir, keep = KEEP_SNAPSHOTS, known = null) {
   try {
@@ -2555,6 +2609,7 @@ function recoverDanglingHeld(projectRoot, opts, held) {
     const targets = manifest.map((m) => ({ file: m.original, snap: path.join(snapPhys, m.snap), step: stepOf.get(m.original) }))
       .concat(steps.filter((s) => s && s.type === 'create' && typeof s.path === 'string').map((s) => ({ file: s.path, snap: null, step: s })));
     const judged = new Map(); // physical target -> its journal step
+    const judgedSnap = new Map(); // ORDER 1253, F-1252-2: physical target -> its snapshot text (null: cannot be read; '': a created target)
     const changed = [], reasons = [];
     for (const { file, snap, step } of targets) {
       const lit = path.resolve(file);
@@ -2568,6 +2623,7 @@ function recoverDanglingHeld(projectRoot, opts, held) {
       judged.set(p, step);
       const now = replayState(p, snap ? 'rewrite' : 'create');
       const copy = snap && !snapGone ? repoReadOutcome(snap, snapPhys, MAX_DOC_BYTES).buf : null;
+      judgedSnap.set(p, snap ? (copy ? copy.toString('utf8') : null) : '');
       const before = snap ? copy && digest(copy) : 'absent';
       // ORDER 1251, R1: a snapshot copy that is missing or cannot be read refuses the whole replay whatever the target holds, and the reason names
       // the copy. A target the replay would restore from a copy it cannot read is lost, and so is the receiver beside it.
@@ -2589,9 +2645,12 @@ function recoverDanglingHeld(projectRoot, opts, held) {
     if (changed.length) {
       // ORDER 1251, R3 (CW-159): every line the journal records as taken out and that no live target holds is named with its snapshot, and the
       // copy-out step comes BEFORE the step that removes the journal (that step is what loses a line held only in a snapshot).
-      const named = namedLines(journal.snapshotOnly, recordedLinesInNoLiveFile(journal.carriedRecord, [...judged.keys()]));
-      return { recovered: 'none', refusedChanged: changed, error: `refusing to replay: ${reasons.join('; ')}. Nothing was restored or removed; journal + snapshot kept at ${snapDir}.${snapshotOnlyNote(named)}${unreadableCarrierNote(journal.unreadableCarriers)} To keep the files as they are, remove ${journalPath}. An original can be copied out of the snapshot by hand.` };
+      const named = namedLines(journal.snapshotOnly, recordedLinesInNoLiveFile(journal.carriedRecord, [...judged.keys()].map((p) => ({ path: p, snapText: judgedSnap.has(p) ? judgedSnap.get(p) : '' }))));
+      return { recovered: 'none', refusedChanged: changed, error: `refusing to replay: ${reasons.join('; ')}. Nothing was restored or removed; journal + snapshot kept at ${snapDir}.${snapshotOnlyNote(named)}${recordCutNote(journal.carriedRecordCuts)}${unreadableCarrierNote(journal.unreadableCarriers)} To keep the files as they are, remove ${journalPath}. An original can be copied out of the snapshot by hand.` };
     }
+    // ORDER 1253, F-1252-3: a test-only seam, read once between the replay's judge and its restores, inert when unset (it lets a cell make a
+    // restore fail after the judge passed). Nothing in production sets it.
+    if (typeof __testHooks.onReplayJudged === 'function') __testHooks.onReplayJudged({ snapDir });
     let restored = 0, failed = 0, refused = 0, refusedPinned = 0, refusedGit = 0;
     const replayed = new Set(); // CWK-162 B8: each distinct target is replayed once, however many manifest rows name it
     for (const m of manifest) {
@@ -2724,7 +2783,9 @@ function recoverDanglingHeld(projectRoot, opts, held) {
       for (const [p, step] of judged) noteKeptState(step, p); // T-36B-L1: kept again, as this replay leaves the targets
       let unrecorded = null;
       try { writeDurable(journalPath, JSON.stringify(journal, null, 2)); } catch (e) { unrecorded = `the kept journal could not be rewritten (${(e && e.code) || (e && e.message)}): it still allows the next replay to write over what the interrupted run wrote`; }
-      const partial = { recovered: 'partial', restored, restoreFailures: failed, refusedOutOfRoot: refused, refusedPinned, refusedGit, error: `recovery incomplete — ${failed} restore or removal failure(s), ${refused} target(s) refused as out-of-root or as a create whose copy could not be binned, ${refusedPinned} refused as pinned, ${refusedGit} refused as inside a .git directory; journal + snapshot kept at ${snapDir}${snapshotOnlyNote(journal.snapshotOnly)}` };
+      // ORDER 1253, F-1252-3: the lines the record holds that no live file answers for AFTER this replay's own restores, named as the refusal names them.
+      const partialNamed = namedLines(journal.snapshotOnly, recordedLinesInNoLiveFile(journal.carriedRecord, [...judged.keys()].map((p) => ({ path: p, snapText: judgedSnap.has(p) ? judgedSnap.get(p) : '' }))));
+      const partial = { recovered: 'partial', restored, restoreFailures: failed, refusedOutOfRoot: refused, refusedPinned, refusedGit, error: `recovery incomplete — ${failed} restore or removal failure(s), ${refused} target(s) refused as out-of-root or as a create whose copy could not be binned, ${refusedPinned} refused as pinned, ${refusedGit} refused as inside a .git directory; journal + snapshot kept at ${snapDir}${snapshotOnlyNote(partialNamed)}${recordCutNote(journal.carriedRecordCuts)}` };
       return unrecorded ? { ...partial, unrecorded, error: withSentence(partial.error, unrecorded) } : partial;
     }
     fs.rmSync(journalPath, { force: true });
