@@ -803,12 +803,13 @@ const letters = (i) => { let out = ''; let n = i; do { out = String.fromCharCode
 // In a refusal, either copy-out comes BEFORE the step that removes the journal.
 function assertLineOrGiverCopyOut(e, s, pre, label) {
   const lineNamed = surfaceNames(e, { needle: MOVED, pre });
-  const giver = JSON.stringify(s.f('a.md'));
+  // The product prints the giver by its RESOLVED physical path (a runner's temp root can be an alias: 8.3 RUNNER~1, /var -> /private/var).
+  const giver = JSON.stringify(fs.realpathSync.native(s.f('a.md')));
   const cutNamed = new RegExp(`\\d+ more line\\(s\\) of ${giver.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')} were not recorded: copy that file out of the snapshot \\(".*?snap-`).test(e);
-  assert.ok(lineNamed || cutNamed, `${label}: the line past the cap is named nowhere and the giver is not named with a whole-snapshot copy-out: ${e.slice(0, 400)}`);
+  assert.ok(lineNamed || cutNamed, `${label}: the line past the cap is named nowhere and the giver is not named with a whole-snapshot copy-out: ${e}`);
   const goOn = e.indexOf(`remove ${JOURNAL(s)}`);
   const copyAt = lineNamed ? e.search(/copy these lines out/i) : e.search(/more line\(s\) of/);
-  if (goOn >= 0) assert.ok(copyAt >= 0 && copyAt < goOn, `${label}: the copy-out step does not come before the step that removes the journal: ${e.slice(0, 400)}`);
+  if (goOn >= 0) assert.ok(copyAt >= 0 && copyAt < goOn, `${label}: the copy-out step does not come before the step that removes the journal: ${e}`);
 }
 
 test('carried exit-path C9 (F-1252-1): more than 2,000 carried copies, a process killed between the giver and the receiver, the giver saved: the replay and the preflight name the line past the cap, or its giver with a whole-snapshot copy-out', (t) => {
@@ -857,10 +858,10 @@ test('carried exit-path C10 (F-1252-2): a line another step target already held,
   const rec = replayAfterDeath(s);
   assert.strictEqual(rec.recovered, 'none', 'the saved giver refuses the replay');
   const named = (e) => surfaceNames(e, { needle: 'COMMON-LINE-L', pre });
-  assert.ok(named(String(rec.error)), `the replay does not name a.md's copy of the common line: ${String(rec.error).slice(0, 500)}`);
+  assert.ok(named(String(rec.error)), `the replay does not name a.md's copy of the common line: ${String(rec.error)}`);
   const run = applyLib.applyPlan({ projectRoot: s.proj, roots: [s.store], actions: [{ type: 'create', path: s.f('z.md'), content: 'z\n' }], sessionId: 'c10-preflight' }, { projectRoot: s.proj, home: s.home });
   assert.strictEqual(run.refusedDanglingJournal, true, 'the new run is refused while the journal stands');
-  assert.ok(named(String(run.error)), `the preflight does not name a.md's copy of the common line: ${String(run.error).slice(0, 500)}`);
+  assert.ok(named(String(run.error)), `the preflight does not name a.md's copy of the common line: ${String(run.error)}`);
 });
 
 test('carried exit-path C11 (F-1252-3): a death at A5 with the giver not saved, the replay\'s restore of the giver fails while the receiver\'s is removed: the partial result names the moved line, and the journal is kept', (t) => {
@@ -877,5 +878,34 @@ test('carried exit-path C11 (F-1252-3): a death at A5 with the giver not saved, 
   assert.strictEqual(rec.recovered, 'partial', `the giver's restore failed: ${rec.error}`);
   assert.strictEqual(fs.existsSync(JOURNAL(s)), true, 'the journal is kept');
   assert.strictEqual(liveWith(s, MOVED).length, 0, 'the fixture: the receiver was removed and the giver was not restored, so no live file holds the line');
-  assert.ok(surfaceNames(String(rec.error), { needle: MOVED, pre: c.pre }), `the partial result does not name the moved line: ${String(rec.error).slice(0, 500)}`);
+  assert.ok(surfaceNames(String(rec.error), { needle: MOVED, pre: c.pre }), `the partial result does not name the moved line: ${String(rec.error)}`);
+});
+
+// ORDER 1255, F-1254-1 (the reviewer's plan of 1254): the clause of `recordedLinesInNoLiveFile` that keeps a giver which lost NOTHING out of the
+// report had no cell. Here a second giver c is never written (the death comes before its step), so its recorded line is live in c itself and
+// must not be named, while the moved line, held only in a.md's snapshot, is named.
+test('carried exit-path C12 (F-1254-1): a giver that lost nothing (c, never written) is not named by the replay or the preflight, and the moved line is', (t) => {
+  const s = fixture(t);
+  const preA = 'a head\n' + MOVED + '\n';
+  const preC = 'c head\nC-ONLY-LINE-L\n';
+  const pre = seed(s, { 'a.md': preA, 'c.md': preC });
+  const acts = [
+    { type: 'rewrite', path: s.f('a.md'), content: 'a head\n', expectedOrig: preA },
+    { type: 'create', path: s.f('n.md'), content: MOVED + '\n' },
+    { type: 'rewrite', path: s.f('c.md'), content: 'c head\n', expectedOrig: preC },
+  ];
+  runChild(s, { actions: acts, killAt: '^the journal record of step 1 of 3' }); // the record of step 1 comes after its write: a.md is out, n.md and c.md are not reached
+  fs.appendFileSync(s.f('a.md'), SAVE + '\n');
+  assert.strictEqual(liveWith(s, MOVED).length, 0, 'the fixture: a.md wrote the line out and the receiver was never created, so no file holds it');
+  assert.strictEqual(fs.readFileSync(s.f('c.md'), 'utf8'), preC, 'the fixture: c.md was never written, so it still holds its own line');
+  const check = (e, label) => {
+    assert.ok(surfaceNames(e, { needle: MOVED, pre }), `${label}: the moved line is not named: ${e}`);
+    assert.ok(!/c\.md/.test(e), `${label}: the giver c.md lost nothing and is named as if it had: ${e}`);
+  };
+  const rec = replayAfterDeath(s);
+  assert.strictEqual(rec.recovered, 'none', 'the saved giver refuses the replay');
+  check(String(rec.error), 'C12 replay');
+  const run = applyLib.applyPlan({ projectRoot: s.proj, roots: [s.store], actions: [{ type: 'create', path: s.f('z.md'), content: 'z\n' }], sessionId: 'c12-preflight' }, { projectRoot: s.proj, home: s.home });
+  assert.strictEqual(run.refusedDanglingJournal, true, 'the new run is refused while the journal stands');
+  check(String(run.error), 'C12 preflight');
 });
