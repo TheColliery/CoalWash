@@ -118,7 +118,7 @@ The fidelity gate does not list the shapes below, or lists them only in part, so
 - A bare URL broken after a slash onto the next line: only the first line is listed, so the rest can go unseen.
 - A line in a code block made by indenting four spaces or a tab (no fence) is not listed as a code line, so it can go unseen, unless it carries a token another class lists.
 - A single digit on its own (`retry 3 times`) is not listed, so it can be removed or changed unseen.
-- A number with a letter (A to Z) or an underscore attached (`120s`, `64KB`, `port_4100`) is not listed as a number, so it can be removed or changed unseen, unless it sits in a code span or a double-quoted passage. Two forms are listed: a version such as `v1.2`, and a count in thousands such as `40k`.
+- A number with a letter (A to Z) or an underscore attached (`120s`, `64KB`, `port_4100`) is not listed as a number, so it can be removed or changed unseen, unless it is part of a token another class lists. Two forms are listed: a version such as `v1.2`, and a count in thousands such as `40k`.
 - A date with its month as a word and spaces between the parts (`5 Jan 2026`, `January 5, 2026`) is not listed as a date, so its month can change unseen. Text in single quotes is not listed as a quote, so it can go unseen, unless it carries a token another class lists.
 
 ## The class-A engine (not in the plugin)
