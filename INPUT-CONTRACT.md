@@ -24,7 +24,7 @@ CoalWash discovers class-B by structure, admitting `.md` files in exactly four f
 ## 3. Fidelity gate — the CODE floor (a listed structured token that goes missing blocks the apply)
 Every rewrite is diffed. Some shapes are not listed, or are listed only in part: see [SECURITY.md](SECURITY.md#known-limits), Known limits. For the shapes the gate lists, the apply BLOCKS unless every one of these survives (or is named in `approvedDrops`):
 
-wikilinks (keyed by target) · dates (ISO + DD-Mon-YYYY, canonicalized so a reformat of the same day is not a drop) · versions · links (md-link destination / autolink / bare URL) · **frontmatter KEYS** (values may be reworded) · fenced code-block content lines · code-spans (backtick, keyed verbatim) · double quotes (curly + straight, keyed by the quoted text) · numbers (ratio / percent / ~Nk-N.N forms / comma-grouped counts, keyed comma-less / bare integers ≥2 digits).
+wikilinks (keyed by target) · dates (ISO + DD-Mon-YYYY, canonicalized so a reformat of the same day is not a drop) · versions · links (md-link destination / autolink / bare URL) · **top-level frontmatter KEYS** (values may be reworded) · fenced code-block content lines · code-spans (backtick, keyed verbatim) · double quotes (curly + straight, keyed by the quoted text) · numbers (ratio / percent / ~Nk-N.N forms / comma-grouped counts, keyed comma-less / bare integers ≥2 digits).
 
 **MULTISET, not set, semantics:** losing a value entirely is a drop, and a value surviving with **fewer mentions, counted over distinct lines**, is a drop too — an exact-duplicate line is free to remove (it is the mechanical broom's own charter), but three distinct occurrences collapsing to one is caught.
 
