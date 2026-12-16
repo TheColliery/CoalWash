@@ -1103,8 +1103,9 @@ test('carried CW-161 WR-FOLDER: a wash snapshot folder swapped for a junction ou
 });
 
 // ---- CW-161 (ORDER 1279), RE-TIER: the index's snapshot copy is faulted in its own entry at the journal's step 1 of 2 (the RTMIDS stop,
-// in-process), then the run's rollback judges it. RE-TIER keeps every file as it wrote it (the overflow stays), and names MEMORY.md with the
-// copy's cause; it never restores the faulted copy's text.
+// in-process), then the run's rollback judges it. RE-TIER keeps every file as it wrote it: the overflow is not written yet, the demoted lines
+// are in no live file, and the kept journal records each by its line number in MEMORY.md. It names MEMORY.md with the copy's cause; it
+// never restores the faulted copy's text.
 function retierFaultCell(t, { fault, cause }) {
   const { s, mem, preIndexText } = retierFixture(t);
   if (!capable(t, s.home, fault)) return;
@@ -1136,6 +1137,19 @@ function retierFaultCell(t, { fault, cause }) {
   assert.ok(copy, 'the fixture: the index snapshot copy was found at the fence');
   assert.strictEqual(r.rolledBack, 'partial', `RE-TIER keeps every file as it wrote it when its copy is ${fault}: rolledBack=${r.rolledBack} error=${String(r.error).slice(0,300)} leftFiles=${JSON.stringify(r.leftFiles ?? [])}`);
   assert.ok((r.leftFiles ?? []).some((f) => /MEMORY\.md$/.test(f.path ?? '') && new RegExp(cause).test(f.reason ?? '')), `RE-TIER names MEMORY.md with the copy's cause (${cause}): ${JSON.stringify(r.leftFiles ?? [])}`);
+  // (a) RE-TIER stopped before its overflow write, so no overflow file stands. (c) the fixture makes at least one demoted line that is in no
+  // live file, so (b) is not vacuous. (b) the kept journal stands for the partial rollback, and records each such line for MEMORY.md by the
+  // line it had in the index as it stood (carriedRecord: { path, snapshot, line, d }, written before the first write).
+  const preLines = preIndexText.split('\n');
+  const demoted = preLines.filter((l) => /uniq-/.test(l));
+  const liveLines = fs.readdirSync(mem).map((n) => fs.readFileSync(path.join(mem, n), 'utf8')).join('\n').split('\n');
+  const lost = demoted.filter((l) => !liveLines.includes(l));
+  assert.strictEqual(fs.existsSync(path.join(mem, retierLib.OVERFLOW_BASENAME)), false, 'RE-TIER stopped before its overflow write, so no overflow file stands');
+  assert.ok(lost.length > 0, 'the fixture: at least one demoted line is in no live file, so the record check below is not vacuous');
+  assert.ok(fs.existsSync(JOURNAL(s)), 'the kept journal stands: the rollback is partial, so no record was closed');
+  const recorded = JSON.parse(fs.readFileSync(JOURNAL(s), 'utf8')).carriedRecord ?? [];
+  const recordedLines = new Set(recorded.filter((e) => /MEMORY\.md$/.test(String(e.path))).map((e) => preLines[e.line - 1]));
+  assert.deepStrictEqual(lost.filter((l) => !recordedLines.has(l)), [], 'every demoted line that is in no live file is recorded in the kept journal for MEMORY.md by its line number');
 }
 test('carried CW-161 RT-DENY: RE-TIER whose index copy is read-denied and names MEMORY.md as read-denied', (t) => { retierFaultCell(t, { fault: 'deny', cause: 'read-denied' }); });
 test('carried CW-161 RT-DANG: RE-TIER whose index copy is a dangling link and names MEMORY.md as a link', (t) => { retierFaultCell(t, { fault: 'dangling-link', cause: 'a link' }); });
@@ -1148,7 +1162,7 @@ test('carried CW-161 RT-HL: RE-TIER whose index copy is a hard link inside and n
 // index's snapshot copy is faulted at the fence that removes the committed journal; the closing check misses (forceProbeMiss), so the
 // rollback judges the copy. RE-TIER leaves MEMORY.md as it wrote it and names it with the copy's cause.
 function postCommitFaultCell(t, { fault, cause }) {
-  const { s, mem, memPath, preIndexText } = retierFixture(t);
+  const { s, mem, memPath, preIndexText, preIndexLines } = retierFixture(t);
   if (!capable(t, s.home, fault)) return;
   let copy = null;
   let beforeRollback = null;
@@ -1172,6 +1186,9 @@ function postCommitFaultCell(t, { fault, cause }) {
   assert.ok(copy, 'the fixture: the index snapshot copy was found at the fence');
   assert.strictEqual(fs.readFileSync(memPath, 'utf8'), beforeRollback, `the post-commit rollback leaves MEMORY.md as RE-TIER wrote it when its copy is ${fault}`);
   assert.ok((r.leftFiles ?? []).some((f) => /MEMORY\.md$/.test(f.path ?? '') && new RegExp(cause).test(f.reason ?? '')), `the post-commit rollback names MEMORY.md with the copy's cause (${cause}): ${JSON.stringify(r.leftFiles ?? [])}`);
+  assert.ok(fs.existsSync(path.join(mem, retierLib.OVERFLOW_BASENAME)), `RE-TIER kept its overflow after its commit, whatever its copy is (${fault})`);
+  const liveAfter = fs.readdirSync(mem).map((n) => fs.readFileSync(path.join(mem, n), 'utf8')).join('\n').split('\n');
+  assert.deepStrictEqual(preIndexLines.filter((l) => !liveAfter.includes(l)), [], `every demoted line is still live in a file after the post-commit rollback (${fault})`);
 }
 test('carried CW-161 PC-HL: a post-commit rollback whose index copy is a hard link keeps MEMORY.md as RE-TIER wrote it and names the copy as a hard link', (t) => { postCommitFaultCell(t, { fault: 'hard-link', cause: 'a hard link' }); });
 test('carried CW-161 PC-DENY: a post-commit rollback whose index copy is read-denied keeps MEMORY.md and names the copy as read-denied', (t) => { postCommitFaultCell(t, { fault: 'deny', cause: 'read-denied' }); });
