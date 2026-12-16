@@ -2,7 +2,7 @@
 
 All notable changes to CoalWash are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/) (the version lives in `.claude-plugin/plugin.json`).
 
-## [1.23.2] - 2026-12-13
+## [1.23.2] - 2026-12-17
 
 A link or a hard link at a snapshot copy's name is now treated as a missing copy
 
