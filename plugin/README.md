@@ -1,6 +1,6 @@
 # CoalWash plugin
 
-CoalWash is a memory washer for agent memory. It works on two lanes. Class-B is the memory and governance files your agent reads every session. A free mechanical Quick pass cleans their fat, and a fidelity gate blocks any structured token, such as a link, a date, a version or a frontmatter field, from being dropped. Class-A is the transcript estate. Old transcripts are archived byte for byte and never edited. Every change is backed by an undo snapshot, and a whole run can be rolled back.
+CoalWash is a memory washer for agent memory. It works on two lanes. Class-B is the memory and governance files your agent reads every session. A free mechanical Quick pass cleans their fat, and a fidelity gate blocks the run when a structured token it lists, such as a link, a date, a version or a frontmatter field, goes missing. It does not list every shape: see Known limits in the repository's [SECURITY.md](https://github.com/TheColliery/CoalWash/blob/main/SECURITY.md#known-limits). Class-A is the transcript estate. Old transcripts are archived byte for byte and never edited. Every change is backed by an undo snapshot, and a whole run can be rolled back.
 
 CoalWash slows how fast memory overhead grows. It does not eliminate memory cost.
 
