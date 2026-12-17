@@ -97,6 +97,7 @@ import {
   searchIndex, searchLines, restoreSession, resolveArchiveDir, collectTombstones,
   readEstateKeyResolvedState, writeEstateKeyResolvedState, namedKeeps, readGenerationRefusals,
 } from './estate-archive.mjs';
+import { oneLine } from './one-line.mjs'; // the one-line escape, shared with config-load.mjs's notice (F7)
 import { escapeRawControls, escapeJsonText } from './receipt.mjs'; // 29n F472-1: the printed-line escape for every bin- or archive-derived string
 import { retierScan, retierScanLines, runRetier, runRetierReport } from './retier.mjs';
 import { offRefusal, offRefusalPrint } from './off-gate.mjs';
@@ -448,11 +449,6 @@ function estateOpts(args) {
 // sentence. (N-3) Only an ABSOLUTE value is reported: resolveArchiveDir drops a relative one on either layer, so the clamp changed
 // nothing for it and there is nothing true to say. (N-4) Cf (a right-to-left override, zero-width characters) is flattened with the
 // rest, and the length cut is by code point so it can never leave half of a surrogate pair.
-const oneLine = (s, max = 300) => {
-  const t = String(s).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' '); // control, format (bidi, zero-width), U+2028, U+2029
-  const cps = Array.from(t);
-  return cps.length > max ? `${cps.slice(0, max).join('')}...` : t;
-};
 function archiveDirHint({ ignored, estate, home }) {
   const hit = (ignored || []).find((i) => i.key === 'estate.archiveDir');
   if (!hit || !path.isAbsolute(hit.value)) return null;

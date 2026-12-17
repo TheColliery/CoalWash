@@ -1,6 +1,6 @@
-// The "NOT READ" notice and the class-B cell for the project-root walk (order 1320, step 2 and step 4). Cells run the REAL
-// conductor through a child process (hooks/coalwash-conductor.js, the SessionStart path); every home and root is made under
-// os.tmpdir() at run time, never under or beside the repository.
+// The "NOT READ" notice, the project-root decision and the configure write (order 1320 steps 2 and 4, order 1325 items 1 to 6).
+// Cells run the REAL conductor and the REAL configure.mjs through child processes; every home and root is made under os.tmpdir() at
+// run time, never under or beside the repository. The owner of a `.git` is decided by a stand-in, never by who runs the suite.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -8,25 +8,58 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { movedRootNotice } from './config-load.mjs';
-import { discoverClassB } from './class-b.mjs';
+import { movedRootNotice, findProjectRoot } from './config-load.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOOK = path.join(HERE, '..', '..', 'hooks', 'coalwash-conductor.js');
+const CONFIGURE = path.join(HERE, '..', 'configure.mjs');
 
 const real = (p) => fs.realpathSync.native(p);
 function tmpRoot(tag) { return real(fs.mkdtempSync(path.join(os.tmpdir(), `cw-notice-${tag}-`))); }
 function cleanup(root) { fs.rmSync(root, { recursive: true, force: true }); }
 
-// The real hook, started in `cwd`, with `home` as the user's home. Environment carried across from the host is cleared where it
-// would steer the walk (the host exports CLAUDE_PROJECT_DIR and its siblings to every hook process).
-function runSessionStart(cwd, home) {
-  const env = { ...process.env, HOME: home, USERPROFILE: home, TEMP: home, TMP: home, TMPDIR: home };
+// The environment a child gets: the made-up home, and the host's variables that would steer the walk cleared.
+function hostEnv(home, extra = {}) {
+  const env = { ...process.env, HOME: home, USERPROFILE: home, TEMP: home, TMP: home, TMPDIR: home, ...extra };
   delete env.CLAUDE_CONFIG_DIR; delete env.CLAUDE_PROJECT_DIR; delete env.CLAUDE_PLUGIN_ROOT; delete env.CLAUDE_PLUGIN_DATA;
-  return spawnSync(process.execPath, [HOOK], {
-    cwd, env, encoding: 'utf8', timeout: 60000,
+  if (!('NODE_OPTIONS' in extra)) delete env.NODE_OPTIONS;
+  return env;
+}
+
+// The real hook, started in `cwd`, with `home` as the user's home.
+function runSessionStart(cwd, home, foreign = null) {
+  return spawnSync(process.execPath, [...(foreign ? foreign.args : []), HOOK], {
+    cwd, env: hostEnv(home, foreign ? foreign.env : {}), encoding: 'utf8', timeout: 60000,
     input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'notice-cell' }),
   });
+}
+
+// A file-owner stand-in for a child process: the paths listed read as owned by another account (uid 2000), the runner is uid 1000.
+// Loaded with --require, so it is in place before any walk runs, on every platform (no getuid on Windows).
+function writeOwnerStandIn(dir) {
+  const file = path.join(dir, 'owner-stand-in.cjs');
+  fs.writeFileSync(file, [
+    "const fs = require('node:fs'); const path = require('node:path');",
+    'const foreign = new Set(JSON.parse(process.env.CW_FOREIGN_PATHS || "[]").map((p) => path.resolve(p)));',
+    'process.getuid = () => 1000;',
+    'const realLstat = fs.lstatSync;',
+    'fs.lstatSync = function (p, o) { const st = realLstat.call(this, p, o); if (st && foreign.has(path.resolve(String(p)))) st.uid = 2000; return st; };',
+  ].join('\n') + '\n', 'utf8');
+  return file;
+}
+// The stand-in as the child's own first argument, with the listed paths in its environment: { args, env } for spawnSync.
+function foreignChild(stand, foreignPaths) {
+  return { args: ['--require', stand], env: { CW_FOREIGN_PATHS: JSON.stringify(foreignPaths) } };
+}
+
+// The same stand-in, in process, for the cells that call the walk directly. Restored in finally.
+function withForeignOwner(foreignPaths, fn) {
+  const set = new Set(foreignPaths.map((p) => path.resolve(p)));
+  const realGetuid = process.getuid;
+  const realLstat = fs.lstatSync;
+  process.getuid = () => 1000;
+  fs.lstatSync = function (p, o) { const st = realLstat.call(this, p, o); if (st && set.has(path.resolve(String(p)))) st.uid = 2000; return st; };
+  try { return fn(); } finally { fs.lstatSync = realLstat; process.getuid = realGetuid; }
 }
 
 test('NOT READ, form with a .git: a repository above the start folder that is not the runner\'s own no longer marks the project; the hook names the folder now in use, once', () => {
@@ -35,12 +68,13 @@ test('NOT READ, form with a .git: a repository above the start folder that is no
     const home = path.join(root, 'home'); fs.mkdirSync(home);
     const outside = path.join(root, 'outside'); fs.mkdirSync(path.join(outside, '.git'), { recursive: true });
     const start = path.join(outside, 'proj', 'src'); fs.mkdirSync(start, { recursive: true });
-    const r = runSessionStart(start, home);
+    const stand = writeOwnerStandIn(home);
+    const r = runSessionStart(start, home, foreignChild(stand, [path.join(outside, '.git')]));
     assert.strictEqual(r.status, 0, r.stderr);
     const lines = r.stdout.split('\n').filter((l) => l.includes('NOT READ'));
     assert.strictEqual(lines.length, 1, 'the notice is printed exactly once');
     assert.match(lines[0], /^\[CoalWash\] NOT READ: .* has a \.git but could not be confirmed as yours/, 'form with a .git names the folder and says it was not confirmed');
-    assert.ok(lines[0].includes(path.join(outside, 'proj', 'src')) || lines[0].includes(start), 'the folder now in use is named');
+    assert.ok(lines[0].includes(start), 'the folder now in use is named');
   } finally { cleanup(root); }
 });
 
@@ -74,6 +108,20 @@ test('NOT READ, top-of-disk form: when the home is the top folder of the disk, t
   } finally { cleanup(root); }
 });
 
+test('NOT READ, a right-to-left override in a folder name reaches the line flattened: no format or control character survives', (t) => {
+  const root = tmpRoot('rlo');
+  try {
+    const outside = path.join(root, 'outside'); fs.mkdirSync(outside);
+    fs.writeFileSync(path.join(outside, 'CLAUDE.md'), '# outside\n', 'utf8');
+    const start = path.join(outside, 'proj\u202Ex');
+    try { fs.mkdirSync(start); } catch (err) { t.skip(`this volume refuses the name (${err.code})`); return; }
+    const line = movedRootNotice({ cwd: start, home: path.parse(root).root });
+    assert.ok(line, 'a notice is produced');
+    assert.ok(!/[\p{Cf}\p{Zl}\p{Zp}\p{Cc}]/u.test(line), `no format, separator or control character reaches the line: ${JSON.stringify(line)}`);
+    assert.ok(line.includes('proj x'), 'the override is a space, the name still reads in its own order');
+  } finally { cleanup(root); }
+});
+
 test('NOT READ, silence: a start folder INSIDE home gets no notice, and the hook still prints its own SessionStart notice beside it', () => {
   const root = tmpRoot('inside');
   try {
@@ -91,18 +139,62 @@ test('NOT READ, silence: a start folder INSIDE home gets no notice, and the hook
   } finally { cleanup(root); }
 });
 
-test('class-B: a foreign .git above a project outside home does not make the files between it and the project count as the project\'s own', () => {
-  const root = tmpRoot('classb');
+test('the project root decision: home at the top of a disk, a foreign .git above the project does not make the folder above it the root', () => {
+  const root = tmpRoot('rootdisk');
+  try {
+    const outside = path.join(root, 'outside'); fs.mkdirSync(path.join(outside, '.git'), { recursive: true });
+    const proj = path.join(outside, 'proj'); fs.mkdirSync(proj);
+    const diskTop = path.parse(root).root;
+    const got = withForeignOwner([path.join(outside, '.git')], () => findProjectRoot(proj, diskTop));
+    assert.strictEqual(got, proj, `the project folder is its own root, not the folder with the foreign .git: ${got}`);
+  } finally { cleanup(root); }
+});
+
+test('a session started in its Claude config folder does not take that folder as the project root, the config folder outside home', () => {
+  const root = tmpRoot('cfgdir');
+  const prev = process.env.CLAUDE_CONFIG_DIR;
   try {
     const home = path.join(root, 'home'); fs.mkdirSync(home);
-    const outside = path.join(root, 'outside');
-    fs.mkdirSync(path.join(outside, '.git'), { recursive: true });
-    fs.writeFileSync(path.join(outside, 'CLAUDE.md'), '# between\n', 'utf8');
-    const proj = path.join(outside, 'proj'); fs.mkdirSync(proj, { recursive: true });
-    fs.writeFileSync(path.join(proj, 'CLAUDE.md'), '# the project\n', 'utf8');
-    const out = discoverClassB({ projectRoot: proj, home, cwd: proj, platform: 'claude-code' });
-    const own = out.entries.map((e) => e.path);
-    assert.ok(own.includes(path.join(proj, 'CLAUDE.md')), `fixture sanity: the project's own file is discovered: ${JSON.stringify(own)}`);
-    assert.ok(!own.includes(path.join(outside, 'CLAUDE.md')), `the file between the foreign .git and the project is not the project's own: ${JSON.stringify(own)}`);
+    const repo = path.join(root, 'repo'); fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    const cfg = path.join(repo, 'claude-config'); fs.mkdirSync(path.join(cfg, '.git'), { recursive: true });
+    process.env.CLAUDE_CONFIG_DIR = cfg;
+    assert.strictEqual(findProjectRoot(cfg, home), repo, 'the config folder is skipped: the repository it sits in is the root');
+  } finally {
+    if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev;
+    cleanup(root);
+  }
+});
+
+test('configure: a project config written from a start folder below a .git the runner does not own lands in the start folder, not in the folder with that .git', () => {
+  const root = tmpRoot('cfg');
+  try {
+    const home = path.join(root, 'home'); fs.mkdirSync(home);
+    const repo = path.join(root, 'repo'); fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    const start = path.join(repo, 'src'); fs.mkdirSync(start);
+    const stand = writeOwnerStandIn(home);
+    const foreign = foreignChild(stand, [path.join(repo, '.git')]);
+    const r = spawnSync(process.execPath, [...foreign.args, CONFIGURE, '--coalwashMode', 'manual'], {
+      cwd: start, env: hostEnv(home, foreign.env), encoding: 'utf8', timeout: 60000,
+    });
+    assert.strictEqual(r.status, 0, r.stderr);
+    assert.ok(fs.existsSync(path.join(start, '.claude', 'coal', 'coalwash.json')), 'the project config is written in the start folder');
+    assert.ok(!fs.existsSync(path.join(repo, '.claude', 'coal', 'coalwash.json')), 'nothing is written into the folder with the foreign .git');
+  } finally { cleanup(root); }
+});
+
+test('the 8.3 short spelling of a start folder walks to the canonical long spelling of the project root', (t) => {
+  if (process.platform !== 'win32') { t.skip('short (8.3) names exist on Windows volumes only'); return; }
+  const root = tmpRoot('short');
+  try {
+    // Inside home (home is the root): the walk takes the marked branch, the one this cell is about.
+    const home = root;
+    const repo = path.join(root, 'longproj'); fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    const src = path.join(repo, 'src'); fs.mkdirSync(src);
+    // The short name of the repository folder, asked of the volume itself (the same probe the 8.3 suite runner uses).
+    const probe = spawnSync('cmd', ['/d', '/c', `for %A in ("${repo}") do @echo %~sA`], { encoding: 'utf8', timeout: 15000, windowsVerbatimArguments: true });
+    const short = (probe.stdout || '').trim();
+    if (!short || !short.includes('~')) { t.skip('this volume gives no 8.3 name for the folder'); return; }
+    const got = findProjectRoot(path.join(short, 'src'), home);
+    assert.strictEqual(got, real(repo), `the walk returns the canonical long spelling, not the short one: ${got}`);
   } finally { cleanup(root); }
 });
