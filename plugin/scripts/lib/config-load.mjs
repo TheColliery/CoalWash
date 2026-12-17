@@ -29,6 +29,11 @@ import os from 'node:os';
 import { parseJsonc } from './jsonc.mjs';
 import { CONFIG_SCHEMA, validateValue, clampedRead } from './config-schema.mjs';
 import { escapeRawControls } from './receipt.mjs';
+import { createRequire } from 'node:module';
+// The one walk that finds a project root, shared with the hooks' config loader and the class-B top walk (scripts/lib/project-root.cjs,
+// CommonJS, builtins only). The .cjs name is the one the room's ESM code loads: a CommonJS `.js` breaks under a `"type": "module"`
+// package.json above the installed plugin, and the byte-identical `.js` beside it is the copy the room's own tests read.
+const { findMarkedRoot, isInside, physical } = createRequire(import.meta.url)('./project-root.cjs');
 
 // The ONE dir CoalWash writes to. Must agree with claudeBaseDirs() below or the dir
 // the code actually writes to ends up outside the guarded set — which is exactly what
@@ -619,8 +624,8 @@ const ROOT_MARKERS = [
   '.claude/coal/coalwash.json', '.agents/coal/coalwash.json', '.gemini/coal/coalwash.json',
 ];
 
-// Walk up from startDir looking for a project-root marker; NEVER walk above
-// `home` — stop there and fall back to startDir.
+// Walk up from startDir looking for a project-root marker. Inside `home` the walk stops at home and falls back to startDir.
+// From outside `home` a `.git` counts only when the runner owns it (findMarkedRoot, project-root.cjs); other markers count as before.
 //
 // CONFIG-DIR AWARENESS HERE IS STATE HYGIENE. THE SECURITY DECISION IS NOT HERE.
 // `~/.claude/CLAUDE.md` (the user's global instruction file) matches the CLAUDE.md
@@ -645,8 +650,6 @@ const ROOT_MARKERS = [
 // opts.rootMarkers (29g fire 417): the marker set this walk looks for. Absent, it is ROOT_MARKERS, the walk it was. Caller-supplied constants.
 export function findProjectRoot(startDir = process.cwd(), home = os.homedir(), opts = {}) {
   const markers = Array.isArray(opts.rootMarkers) && opts.rootMarkers.length ? opts.rootMarkers : ROOT_MARKERS;
-  let dir = physicalDir(startDir);
-  const homeAbs = physicalDir(home);
   const bases = claudeBaseDirs(home).map(physicalDir);
   // "same dir, case-folded" is now TWO rules, not one: `norm` in `pathWithin`
   // keys the fold decision on its OWN `basePhys` argument, so `pathWithin(d, b)`
@@ -664,13 +667,10 @@ export function findProjectRoot(startDir = process.cwd(), home = os.homedir(), o
   // future edit that starts trusting this comment's canonicalization claim inherits
   // a wrong assumption, so it is corrected rather than merely narrowed.
   const isBase = (d) => bases.some((b) => pathWithin(d, b, true) && pathWithin(b, d, true)); // REFUSE side
-  while (true) {
-    if (!isBase(dir) && markers.some((m) => fs.existsSync(path.join(dir, m)))) return dir;
-    if (dir === homeAbs) return startDir;
-    const parent = path.dirname(dir);
-    if (parent === dir) return startDir; // filesystem root reached
-    dir = parent;
-  }
+  // Inside home the room's markers decide (never a base dir); outside home only a .git decides, and above the start folder only one
+  // the runner owns (findMarkedRoot). Nothing marked: the start folder itself, as before.
+  const hasMarker = (dir) => !isBase(dir) && markers.some((m) => fs.existsSync(path.join(dir, m)));
+  return findMarkedRoot(startDir, home, hasMarker) ?? startDir;
 }
 // 29g fire 417, fix 1: the AG project root is the REPOSITORY root (the nearest ancestor holding .git). The AG rule files are discovery
 // targets only, never root markers: a subfolder AGENTS.md must not become the project. With no .git above the cwd, the root is what the
@@ -683,6 +683,28 @@ export function findAgProjectRoot(startDir = process.cwd(), home = os.homedir())
 // The project root for a platform: the AG route resolves to the repository root; any other platform (or none) is the Claude Code walk.
 export function projectRootFor(startDir = process.cwd(), home = os.homedir(), { platform } = {}) {
   return platform === 'antigravity' ? findAgProjectRoot(startDir, home) : findProjectRoot(startDir, home);
+}
+// The NOT READ notice (SessionStart only, outside home only): when the walk before this one, which counted a config file above the
+// start folder with no owner check, picks a folder the walk now does not, say so once, in one line. Nothing when that walk picks no
+// folder, and nothing inside home, where the two walks agree.
+export function movedRootNotice({ cwd = process.cwd(), home = os.homedir() } = {}) {
+  const homeAbs = physical(home);
+  if (isInside(physical(cwd), homeAbs)) return null;
+  const bases = claudeBaseDirs(home).map(physicalDir);
+  const isBase = (d) => bases.some((b) => pathWithin(d, b, true) && pathWithin(b, d, true));
+  const hasMarker = (dir) => !isBase(dir) && ROOT_MARKERS.some((m) => fs.existsSync(path.join(dir, m)));
+  const old = findMarkedRoot(cwd, home, hasMarker, true);
+  if (!old) return null;
+  const now = findProjectRoot(cwd, home);
+  if (physical(old) === physical(now)) return null;
+  const oneLine = (s) => String(s).replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, ' ');
+  if (fs.existsSync(path.join(old, '.git'))) {
+    return oneLine(`[CoalWash] NOT READ: ${old} has a .git but could not be confirmed as yours, so no config or state is read from it; the project folder is now ${now}. If ${old} is your project, start the session in it.`);
+  }
+  const outside = path.dirname(homeAbs) === homeAbs
+    ? `${old} is not counted as inside your home folder, which is the top folder of the disk`
+    : `${old} is outside your home folder`;
+  return oneLine(`[CoalWash] NOT READ: ${outside}, so a config file there no longer marks the project; the project folder is now ${now}. If ${old} is your project, run git init in it and start the session there: its config and state then count again. Otherwise put the config at ${path.join(now, '.claude', 'coal', 'coalwash.json')}.`);
 }
 // Namespace campaign (#69+#39, owner-designated 2026-08-08). Per-project
 // config lives under an agent dir, never bare at the project root any more.

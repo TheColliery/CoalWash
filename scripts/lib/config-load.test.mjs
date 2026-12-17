@@ -22,6 +22,14 @@ function sandbox() {
   const proj = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cw-proj-')));
   return { home, proj };
 }
+// The project folder INSIDE the made-up home. Outside home only a .git decides the project root (findProjectRoot), so a cell whose
+// project is a CLAUDE.md, a config or a nested .git outside home asserts the old rule: these cells build the project here instead.
+function sandboxInside() {
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cw-home-')));
+  const proj = path.join(home, 'proj');
+  fs.mkdirSync(proj);
+  return { home, proj };
+}
 function clean(...dirs) {
   for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
 }
@@ -120,7 +128,7 @@ test('project config overlays global key-by-key (flat merge)', () => {
 });
 
 test('the project walk finds the root from a nested cwd and STOPS at home', () => {
-  const { home, proj } = sandbox();
+  const { home, proj } = sandboxInside();
   try {
     fs.writeFileSync(path.join(proj, '.coalwash.json'), '{ "fullPercent": 7 }');
     const nested = path.join(proj, 'a', 'b');
@@ -136,7 +144,7 @@ test('the project walk finds the root from a nested cwd and STOPS at home', () =
 });
 
 test('a .git marker also roots the project', () => {
-  const { home, proj } = sandbox();
+  const { home, proj } = sandboxInside();
   try {
     fs.mkdirSync(path.join(proj, '.git'), { recursive: true });
     const nested = path.join(proj, 'src');
@@ -502,7 +510,7 @@ test('H6: a UTF-16LE global config kill switch is honored, not mojibake-dropped 
 // ---------------------------------------------------------------------------
 
 test('root-anchor: a governance-only project (CLAUDE.md, no .git) resolves to the SAME root from its root and from any deep subdir', () => {
-  const { home, proj } = sandbox();
+  const { home, proj } = sandboxInside();
   try {
     fs.writeFileSync(path.join(proj, 'CLAUDE.md'), '# room entrypoint\n'); // governance root, deliberately NO .git
     const deep = path.join(proj, 'scratchpad', 'virus-hunt');
@@ -514,7 +522,7 @@ test('root-anchor: a governance-only project (CLAUDE.md, no .git) resolves to th
 });
 
 test('root-anchor: AGENTS.md is deliberately NOT a root marker (Codex reads a per-DIRECTORY chain — treating one as a root would re-create the subdir scatter)', () => {
-  const { home, proj } = sandbox();
+  const { home, proj } = sandboxInside();
   try {
     const sub = path.join(proj, 'pkg');
     fs.mkdirSync(sub, { recursive: true });
@@ -525,7 +533,7 @@ test('root-anchor: AGENTS.md is deliberately NOT a root marker (Codex reads a pe
 });
 
 test('root-anchor: a nested repo still wins over its governance parent (walk stops LOWER = the fail-closed direction)', () => {
-  const { home, proj } = sandbox();
+  const { home, proj } = sandboxInside();
   try {
     fs.writeFileSync(path.join(proj, 'CLAUDE.md'), '# umbrella\n');
     const room = path.join(proj, 'RoomRepo');
@@ -545,7 +553,7 @@ test('root-anchor: no marker anywhere still falls back to startDir (unchanged fa
 });
 
 test('TP-4 [SECURITY]: the Claude base dir is NEVER a project root — ~/.claude/CLAUDE.md (the user global instruction file) must not make ~/.claude a trusted anchor', () => {
-  const { home, proj } = sandbox();
+  const { home, proj } = sandboxInside();
   try {
     const claude = path.join(home, '.claude');
     const deep = path.join(claude, 'projects', 'C--some-proj', 'memory');
@@ -1319,7 +1327,7 @@ test('discoverIgnoredConfigs: a PASSED root is what the probe reports under -- n
 });
 
 test('discoverIgnoredConfigs: passing the resolved root costs ZERO marker-walk calls -- the probe adds only its own existence probes', () => {
-  const { home, proj } = sandbox();
+  const { home, proj } = sandboxInside();
   try {
     // a marker several levels up, so a marker walk is expensive enough to be
     // unmistakable in the counts if one still runs
@@ -1384,7 +1392,7 @@ test('ROOT_MARKERS deliberately excludes .claude/.coalwash.json: a real GLOBAL c
 });
 
 test('ROOT_MARKERS scatter fix: a subdir of a project configured ONLY via the new per-agent-dir shape (no .git, no CLAUDE.md, no LEGACY dotfile) still resolves to the true project root, not the raw subdir', () => {
-  const { home, proj } = sandbox();
+  const { home, proj } = sandboxInside();
   try {
     writeJson(path.join(proj, '.claude', 'coal', 'coalwash.json'), { coalwashMode: 'auto' });
     const subdir = path.join(proj, 'nested', 'deeper');

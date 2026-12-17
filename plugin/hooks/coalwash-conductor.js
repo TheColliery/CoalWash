@@ -230,7 +230,7 @@ function updateDue(cfg, clampedRead, caliper) {
 async function handleSessionStart(input, opts = {}) {
   // opts.emit: the sanctioned-channel writer (default: CC's plain-stdout injection). opts.updateNudge: false skips the self-update schedule entirely, so no stamp is written for a host whose context channel cannot carry it.
   const emit = opts.emit || ((text) => console.log(text));
-  const [{ loadMergedConfigReport, unreadableNotice, rejectedNotice, ignoredNotice, projectRootFor, discoverIgnoredConfigs }, { clampedRead, envelopeForConfig }, classB, caliper] = await Promise.all([
+  const [{ loadMergedConfigReport, unreadableNotice, rejectedNotice, ignoredNotice, projectRootFor, discoverIgnoredConfigs, movedRootNotice }, { clampedRead, envelopeForConfig }, classB, caliper] = await Promise.all([
     import(lib('config-load.mjs')),
     import(lib('config-schema.mjs')),
     import(lib('class-b.mjs')),
@@ -243,6 +243,9 @@ async function handleSessionStart(input, opts = {}) {
   // string, built by the lib (the global tier names its own path). Only the two paths the merge already read.
   // T-31A-P1: a safety value read as its safest value because it was not recognized is named the same way.
   const notices = [...unreadable.map((u) => `[CoalWash] ${unreadableNotice(u)}`), ...rejected.map((r) => `[CoalWash] ${rejectedNotice(r)}.`)];
+  // The project root moved: a config above the start folder that the walk no longer reads is named once (order 1320 notice).
+  const moved = movedRootNotice({ cwd: process.cwd(), home: os.homedir() });
+  if (moved) notices.push(moved);
   const mode = clampedRead(cfg, 'coalwashMode');
   if (mode === 'off') {
     // 'off' from an UNREADABLE config (either tier: W2-3, T-31A-P2) or an UNRECOGNIZED value (T-31A-P1) is the fail-safe

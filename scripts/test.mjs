@@ -93,6 +93,9 @@ const TESTS = [
   'scripts/lib/git-env-pins.test.mjs',
   'scripts/lib/wave-run.test.mjs',
   'scripts/lib/test-plan.test.mjs',
+  'scripts/lib/project-root-owner.test.js', // the hand-over's owner rule for the project walk (copied by blob from CoalHearth)
+  'scripts/lib/project-root-walk.test.mjs', // the room's walks through findProjectRoot and findAgProjectRoot, outside and inside home
+  'scripts/lib/project-root-notice.test.mjs', // the NOT READ notice through the real conductor, and the class-B cell for a foreign .git above a project
   'scripts/workflow-hygiene.test.mjs',
   'scripts/secret-scan.test.mjs',
   'scripts/secret-gate.test.mjs',

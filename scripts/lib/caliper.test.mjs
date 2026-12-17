@@ -75,6 +75,14 @@ function seedOldRoot(home, entriesByProj, { stateSchema } = {}) {
   fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
   fs.writeFileSync(oldStatePath(home), JSON.stringify(obj), 'utf8');
 }
+// The project folder INSIDE the made-up home: outside home only a .git the runner owns decides the project root (findProjectRoot), so a
+// cell whose project is a CLAUDE.md or a nested .git outside home asserts the old rule. These cells build the project here instead.
+function sandboxInside() {
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-home-')));
+  const proj = path.join(home, 'proj');
+  fs.mkdirSync(proj);
+  return { home, proj };
+}
 function clean(...dirs) {
   for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
 }
@@ -1980,7 +1988,7 @@ test('never-create (h3): a fallback-written state is NOT stranded when CC later 
 });
 
 test('self-clean (h4): a stray slug dir CW minted for a NON-root cwd is removed on the next write; a REAL nested project is untouched', () => {
-  const { home, proj } = sandbox();
+  const { home, proj } = sandboxInside();
   try {
     // proj declares itself by governance only (the field shape: no .git).
     fs.writeFileSync(path.join(proj, 'CLAUDE.md'), '# root\n');
@@ -2968,6 +2976,15 @@ function nsSandbox() {
   fs.mkdirSync(path.join(claudeBaseDir(home), 'projects', ccProjectSlug(proj)), { recursive: true });
   return { home, proj };
 }
+// The same fixture with the project INSIDE the made-up home: outside home only a .git the runner owns decides the root (findProjectRoot).
+function nsSandboxInside() {
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-ns-home-')));
+  const proj = path.join(home, 'proj');
+  fs.mkdirSync(path.join(proj, '.git'), { recursive: true });
+  fs.mkdirSync(path.join(proj, 'sub'));
+  fs.mkdirSync(path.join(claudeBaseDir(home), 'projects', ccProjectSlug(proj)), { recursive: true });
+  return { home, proj };
+}
 function nsClean(...dirs) { for (const d of dirs) fs.rmSync(d, { recursive: true, force: true }); }
 function fileDigest(p) { return fs.existsSync(p) ? fs.readFileSync(p).toString('base64') : 'absent'; }
 
@@ -3014,7 +3031,7 @@ test('D2b namespace: the AG writer never reads or rewrites the CC legacy root fi
 });
 
 test('D2c namespace: an AG write never reads or removes a Claude Code stray; a CC write still removes its own', () => {
-  const { home, proj } = nsSandbox();
+  const { home, proj } = nsSandboxInside();
   try {
     const base = claudeBaseDir(home);
     const sub = path.join(proj, 'sub');

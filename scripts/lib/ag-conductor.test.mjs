@@ -409,7 +409,8 @@ test('D5c a stale AG conversation folder is removed by the Claude Code sweep', (
 // marker. From a subfolder the airbag must still find the project root, or its snapshot lands where the CLI never reads it.
 test('D7b the AG airbag from a subfolder snapshots the project GEMINI.md under the project root, not under the subfolder', async () => {
   const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwag-d7b-home-')));
-  const bare = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwag-d7b-proj-')));
+  const bare = path.join(home, 'proj'); // inside home: outside home only a .git the runner owns decides the AG root (findProjectRoot)
+  fs.mkdirSync(bare);
   fs.mkdirSync(path.join(bare, '.git')); // an AG project is a repository: the root is the repository root (29g fire 417)
   try {
     const sub = path.join(bare, 'sub');
@@ -451,7 +452,8 @@ test('D8 the AG Stop delivers no directive, even for a pending FULL crossing, an
 // rule file. From a subfolder, the AG state sits under the repo-root slug, and the footprint counts the repo-root GEMINI.md AND sub/AGENTS.md.
 test('F417-1 AG from a subfolder: the project root is the repository root, and the footprint counts both rule files', async () => {
   const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwag-f1-home-')));
-  const repo = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwag-f1-repo-')));
+  const repo = path.join(home, 'repo'); // inside home: outside home only a .git the runner owns decides the AG root (findProjectRoot)
+  fs.mkdirSync(repo);
   try {
     fs.mkdirSync(path.join(repo, '.git'));
     const sub = path.join(repo, 'sub');
