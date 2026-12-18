@@ -244,7 +244,9 @@ async function handleSessionStart(input, opts = {}) {
   // T-31A-P1: a safety value read as its safest value because it was not recognized is named the same way.
   const notices = [...unreadable.map((u) => `[CoalWash] ${unreadableNotice(u)}`), ...rejected.map((r) => `[CoalWash] ${rejectedNotice(r)}.`)];
   // The project root moved: a config above the start folder that the walk no longer reads is named once (order 1320 notice).
-  const moved = movedRootNotice({ cwd: process.cwd(), home: os.homedir() });
+  // Fail-silent (order 1328): the notice is optional; a failure in it costs the notice only, never the gauge that follows.
+  let moved = null;
+  try { moved = movedRootNotice({ cwd: process.cwd(), home: os.homedir() }); } catch { /* fail-silent: the notice is optional */ }
   if (moved) notices.push(moved);
   const mode = clampedRead(cfg, 'coalwashMode');
   if (mode === 'off') {

@@ -22,7 +22,7 @@ import {
   __testHooks, deadProjectStateFiles, rootIsGone, rootState,
 } from './caliper.mjs';
 import { discoverClassB, ccProjectSlug } from './class-b.mjs';
-import { claudeBaseDir } from './config-load.mjs';
+import { claudeBaseDir, findProjectRoot } from './config-load.mjs';
 // 29g fire 412 step 2: the state namespace is read through a namespace import, so a missing export fails only the D2 tests.
 import * as stateNs from './caliper.mjs';
 
@@ -3895,4 +3895,40 @@ test('T-31A-Cv-2: an interrupted update-stamp write keeps the stamp that was the
     assert.strictEqual(readUpdateStamp(home), 111111, 'the stamp that was there survives a torn write');
     assert.deepStrictEqual(fs.readdirSync(path.dirname(updateStampPath(home))).filter((n) => n.startsWith('update-check.')), [], 'no temp is left beside the stamp');
   } finally { fs.rmSync(home, { recursive: true, force: true }); fs.rmSync(proj, { recursive: true, force: true }); }
+});
+
+// N6 (order 1328): the state a session recorded for the Claude config folder is kept when that session now roots at the folder above it.
+// A release's root rule moved the root from ~/.claude to home; home's first write must not delete ~/.claude's state.
+test('N6: the state recorded for the Claude config folder is kept when that session now roots at the folder above it', () => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-n6-')));
+  try {
+    const home = path.join(root, 'home');
+    const dotc = path.join(home, '.claude');
+    fs.mkdirSync(dotc, { recursive: true });
+    const slugDir = ccSlugDir(home, dotc);
+    fs.mkdirSync(path.join(slugDir, 'coalwash'), { recursive: true });
+    const oldState = path.join(slugDir, 'coalwash', 'state.json');
+    fs.writeFileSync(oldState, JSON.stringify({ stateSchema: STATE_SCHEMA, projectRoot: dotc, leanFloorTokens: 1234 }), 'utf8');
+    const rootNow = findProjectRoot(dotc, home);
+    recordStamp(home, rootNow, 500, 1);
+    assert.ok(fs.existsSync(oldState), `the older root's state is kept: this session now roots at ${rootNow}`);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+// N6 guard: a folder with its own CLAUDE.md inside a marked project keeps the state it recorded for itself.
+test('N6 guard: a folder with its own CLAUDE.md inside a marked project keeps the state it recorded for itself', () => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-n6g-')));
+  try {
+    const home = path.join(root, 'home'); fs.mkdirSync(home);
+    const proj = path.join(home, 'proj'); fs.mkdirSync(proj);
+    fs.writeFileSync(path.join(proj, 'CLAUDE.md'), '# room\n', 'utf8');
+    const sub = path.join(proj, 'sub'); fs.mkdirSync(sub);
+    fs.writeFileSync(path.join(sub, 'CLAUDE.md'), '# sub room\n', 'utf8');
+    const slugDir = ccSlugDir(home, sub);
+    fs.mkdirSync(path.join(slugDir, 'coalwash'), { recursive: true });
+    const subState = path.join(slugDir, 'coalwash', 'state.json');
+    fs.writeFileSync(subState, JSON.stringify({ stateSchema: STATE_SCHEMA, projectRoot: sub, leanFloorTokens: 77 }), 'utf8');
+    recordStamp(home, proj, 500, 1);
+    assert.ok(fs.existsSync(subState), 'a folder marked by its own CLAUDE.md is a root of its own, not a stray: its state stays');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

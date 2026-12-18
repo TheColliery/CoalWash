@@ -34,7 +34,7 @@ function runSessionStart(cwd, home, foreign = null) {
   });
 }
 
-// A file-owner stand-in for a child process: the paths listed read as owned by another account (uid 2000), the runner is uid 1000.
+// A file-owner stand-in for a child process: the runner is uid 1000 and every path reads as its own, except the listed ones (uid 2000).
 // Loaded with --require, so it is in place before any walk runs, on every platform (no getuid on Windows).
 function writeOwnerStandIn(dir) {
   const file = path.join(dir, 'owner-stand-in.cjs');
@@ -43,7 +43,7 @@ function writeOwnerStandIn(dir) {
     'const foreign = new Set(JSON.parse(process.env.CW_FOREIGN_PATHS || "[]").map((p) => path.resolve(p)));',
     'process.getuid = () => 1000;',
     'const realLstat = fs.lstatSync;',
-    'fs.lstatSync = function (p, o) { const st = realLstat.call(this, p, o); if (st && foreign.has(path.resolve(String(p)))) st.uid = 2000; return st; };',
+    'fs.lstatSync = function (p, o) { const st = realLstat.call(this, p, o); if (st) st.uid = foreign.has(path.resolve(String(p))) ? 2000 : 1000; return st; };',
   ].join('\n') + '\n', 'utf8');
   return file;
 }
@@ -52,13 +52,13 @@ function foreignChild(stand, foreignPaths) {
   return { args: ['--require', stand], env: { CW_FOREIGN_PATHS: JSON.stringify(foreignPaths) } };
 }
 
-// The same stand-in, in process, for the cells that call the walk directly. Restored in finally.
+// The same stand-in, in process: every path reads as the runner's own, except the listed ones. Restored in finally.
 function withForeignOwner(foreignPaths, fn) {
   const set = new Set(foreignPaths.map((p) => path.resolve(p)));
   const realGetuid = process.getuid;
   const realLstat = fs.lstatSync;
   process.getuid = () => 1000;
-  fs.lstatSync = function (p, o) { const st = realLstat.call(this, p, o); if (st && set.has(path.resolve(String(p)))) st.uid = 2000; return st; };
+  fs.lstatSync = function (p, o) { const st = realLstat.call(this, p, o); if (st) st.uid = set.has(path.resolve(String(p))) ? 2000 : 1000; return st; };
   try { return fn(); } finally { fs.lstatSync = realLstat; process.getuid = realGetuid; }
 }
 
@@ -183,7 +183,6 @@ test('configure: a project config written from a start folder below a .git the r
 });
 
 test('the 8.3 short spelling of a start folder walks to the canonical long spelling of the project root', (t) => {
-  if (process.platform !== 'win32') { t.skip('short (8.3) names exist on Windows volumes only'); return; }
   const root = tmpRoot('short');
   try {
     // Inside home (home is the root): the walk takes the marked branch, the one this cell is about.
@@ -197,4 +196,56 @@ test('the 8.3 short spelling of a start folder walks to the canonical long spell
     const got = findProjectRoot(path.join(short, 'src'), home);
     assert.strictEqual(got, real(repo), `the walk returns the canonical long spelling, not the short one: ${got}`);
   } finally { cleanup(root); }
+});
+
+// N1 (order 1328): a session started below its Claude config folder roots at the repository the folder sits in, never at the folder.
+function configFolderTree(tag) {
+  const root = tmpRoot(tag);
+  const home = path.join(root, 'home'); fs.mkdirSync(home);
+  const repo = path.join(root, 'repo'); fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+  const cfg = path.join(repo, 'claude-configuration'); fs.mkdirSync(path.join(cfg, '.git'), { recursive: true });
+  fs.mkdirSync(path.join(cfg, 'projects'));
+  return { root, home, repo, cfg };
+}
+
+test('N1: a session started below its Claude config folder roots at the repository the folder sits in, never at the folder, outside home', () => {
+  const { root, home, repo, cfg } = configFolderTree('cfgbelow');
+  const prev = process.env.CLAUDE_CONFIG_DIR;
+  try {
+    process.env.CLAUDE_CONFIG_DIR = cfg;
+    const got = withForeignOwner([], () => findProjectRoot(path.join(cfg, 'projects'), home));
+    assert.strictEqual(got, repo, `the walk climbs past the config folder: ${got}`);
+  } finally {
+    if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev;
+    cleanup(root);
+  }
+});
+
+test('N1: a session started at the Claude config folder\'s 8.3 short name roots at the same repository as the long name', (t) => {
+  const { root, home, repo, cfg } = configFolderTree('cfg83');
+  const prev = process.env.CLAUDE_CONFIG_DIR;
+  try {
+    const probe = spawnSync('cmd', ['/d', '/c', `for %A in ("${cfg}") do @echo %~sA`], { encoding: 'utf8', timeout: 15000, windowsVerbatimArguments: true });
+    const short = (probe.stdout || '').trim();
+    if (!short || !short.includes('~') || short.toLowerCase() === cfg.toLowerCase()) { t.skip('this volume gives no 8.3 name for the config folder'); return; }
+    process.env.CLAUDE_CONFIG_DIR = cfg;
+    const got = withForeignOwner([], () => findProjectRoot(path.join(short, 'projects'), home));
+    assert.strictEqual(got, repo, `the 8.3 spelling walks to the same root as the long one: ${got}`);
+  } finally {
+    if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev;
+    cleanup(root);
+  }
+});
+
+test('N1: the moved-root notice never names a Claude config folder as the folder it moved from', () => {
+  const { root, home, cfg } = configFolderTree('cfgnotice');
+  const prev = process.env.CLAUDE_CONFIG_DIR;
+  try {
+    process.env.CLAUDE_CONFIG_DIR = cfg;
+    const line = withForeignOwner([], () => movedRootNotice({ cwd: path.join(cfg, 'projects'), home }));
+    assert.strictEqual(line, null, `no notice names the config folder: ${line}`);
+  } finally {
+    if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev;
+    cleanup(root);
+  }
 });

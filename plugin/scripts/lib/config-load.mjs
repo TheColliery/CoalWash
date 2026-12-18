@@ -620,7 +620,7 @@ export function readRepoFileBounded(file, root, maxBytes, prefixOnly = false) {
 // and stays open -- `projectConfigCandidates` still HONOURS the file once a
 // caller's `cwd` already resolves to the right root by other means; only the
 // ROOT-DISCOVERY shortcut is declined.
-const ROOT_MARKERS = [
+export const ROOT_MARKERS = [
   '.git', '.coalwash.json', 'CLAUDE.md',
   '.claude/coal/coalwash.json', '.agents/coal/coalwash.json', '.gemini/coal/coalwash.json',
 ];
@@ -672,10 +672,20 @@ export function findProjectRoot(startDir = process.cwd(), home = os.homedir(), o
   // Inside home the room's markers decide (never a base dir); outside home only a .git decides, and above the start folder only one
   // the runner owns (findMarkedRoot). Nothing marked: the start folder itself, as before.
   const hasMarker = (dir) => !isBase(dir) && markers.some((m) => fs.existsSync(path.join(dir, m)));
-  // F1: a config folder is never the project. Starting in one, the walk starts at its parent, so the config folder cannot be the root
-  // (outside home or inside), and a walk that finds nothing falls back to the parent, never to the config folder.
-  const start = isBase(startDir) ? path.dirname(startDir) : startDir;
-  return findMarkedRoot(start, home, hasMarker) ?? start;
+  // A Claude config folder is never the project, however the start is spelled or wherever it sits below the folder: every walk
+  // result that is one is climbed past, so the answer is the first marked folder that is not one. Nothing marked: the start folder,
+  // or its parent when the start is itself a config folder. Both answers are physical, so an 8.3 spelling resolves like the long one.
+  const first = physicalDir(startDir);
+  let dir = first;
+  for (;;) {
+    const found = findMarkedRoot(dir, home, hasMarker);
+    if (found == null) break;
+    if (!isBase(found)) return found;
+    const up = path.dirname(found);
+    if (up === found) break;
+    dir = up;
+  }
+  return isBase(first) ? path.dirname(first) : first;
 }
 // 29g fire 417, fix 1: the AG project root is the REPOSITORY root (the nearest ancestor holding .git). The AG rule files are discovery
 // targets only, never root markers: a subfolder AGENTS.md must not become the project. With no .git above the cwd, the root is what the
@@ -699,7 +709,7 @@ export function movedRootNotice({ cwd = process.cwd(), home = os.homedir() } = {
   const isBase = (d) => bases.some((b) => pathWithin(d, b, true) && pathWithin(b, d, true));
   const hasMarker = (dir) => !isBase(dir) && ROOT_MARKERS.some((m) => fs.existsSync(path.join(dir, m)));
   const old = findMarkedRoot(cwd, home, hasMarker, true);
-  if (!old) return null;
+  if (!old || isBase(old)) return null; // a config folder is never a project: nothing to say about moving from one
   const now = findProjectRoot(cwd, home);
   if (physical(old) === physical(now)) return null;
   const oneLineNotice = (s) => oneLine(s, Infinity); // the shared escape (one-line.mjs): never cut, a notice names the whole folder

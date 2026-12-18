@@ -83,7 +83,7 @@ import zlib from 'node:zlib';
 import crypto from 'node:crypto'; // U7: CSPRNG suffix for the write temp below (zero-dep builtin)
 // findProjectRoot/physicalDir: the room's ONE root resolver — the stray-state
 // detector re-uses it rather than hand-rolling a second walk.
-import { claudeBaseDir, findProjectRoot, physicalDir, readRepoFileBounded, repoReadOutcome, MAX_DOC_BYTES, MAX_CONFIG_BYTES } from './config-load.mjs';
+import { claudeBaseDir, claudeBaseDirs, findProjectRoot, physicalDir, readRepoFileBounded, repoReadOutcome, MAX_DOC_BYTES, MAX_CONFIG_BYTES, ROOT_MARKERS } from './config-load.mjs';
 import { parseJsonc } from './jsonc.mjs';
 // task #13 (OS-citizen state): the per-project state path RIDES the CC memory
 // dir, so we reuse the SAME adapter discovery computes (ccMemoryDir/ccProjectSlug)
@@ -1366,6 +1366,16 @@ export const __testHooks = {
 // thing every other CoalWash write/delete already guards (realpath BOTH sides).
 // Touches ONLY `coalwash/state.json` + the dirs it leaves empty — never a foreign
 // file, never a non-empty dir (the recovery-paths lesson). Fail-silent.
+// N6 (order 1328): a state folder is removed as a stray only when it really is a stray of this project: strictly inside the project's
+// root, with no root marker of its own, not a Claude config folder, and the project root itself marked (the walk found it). A folder
+// that a root rule moved away from keeps its state, because nothing here can tell it from a real project.
+function isRealStray(recPhys, mineRoot, home) {
+  if (!recPhys.startsWith(mineRoot + path.sep)) return false;
+  if (ROOT_MARKERS.some((m) => fs.existsSync(path.join(recPhys, m)))) return false;
+  if (claudeBaseDirs(home).map(physicalDir).includes(recPhys)) return false;
+  return ROOT_MARKERS.some((m) => fs.existsSync(path.join(mineRoot, m)));
+}
+
 function pruneStrayStateDirs(projectRoot, home) {
   __testHooks.strayPruneCalls++;
   if (STATE_NAMESPACE) return; // the AG namespace never reads or removes Claude Code's slug folders (fire 417)
@@ -1387,6 +1397,7 @@ function pruneStrayStateDirs(projectRoot, home) {
       if (name !== ccProjectSlug(rec)) continue;                // the dir must BE that root's slug (anti-plant)
       if (physicalDir(findProjectRoot(rec, home)) !== mineRoot) continue; // not a stray cwd of THIS project → not ours to touch
       if (physicalDir(rec) === mineRoot) continue;              // that IS this project's root, not a stray
+      if (!isRealStray(physicalDir(rec), mineRoot, home)) continue; // N6: a folder a root rule moved away from keeps its state
       if (!heldPath(basePhys, held, f)) continue;               // row 4: held to its own coalwash/ folder before ANY rm
       fs.rmSync(f, { force: true });                            // ours, and spurious
       if (heldPath(basePhys, held, path.join(slugDir, 'coalwash'))) rmdirIfEmpty(path.join(slugDir, 'coalwash'));
