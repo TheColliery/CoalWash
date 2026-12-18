@@ -34,7 +34,7 @@ import { createRequire } from 'node:module';
 // The one walk that finds a project root, shared with the hooks' config loader and the class-B top walk (scripts/lib/project-root.cjs,
 // CommonJS, builtins only). The .cjs name is the one the room's ESM code loads: a CommonJS `.js` breaks under a `"type": "module"`
 // package.json above the installed plugin, and the byte-identical `.js` beside it is the copy the room's own tests read.
-const { findMarkedRoot, isInside, physical } = createRequire(import.meta.url)('./project-root.cjs');
+const { findMarkedRoot, isInside, physical, ownedByRunner } = createRequire(import.meta.url)('./project-root.cjs');
 
 // The ONE dir CoalWash writes to. Must agree with claudeBaseDirs() below or the dir
 // the code actually writes to ends up outside the guarded set — which is exactly what
@@ -660,11 +660,16 @@ export function movedRootNotice({ cwd = process.cwd(), home = os.homedir() } = {
   const isBase = (d) => bases.some((b) => pathWithin(d, b, true) && pathWithin(b, d, true));
   const hasMarker = (dir) => !isBase(dir) && ROOT_MARKERS.some((m) => fs.existsSync(path.join(dir, m)));
   const old = findMarkedRoot(cwd, home, hasMarker, true);
-  if (!old || isBase(old)) return null; // a config folder is never a project: nothing to say about moving from one
+  if (!old) return null; // hasMarker refuses a configuration folder, so the walk never returns one: nothing to say
   const now = findProjectRoot(cwd, home);
   if (physical(old) === physical(now)) return null;
   const oneLineNotice = (s) => oneLine(s, Infinity); // the shared escape (one-line.mjs): never cut, a notice names the whole folder
-  if (fs.existsSync(path.join(old, '.git'))) {
+  const oldGit = path.join(old, '.git');
+  if (fs.existsSync(oldGit)) {
+    // ownedByRunner is false where no owner can be read, so there the sentence below stays the one it always was.
+    if (ownedByRunner(old, oldGit)) {
+      return oneLineNotice(`[CoalWash] NOT READ: ${old} is your git repository, but the project folder is now ${now}, which holds its own .git. If ${old} is your project, start the session in it.`);
+    }
     return oneLineNotice(`[CoalWash] NOT READ: ${old} has a .git but could not be confirmed as yours, so no config or state is read from it; the project folder is now ${now}. If ${old} is your project, start the session in it.`);
   }
   const outside = path.dirname(homeAbs) === homeAbs

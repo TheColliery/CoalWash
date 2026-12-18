@@ -1370,6 +1370,8 @@ export const __testHooks = {
 // root, with no root marker of its own, not a Claude config folder, and the project root itself marked (the walk found it). A folder
 // that a root rule moved away from keeps its state, because nothing here can tell it from a real project.
 function isRealStray(recPhys, mineRoot, home) {
+  // This session's root is a Claude configuration folder: the folder is the project, so state recorded below it is not a stray of it (F1, order 1340).
+  if (claudeBaseDirs(home).map(physicalDir).includes(mineRoot)) return false;
   if (!recPhys.startsWith(mineRoot + path.sep)) return false;
   if (ROOT_MARKERS.some((m) => fs.existsSync(path.join(recPhys, m)))) return false;
   if (claudeBaseDirs(home).map(physicalDir).includes(recPhys)) return false;

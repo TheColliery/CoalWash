@@ -314,3 +314,24 @@ test('order 1332 row 6 control: a start AT its config folder roots at that folde
     assert.strictEqual(got, cfg, 'Y: the start folder has its own .git, so it answers; no folder above is read');
   } finally { cleanup(root); }
 });
+
+// Order 1340, F2: the moved-root notice does not say a runner's own repository "could not be confirmed as yours". Shape (study rows 18,
+// 19, S5): mine3/.git is mine, mine3/claude-config/.git is mine (the configuration folder), the start is claude-config/projects.
+test('order 1340 F2: the notice for a move to a configuration folder that holds its own .git does not say the runner\'s repository is unconfirmed', () => {
+  const root = tmpRoot('f2');
+  const prev = process.env.CLAUDE_CONFIG_DIR;
+  try {
+    const home = path.join(root, 'home'); fs.mkdirSync(home);
+    const mine3 = path.join(root, 'mine3'); fs.mkdirSync(path.join(mine3, '.git'), { recursive: true });
+    const cfg = path.join(mine3, 'claude-config'); fs.mkdirSync(path.join(cfg, '.git'), { recursive: true });
+    const sub = path.join(cfg, 'projects'); fs.mkdirSync(sub);
+    process.env.CLAUDE_CONFIG_DIR = cfg;
+    const line = withForeignOwner([], () => movedRootNotice({ cwd: sub, home }));
+    assert.ok(line, 'the project moved, so a notice is said');
+    assert.ok(!line.includes('could not be confirmed as yours'), `the runner's own repository is not unconfirmed: ${line}`);
+    assert.ok(line.includes(cfg), `the notice names the project folder now in use: ${line}`);
+  } finally {
+    if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev;
+    cleanup(root);
+  }
+});

@@ -3987,3 +3987,26 @@ test('order 1337 prune U (Y): a state recorded for a folder with its own CLAUDE.
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+// Order 1340, F1: a project folder that is itself a Claude configuration folder keeps every state recorded below it. Shape: outside
+// home, CLAUDE_CONFIG_DIR = cfg is a git repository of mine; 1.23.2 rooted a session in cfg/projects, so its state is recorded there.
+// Under the current walk a session there roots at cfg; the state recorded for cfg/projects is not a stray of cfg.
+test('order 1340 F1: a state recorded for a folder below a Claude configuration folder that is the project survives a session rooted there', () => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-f1-')));
+  const prev = process.env.CLAUDE_CONFIG_DIR;
+  try {
+    const home = path.join(root, 'home'); fs.mkdirSync(home);
+    const cfg = path.join(root, 'cfg'); fs.mkdirSync(path.join(cfg, '.git'), { recursive: true });
+    const projects = path.join(cfg, 'projects'); fs.mkdirSync(projects);
+    process.env.CLAUDE_CONFIG_DIR = cfg;
+    const slugDir = path.join(cfg, 'projects', ccProjectSlug(projects));
+    fs.mkdirSync(path.join(slugDir, 'coalwash'), { recursive: true });
+    const old = path.join(slugDir, 'coalwash', 'state.json');
+    fs.writeFileSync(old, JSON.stringify({ stateSchema: STATE_SCHEMA, projectRoot: projects, leanFloorTokens: 777 }), 'utf8');
+    ownedExcept([], () => recordStamp(home, cfg, 500, 1));
+    assert.ok(fs.existsSync(old), `the state recorded for ${projects} is kept: the session root is the configuration folder ${cfg}`);
+  } finally {
+    if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
