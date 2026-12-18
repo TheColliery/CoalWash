@@ -8,13 +8,13 @@ Outside your home folder, a folder above the one a session starts in is the proj
 
 ### Changed
 
-- The start-of-session line that names a moved project folder now prints hidden direction and zero-width characters in a folder name as spaces, so a folder name cannot change how the line reads.
+- At the start of a session outside your home folder, when the project folder is no longer the one an earlier version used, CoalWash prints one line naming both folders and what to do. Hidden direction and zero-width characters in a folder name are printed as spaces.
 
 ### Security
 
-- Outside your home folder, a folder above the one the session started in is no longer the project folder unless its `.git` is yours. Its settings, state, snapshots, bins and write-guard copies are no longer used for that session. Affected: from 0.1.0-beta.1 through 1.23.2; fixed in 1.23.3.
+- Outside your home folder, a folder above the one the session started in is no longer the project folder unless its `.git` is yours. Its settings, state, snapshots, bins and write-guard copies are no longer used for that session.
   - On macOS and Linux, a `.git` above the start folder counts when you own both the folder and the `.git`. On Windows no owner can be read, so only a `.git` in the folder the session started in counts.
-  - To keep using a repository's settings, start the session in the repository's top folder, the one with the `.git`. Or move the config to the folder you want as the project, into `.claude/coal/coalwash.json` there.
+  - To keep using a repository's settings, start the session in the repository's top folder, the one with the `.git`. Or put the config at `.claude/coal/coalwash.json` in the project folder the session now uses: the folder it started in, or, when you own its `.git`, the nearest folder above it that holds one.
   - A config file, or a `CLAUDE.md`, no longer marks a project outside your home folder.
   - If your home folder is the top folder of a disk (`/`, a drive root such as `C:\`, or the top of a network share), it counts as no home folder: every folder is then outside it.
   - A Claude configuration folder that is itself a git repository of yours, inside another repository of yours, is now its own project folder outside your home folder. 1.23.2 took the outer repository. A session started in that configuration folder reads and keeps its own settings and state there; a wash there is refused, as before.
