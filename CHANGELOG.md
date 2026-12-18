@@ -6,6 +6,10 @@ All notable changes to CoalWash are documented here. Format: [Keep a Changelog](
 
 Outside your home folder, a folder above the one a session starts in no longer sets the project folder unless you own it
 
+### Changed
+
+- The start-of-session line that names a moved project folder now prints hidden direction and zero-width characters in a folder name as spaces, so a folder name cannot change how the line reads.
+
 ### Security
 
 - Outside your home folder, a folder above the one the session started in no longer decides the project folder, its settings or what CoalWash keeps for it unless it can be confirmed as yours. Affected: from 0.1.0-beta.1 through 1.23.2; fixed in 1.23.3.
@@ -13,9 +17,8 @@ Outside your home folder, a folder above the one a session starts in no longer s
   - To use them, start the session in the repository's top folder, the one with the `.git`. On macOS and Linux a repository you own still counts from its subfolders.
   - A config file, or a `CLAUDE.md`, no longer marks a project outside your home folder. Move the config to the folder with the `.git`, or run `git init` in the folder you opened and start the session there. On Windows the session must start in that folder: a `git init` in another folder is not enough.
   - If your home folder is the top folder of a disk (`/`, a drive root such as `C:\`, or the top of a network share), every folder counts as outside it.
-  - A session started inside your Claude configuration folder no longer takes that folder as the project. It takes the folder above it.
-  - The start-of-session line that names a moved project folder prints hidden direction and zero-width characters in a folder name as spaces, so a folder name cannot change how the line reads.
-  - What CoalWash kept at the old folder (snapshots, bins, write-guard copies, the files you chose to keep, and an unfinished run's journal) stays where it is; nothing is moved or deleted. Start a session at that folder to reach it. A run from another folder does not honour those keeps, and an unfinished run is settled only from the folder it started in.
+  - A session started in your Claude configuration folder takes the nearest project folder above it that counts, or the folder above the configuration folder when none counts. A session started in a folder inside it takes that folder, or a project folder above it that counts.
+  - What CoalWash kept at the old folder (snapshots, bins, write-guard copies, the files you chose to keep, its saved measurements, and an unfinished run's journal) stays where it is; nothing is moved or deleted. Start a session at that folder to reach it. A run from another folder does not honour those keeps, and an unfinished run is settled only from the folder it started in. The one exception is the Claude configuration folder: no session takes it as the project now, so what was kept for it is not read again and stays where it is.
 
 ## [1.23.2] - 2026-12-17
 
