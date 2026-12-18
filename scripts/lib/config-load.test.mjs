@@ -2066,3 +2066,23 @@ test('E1: a dropped project compressAfterDays is reported (key, tier, path, valu
     assert.deepStrictEqual(ConfigLoad.loadMergedConfigReport({ cwd: proj, home }).ignored, [], 'a value equal to the user\'s own was honored');
   } finally { clean(home, proj); }
 });
+
+// Order 1337, study row 7 (Y): the first project config candidate for a session started in a config folder is under the answer, never under the
+// foreign folder above it. 1.23.2 read T/.claude/coal/coalwash.json first.
+test('study row 7 (Y): the first project config candidate for a start in a config folder is under the root, never under the foreign folder above it', () => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cfg-row7-')));
+  const prev = process.env.CLAUDE_CONFIG_DIR;
+  try {
+    const home = path.join(root, 'home'); fs.mkdirSync(home);
+    const T = path.join(root, 'T'); fs.mkdirSync(path.join(T, '.git'), { recursive: true });
+    const CFG = path.join(T, 'claude-config'); fs.mkdirSync(path.join(CFG, '.git'), { recursive: true });
+    const P = path.join(CFG, 'projects'); fs.mkdirSync(P);
+    process.env.CLAUDE_CONFIG_DIR = CFG;
+    const first = projectConfigCandidates(P, home)[0];
+    assert.ok(first, 'a candidate exists');
+    assert.ok(first.startsWith(CFG + path.sep), `Y: the candidate is under the config folder that answers: ${first}`);
+  } finally {
+    if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

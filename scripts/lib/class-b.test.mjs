@@ -1781,3 +1781,23 @@ test('snapshotCopy refuses a copy name that differs from the on-disk entry only 
   catch (e) { t.skip(`the other spelling does not name the created entry on this volume (${e.code ?? e.message}): a case-sensitive directory`); return; }
   assert.strictEqual(snapshotCopyRow(snap, 'F0', 1 << 20).missing, 'a link');
 });
+
+// Order 1337, study row 5 (Y): the class-B repository top, read from the root (the config folder with my own .git), never reaches the
+// foreign folder above it: the foreign folder's CLAUDE.md is not among the entries.
+test('study row 5 (Y): the class-B top from a config folder root never reads the foreign folder above it', (t) => {
+  const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cb-row5-')));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const home = path.join(base, 'home'); fs.mkdirSync(home);
+  const T = path.join(base, 'T'); fs.mkdirSync(path.join(T, '.git'), { recursive: true });
+  fs.writeFileSync(path.join(T, 'CLAUDE.md'), 'foreign instruction\n', 'utf8');
+  const CFG = path.join(T, 'claude-config'); fs.mkdirSync(path.join(CFG, '.git'), { recursive: true });
+  const prev = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = CFG;
+  try {
+    const d = discoverClassB({ projectRoot: CFG, home, platform: 'claude-code' });
+    const needle = JSON.stringify(path.join(T, 'CLAUDE.md')).slice(1, -1);
+    assert.ok(!JSON.stringify([d.entries, d.inherited]).includes(needle), 'the foreign folder\'s CLAUDE.md is not read: the top is the root (a skipped-path flag is not a read)');
+  } finally {
+    if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev;
+  }
+});

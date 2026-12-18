@@ -3964,3 +3964,26 @@ test('order 1332 row 3: a state recorded for a project under a config folder who
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+// Order 1337, study prune U (Y): a state recorded for a folder that marks itself with its own CLAUDE.md, inside my repository, survives a
+// session rooted at my repository. The marked folder is a root of its own, so its state is not a stray of mine.
+test('order 1337 prune U (Y): a state recorded for a folder with its own CLAUDE.md inside my repository survives a session rooted at the repository', () => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-primeU-')));
+  const prev = process.env.CLAUDE_CONFIG_DIR;
+  try {
+    const home = path.join(root, 'home'); fs.mkdirSync(home);
+    const cfgBase = path.join(root, 'cfg'); fs.mkdirSync(path.join(cfgBase, 'projects'), { recursive: true });
+    process.env.CLAUDE_CONFIG_DIR = cfgBase;
+    const mine = path.join(root, 'mine'); fs.mkdirSync(path.join(mine, '.git'), { recursive: true });
+    const X = path.join(mine, 'X'); fs.mkdirSync(X); fs.writeFileSync(path.join(X, 'CLAUDE.md'), 'x\n', 'utf8');
+    const slugDir = path.join(cfgBase, 'projects', ccProjectSlug(X));
+    fs.mkdirSync(path.join(slugDir, 'coalwash'), { recursive: true });
+    const old = path.join(slugDir, 'coalwash', 'state.json');
+    fs.writeFileSync(old, JSON.stringify({ stateSchema: STATE_SCHEMA, projectRoot: X, leanFloorTokens: 1234 }), 'utf8');
+    ownedExcept([], () => recordStamp(home, mine, 500, 1));
+    assert.ok(fs.existsSync(old), 'the state of a folder that marks itself is kept: it is a root of its own, not a stray');
+  } finally {
+    if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
