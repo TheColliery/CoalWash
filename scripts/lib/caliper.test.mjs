@@ -3932,3 +3932,35 @@ test('N6 guard: a folder with its own CLAUDE.md inside a marked project keeps th
     assert.ok(fs.existsSync(subState), 'a folder marked by its own CLAUDE.md is a root of its own, not a stray: its state stays');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+// Order 1332 row 3: a state recorded for a project under a Claude config folder whose parent holds another account's .git survives
+// a session rooted at that parent. Owner stand-in in-process: every path is the runner's except the one listed (uid 2000).
+function ownedExcept(foreignPaths, fn) {
+  const set = new Set(foreignPaths.map((p) => path.resolve(p)));
+  const realGetuid = process.getuid;
+  const realLstat = fs.lstatSync;
+  process.getuid = () => 1000;
+  fs.lstatSync = function (p, o) { const st = realLstat.call(this, p, o); if (st) st.uid = set.has(path.resolve(String(p))) ? 2000 : 1000; return st; };
+  try { return fn(); } finally { fs.lstatSync = realLstat; process.getuid = realGetuid; }
+}
+
+test('order 1332 row 3: a state recorded for a project under a config folder whose parent .git is another account\'s survives a session rooted at that parent', () => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-row3-')));
+  const prev = process.env.CLAUDE_CONFIG_DIR;
+  try {
+    const home = path.join(root, 'home'); fs.mkdirSync(home);
+    const theirs = path.join(root, 'theirs'); fs.mkdirSync(path.join(theirs, '.git'), { recursive: true });
+    const cfg = path.join(theirs, 'claude-config'); fs.mkdirSync(path.join(cfg, '.git'), { recursive: true });
+    const projects = path.join(cfg, 'projects'); fs.mkdirSync(projects);
+    process.env.CLAUDE_CONFIG_DIR = cfg;
+    const slugDir = path.join(projects, ccProjectSlug(projects));
+    fs.mkdirSync(path.join(slugDir, 'coalwash'), { recursive: true });
+    const old = path.join(slugDir, 'coalwash', 'state.json');
+    fs.writeFileSync(old, JSON.stringify({ stateSchema: STATE_SCHEMA, projectRoot: projects, leanFloorTokens: 1234 }), 'utf8');
+    ownedExcept([path.join(theirs, '.git')], () => recordStamp(home, theirs, 500, 1));
+    assert.ok(fs.existsSync(old), `the folder's own state is kept: the session root is ${theirs}, not ${projects}`);
+  } finally {
+    if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

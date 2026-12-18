@@ -34,7 +34,7 @@ import { createRequire } from 'node:module';
 // The one walk that finds a project root, shared with the hooks' config loader and the class-B top walk (scripts/lib/project-root.cjs,
 // CommonJS, builtins only). The .cjs name is the one the room's ESM code loads: a CommonJS `.js` breaks under a `"type": "module"`
 // package.json above the installed plugin, and the byte-identical `.js` beside it is the copy the room's own tests read.
-const { findMarkedRoot, isInside, physical } = createRequire(import.meta.url)('./project-root.cjs');
+const { findMarkedRoot, isInside, physical, ownedByRunner } = createRequire(import.meta.url)('./project-root.cjs');
 
 // The ONE dir CoalWash writes to. Must agree with claudeBaseDirs() below or the dir
 // the code actually writes to ends up outside the guarded set — which is exactly what
@@ -672,20 +672,27 @@ export function findProjectRoot(startDir = process.cwd(), home = os.homedir(), o
   // Inside home the room's markers decide (never a base dir); outside home only a .git decides, and above the start folder only one
   // the runner owns (findMarkedRoot). Nothing marked: the start folder itself, as before.
   const hasMarker = (dir) => !isBase(dir) && markers.some((m) => fs.existsSync(path.join(dir, m)));
-  // A Claude config folder is never the project, however the start is spelled or wherever it sits below the folder: every walk
-  // result that is one is climbed past, so the answer is the first marked folder that is not one. Nothing marked: the start folder,
-  // or its parent when the start is itself a config folder. Both answers are physical, so an 8.3 spelling resolves like the long one.
+  // A Claude config folder is never the project, however the start is spelled or wherever it sits below the folder. Only the session's
+  // real start counts a .git in its own folder (findMarkedRoot's start rule); every folder above it counts a .git only when the runner
+  // owns both the folder and the .git, so a foreign account's .git above the start never becomes the project from any start.
   const first = physicalDir(startDir);
-  let dir = first;
-  for (;;) {
-    const found = findMarkedRoot(dir, home, hasMarker);
-    if (found == null) break;
-    if (!isBase(found)) return found;
-    const up = path.dirname(found);
-    if (up === found) break;
-    dir = up;
+  const homeAbs = physical(home);
+  const marks = (d) => (isInside(d, homeAbs)
+    ? hasMarker(d)
+    : fs.existsSync(path.join(d, '.git')) && (d === first || ownedByRunner(d, path.join(d, '.git'))));
+  for (let dir = first; ; ) {
+    if (marks(dir) && !isBase(dir)) return dir;
+    if (dir === homeAbs) break;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
   }
-  return isBase(first) ? path.dirname(first) : first;
+  // Nothing counts. A start that is a config folder answers the folder above it, unless that folder holds a .git the runner cannot
+  // confirm as its own: then the start itself answers, so the walk never roots in a folder whose .git is not yours (order 1332, row 6).
+  if (!isBase(first)) return first;
+  const above = path.dirname(first);
+  const aboveGit = path.join(above, '.git');
+  return !fs.existsSync(aboveGit) || ownedByRunner(above, aboveGit) ? above : first;
 }
 // 29g fire 417, fix 1: the AG project root is the REPOSITORY root (the nearest ancestor holding .git). The AG rule files are discovery
 // targets only, never root markers: a subfolder AGENTS.md must not become the project. With no .git above the cwd, the root is what the

@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { movedRootNotice, findProjectRoot } from './config-load.mjs';
+import { movedRootNotice, findProjectRoot, findAgProjectRoot } from './config-load.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOOK = path.join(HERE, '..', '..', 'hooks', 'coalwash-conductor.js');
@@ -158,7 +158,8 @@ test('a session started in its Claude config folder does not take that folder as
     const repo = path.join(root, 'repo'); fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
     const cfg = path.join(repo, 'claude-config'); fs.mkdirSync(path.join(cfg, '.git'), { recursive: true });
     process.env.CLAUDE_CONFIG_DIR = cfg;
-    assert.strictEqual(findProjectRoot(cfg, home), repo, 'the config folder is skipped: the repository it sits in is the root');
+    const got = withForeignOwner([], () => findProjectRoot(cfg, home)); // t573: the runner owns every path here, on every platform
+    assert.strictEqual(got, repo, 'the config folder is skipped: the repository it sits in is the root');
   } finally {
     if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev;
     cleanup(root);
@@ -248,4 +249,66 @@ test('N1: the moved-root notice never names a Claude config folder as the folder
     if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev;
     cleanup(root);
   }
+});
+
+// Order 1332: a folder above the session's start whose .git is another account's never becomes the project, from any start.
+// The tree: theirs/ holds a .git of another account; theirs/claude-config/ is the Claude config folder, with an owned .git;
+// the session starts in theirs/claude-config/projects.
+function foreignAboveTree(tag) {
+  const root = tmpRoot(tag);
+  const home = path.join(root, 'home'); fs.mkdirSync(home);
+  const theirs = path.join(root, 'theirs'); fs.mkdirSync(path.join(theirs, '.git'), { recursive: true });
+  const cfg = path.join(theirs, 'claude-config'); fs.mkdirSync(path.join(cfg, '.git'), { recursive: true });
+  const projects = path.join(cfg, 'projects'); fs.mkdirSync(projects);
+  return { root, home, theirs, cfg, projects };
+}
+function withConfigDir(dir, fn) {
+  const prev = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = dir;
+  try { return fn(); } finally { if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev; }
+}
+
+test('order 1332 row 1: a session below its config folder does not take the foreign .git folder above that folder as its project', () => {
+  const { root, home, theirs, cfg, projects } = foreignAboveTree('row1');
+  try {
+    const got = withConfigDir(cfg, () => withForeignOwner([path.join(theirs, '.git')], () => findProjectRoot(projects, home)));
+    assert.strictEqual(got, projects, `the session root is its own start, not the foreign folder ${theirs}: got ${got}`);
+  } finally { cleanup(root); }
+});
+
+test('order 1332 row 2: the Antigravity root for the same start is not the foreign folder above the config folder', () => {
+  const { root, home, theirs, cfg, projects } = foreignAboveTree('row2');
+  try {
+    const got = withConfigDir(cfg, () => withForeignOwner([path.join(theirs, '.git')], () => findAgProjectRoot(projects, home)));
+    assert.notStrictEqual(got, theirs, `the Antigravity root is not ${theirs}: got ${got}`);
+    assert.strictEqual(got, projects);
+  } finally { cleanup(root); }
+});
+
+test('order 1332 row 4: the moved-root notice for that start is not silent, and it names the session root, not the foreign folder', () => {
+  const { root, home, theirs, cfg, projects } = foreignAboveTree('row4');
+  try {
+    const line = withConfigDir(cfg, () => withForeignOwner([path.join(theirs, '.git')], () => movedRootNotice({ cwd: projects, home })));
+    assert.ok(line, 'the session moved off the foreign folder, so the notice is not null');
+    assert.ok(line.includes(`the project folder is now ${projects}`), `the notice names the session root: ${line}`);
+  } finally { cleanup(root); }
+});
+
+test('order 1332 row 6: a start AT its config folder roots at that folder when the folder above holds a .git that is not yours', () => {
+  const { root, home, theirs, cfg } = foreignAboveTree('row6');
+  try {
+    const got = withConfigDir(cfg, () => withForeignOwner([path.join(theirs, '.git')], () => findProjectRoot(cfg, home)));
+    assert.strictEqual(got, cfg, `the walk never roots in ${theirs}, whose .git is foreign: got ${got}`);
+  } finally { cleanup(root); }
+});
+
+test('order 1332 row 6 control: a start AT its config folder roots at the folder above when that folder holds no .git', () => {
+  const root = tmpRoot('row6c');
+  try {
+    const home = path.join(root, 'home'); fs.mkdirSync(home);
+    const parent = path.join(root, 'parent'); fs.mkdirSync(parent);
+    const cfg = path.join(parent, 'claude-config'); fs.mkdirSync(path.join(cfg, '.git'), { recursive: true });
+    const got = withConfigDir(cfg, () => withForeignOwner([], () => findProjectRoot(cfg, home)));
+    assert.strictEqual(got, parent, 'no .git above the config folder: the parent answers as before');
+  } finally { cleanup(root); }
 });
