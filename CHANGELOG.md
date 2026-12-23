@@ -2,7 +2,7 @@
 
 All notable changes to CoalWash are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/) (the version lives in `.claude-plugin/plugin.json`).
 
-## [1.23.3] - 2026-12-18
+## [1.23.3] - 2026-12-24
 
 Project folder rule outside home; a failed write is undone or named; a notice on Node 26
 
