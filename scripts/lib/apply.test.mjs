@@ -7047,3 +7047,368 @@ test('ORDER 1211 CW-157 unreadable snapshot: a left file whose snapshot cannot b
   assert.notStrictEqual(r.rolledBack, true, JSON.stringify(r));
   assert.strictEqual(fs.readFileSync(b, 'utf8'), 'b head\n', 'b, an unrelated written file, is kept as the run wrote it: the lines a took out are unknown');
 }));
+
+// ORDER 1351 (64w2): simulated: a write that does not finish. The stand-in patches fs.openSync and fs.writeSync in this process only, for the first failingOpens files whose path match accepts. Every writeSync form is counted per descriptor. Every test below asserts the stand-in was called.
+function simulatedFailingWrite({ match, failAfter, failingOpens, skipOpens = 0 }) {
+  const realOpen = fs.openSync;
+  const realWrite = fs.writeSync;
+  const state = { calls: 0, opened: 0, matched: 0, failing: new Map() };
+  const realClose = fs.closeSync;
+  fs.openSync = function simulatedOpen(p, ...rest) {
+    const fd = realOpen.call(fs, p, ...rest);
+    if (match(String(p)) && state.matched++ >= skipOpens && state.opened < failingOpens) { state.opened++; state.failing.set(fd, { landed: 0 }); }
+    return fd;
+  };
+  // a closed descriptor number is reused by the next open: forget its stand-in on close, or the next file inherits it
+  fs.closeSync = function simulatedClose(fd) { state.failing.delete(fd); return realClose.call(fs, fd); };
+  fs.writeSync = function simulatedWrite(fd, data, ...rest) {
+    const st = state.failing.get(fd);
+    if (!st) return realWrite.call(fs, fd, data, ...rest);
+    state.calls++;
+    const buf = typeof data === 'string'
+      ? Buffer.from(data, typeof rest[1] === 'string' ? rest[1] : 'utf8')
+      : Buffer.from(data.buffer, data.byteOffset + (rest[0] || 0), rest[1] ?? (data.length - (rest[0] || 0)));
+    if (st.landed >= failAfter) { const e = new Error('simulated: the write fails'); e.code = 'ENOSPC'; throw e; }
+    const n = Math.min(failAfter - st.landed, buf.length);
+    realWrite.call(fs, fd, buf, 0, n);
+    st.landed += n;
+    return n;
+  };
+  return { state, restore() { fs.openSync = realOpen; fs.writeSync = realWrite; fs.closeSync = realClose; } };
+}
+const tempOf = (target) => (p) => p.startsWith(`${target}.`) && p.endsWith('.coalwash-tmp');
+// a dangling run the way a stopped wash leaves it: the snapshot holds the original, the target holds what the wash wrote, the journal is kept
+function danglingRun(proj, store, files) {
+  const txDir = txDirFor(proj);
+  const snapDir = path.join(txDir, 'snap-1351');
+  fs.mkdirSync(snapDir, { recursive: true });
+  const rows = files.map((f, i) => { fs.writeFileSync(path.join(snapDir, `f${i}`), f.original); return { snap: `f${i}`, original: f.target }; });
+  fs.writeFileSync(path.join(snapDir, 'manifest.json'), JSON.stringify(rows));
+  fs.writeFileSync(path.join(snapDir, 'snap.complete'), '1351');
+  for (const f of files) write(f.target, f.wrote);
+  fs.writeFileSync(path.join(txDir, 'journal.json'), JSON.stringify({
+    version: 1, status: 'applying', snapDir, roots: [store],
+    steps: files.map((f, i) => ({ i, type: 'rewrite', path: f.target, status: 'done' })),
+  }));
+  fingerprint(txDir);
+  return { txDir, snapDir };
+}
+
+test('simulated: a wash whose temp write cannot finish is refused, rolled back, and leaves the original byte-identical with no temp', () => {
+  const { proj, store } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-1351a-')));
+  const stand = simulatedFailingWrite({ match: tempOf(path.join(store, 'MEMORY.md')), failAfter: 1000, failingOpens: 1 });
+  try {
+    const f = path.join(store, 'MEMORY.md');
+    const original = `# m\n\n${'- a fact\n'.repeat(400)}`;
+    write(f, original);
+    const r = applyPlan(planFor(proj, store, [{ type: 'rewrite', path: f, content: `# m\n\n${'- a new fact\n'.repeat(400)}` }]), { cwd: proj, projectRoot: proj, home });
+    assert.ok(stand.state.calls >= 1, 'the simulated stop was called');
+    assert.strictEqual(r.ok, false, `a wash whose write cannot finish is not reported as done: ${JSON.stringify(r)}`);
+    assert.strictEqual(r.rolledBack, true, `the wash is rolled back: ${JSON.stringify(r)}`);
+    assert.strictEqual(fs.readFileSync(f, 'utf8'), original, 'the original is byte-identical');
+    assert.deepStrictEqual(fs.readdirSync(store).filter((n) => n.endsWith('.coalwash-tmp')), [], 'no temp is left');
+  } finally { stand.restore(); clean(proj, home); }
+});
+
+test('simulated: a replay whose restore cannot finish is partial, names the file and the code, keeps the journal and the snapshot, and a later replay finishes it', () => {
+  const { proj, store } = sandbox();
+  const stand = simulatedFailingWrite({ match: () => false, failAfter: 1000, failingOpens: 0 });
+  try {
+    const target = path.join(store, 'MEMORY.md');
+    const original = 'O'.repeat(4000);
+    const { txDir, snapDir } = danglingRun(proj, store, [{ target, original, wrote: 'DAMAGED' }]);
+    stand.restore();
+    const stand2 = simulatedFailingWrite({ match: tempOf(target), failAfter: 1000, failingOpens: 1 });
+    try {
+      const r1 = recoverDangling(proj);
+      assert.ok(stand2.state.calls >= 1, 'the simulated stop was called');
+      assert.notStrictEqual(r1.recovered, 'rolled-back', `a restore that cannot finish is never reported as rolled back: ${JSON.stringify(r1)}`);
+      assert.strictEqual(r1.recovered, 'partial', JSON.stringify(r1));
+      assert.match(String(r1.error), new RegExp(`${JSON.stringify(target).replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')} \\(ENOSPC\\)`), 'the error names the file that could not be put back, with its code');
+      assert.strictEqual(fs.readFileSync(target, 'utf8'), 'DAMAGED', 'the file is as the stopped wash left it');
+      assert.strictEqual(fs.existsSync(path.join(txDir, 'journal.json')), true, 'the journal stands');
+      assert.strictEqual(fs.existsSync(path.join(snapDir, 'f0')), true, 'the snapshot stands');
+    } finally { stand2.restore(); }
+    const stand3 = simulatedFailingWrite({ match: () => false, failAfter: 0, failingOpens: 0 });
+    try {
+      const r2 = recoverDangling(proj);
+      assert.strictEqual(r2.recovered, 'rolled-back', `a later replay finishes it: ${JSON.stringify(r2)}`);
+      assert.strictEqual(fs.readFileSync(target, 'utf8'), original, 'the original is byte-identical');
+    } finally { stand3.restore(); }
+  } finally { stand.restore(); clean(proj); }
+});
+
+test('simulated: with two files and one that cannot finish, the other is put back, only the one is named, and a later replay finishes', () => {
+  const { proj, store } = sandbox();
+  try {
+    const a = path.join(store, 'A.md');
+    const b = path.join(store, 'B.md');
+    const originalA = 'A'.repeat(4000);
+    const originalB = 'B'.repeat(4000);
+    const { txDir } = danglingRun(proj, store, [{ target: a, original: originalA, wrote: 'DAMAGED-A' }, { target: b, original: originalB, wrote: 'DAMAGED-B' }]);
+    const stand = simulatedFailingWrite({ match: tempOf(a), failAfter: 1000, failingOpens: 1 });
+    try {
+      const r1 = recoverDangling(proj);
+      assert.ok(stand.state.calls >= 1, 'the simulated stop was called');
+      assert.strictEqual(r1.recovered, 'partial', JSON.stringify(r1));
+      assert.ok(String(r1.error).includes(`${JSON.stringify(a)} (ENOSPC)`), 'the file that could not be finished is named with its code');
+      assert.ok(!String(r1.error).includes(JSON.stringify(b)), 'the file that was put back is not named');
+      assert.strictEqual(fs.readFileSync(b, 'utf8'), originalB, 'the other file is put back');
+      assert.strictEqual(fs.readFileSync(a, 'utf8'), 'DAMAGED-A', 'the file that could not be finished is as the stopped wash left it');
+    } finally { stand.restore(); }
+    const r2 = recoverDangling(proj);
+    assert.strictEqual(r2.recovered, 'rolled-back', `a later replay finishes: ${JSON.stringify(r2)}`);
+    assert.strictEqual(fs.readFileSync(a, 'utf8'), originalA, 'A is put back by the later replay');
+    assert.strictEqual(fs.existsSync(path.join(txDir, 'journal.json')), false, 'the journal is removed once the run is whole');
+  } finally { clean(proj); }
+});
+
+test('simulated: a run that fails after a write, whose rollback put-back cannot finish, names the file it could not put back and keeps the journal and the snapshot', () => {
+  const { proj, store } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-1351d-')));
+  const a = path.join(store, 'A.md');
+  const b = path.join(store, 'B.md');
+  const originalA = '# a\n\n' + '- fact a\n'.repeat(400);
+  const originalB = '# b\n\n' + '- fact b\n'.repeat(400);
+  // the wash's own write of A succeeds; its write of B fails, and so does A's put-back in the rollback (the second temp of A)
+  const stand = simulatedFailingWrite({ match: (p) => tempOf(a)(p) || tempOf(b)(p), failAfter: 1000, failingOpens: 2, skipOpens: 1 });
+  try {
+    write(a, originalA);
+    write(b, originalB);
+    const r = applyPlan(planFor(proj, store, [
+      { type: 'rewrite', path: a, content: '# a\n\n' + '- new a\n'.repeat(400) },
+      { type: 'rewrite', path: b, content: '# b\n\n' + '- new b\n'.repeat(400) },
+    ]), { cwd: proj, projectRoot: proj, home });
+    assert.ok(stand.state.calls >= 1, 'the simulated stop was called');
+    assert.strictEqual(r.ok, false, JSON.stringify(r));
+    assert.notStrictEqual(r.rolledBack, true, `a put-back that cannot finish is not reported as rolled back: ${JSON.stringify(r)}`);
+    const named = (r.leftFiles || []).map((x) => x.path);
+    assert.ok(named.includes(a), `the file that could not be put back is named: ${JSON.stringify(r)}`);
+    assert.ok(fs.existsSync(path.join(txDirFor(proj), 'journal.json')), 'the journal is kept');
+  } finally { stand.restore(); clean(proj, home); }
+});
+
+// The same refusal from the system itself, not from a stand-in. The child's report goes through a pipe. Skipped by name where the host cannot start that shell.
+function canStartCellShell() {
+  const probe = spawnSync('sh', ['-c', 'ulimit -f 4 && exit 0'], { encoding: 'utf8', timeout: 10000 });
+  return !probe.error && probe.status === 0;
+}
+function inCellShell(t, proj, body) {
+  if (!canStartCellShell()) { t.skip('this host cannot start the shell this cell needs'); return null; }
+  const lib = JSON.stringify(new URL('./apply.mjs', import.meta.url).href);
+  const src = `import { applyPlan, recoverDangling } from ${lib}; const [proj, home] = process.argv.slice(1); console.log(JSON.stringify(${body}));`;
+  // NODE_V8_COVERAGE is cleared, so a coverage run asks no report of this child.
+  const r = spawnSync('sh', ['-c', 'ulimit -f 4 && exec "$@"', 'sh', process.execPath, '--input-type=module', '-e', src, proj, SANDBOX_HOME], { encoding: 'utf8', timeout: 60000, env: { ...process.env, NODE_V8_COVERAGE: '' } });
+  assert.strictEqual(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout);
+}
+
+test('a wash that cannot write a file whole stops and puts the original back', (t) => {
+  const { proj, store } = sandbox();
+  t.after(() => clean(proj));
+  const f = path.join(store, 'CLAUDE.md');
+  const orig = 'the rule that must survive\n';
+  write(f, orig);
+  const plan = planFor(proj, store, [{ type: 'rewrite', path: f, content: orig + 'an added line\n'.repeat(1000), expectedOrig: orig }]);
+  const r = inCellShell(t, proj, `applyPlan(${JSON.stringify(plan)}, { projectRoot: proj, home })`);
+  if (!r) return;
+  assert.strictEqual(r.ok, false);
+  const now = fs.readFileSync(f, 'utf8');
+  assert.ok(now === orig, `the good file (${orig.length} bytes) does not hold its original bytes (${now.length} bytes)`);
+  assert.strictEqual(r.rolledBack, true, JSON.stringify(r));
+});
+
+test('a replay that cannot write the whole original back never reports rolled-back, and keeps the journal', (t) => {
+  const { proj, store } = sandbox();
+  t.after(() => clean(proj));
+  const f = path.join(store, 'CLAUDE.md');
+  const orig = 'keep this sentence as it stands\n'.repeat(500);
+  write(f, orig);
+  let dead = false; // from the first step's journal record on, every fence throws: nothing more is written, the rollback included
+  __testHooks.onFence = (where) => { dead ||= where.startsWith('the journal record of step 1'); if (dead) throw new Error('the process died here'); };
+  try { apply(planFor(proj, store, [{ type: 'rewrite', path: f, content: 'keep this sentence as it stands\n', expectedOrig: orig }])); } finally { __testHooks.onFence = null; }
+  const journal = path.join(txDirFor(proj), 'journal.json');
+  assert.ok(fs.existsSync(journal) && fs.statSync(f).size < orig.length, 'the fixture: the rewrite landed and the journal stands');
+  const r = inCellShell(t, proj, 'recoverDangling(proj, { home })');
+  if (!r) return;
+  assert.notStrictEqual(r.recovered, 'rolled-back', `${JSON.stringify(r)}, with ${fs.statSync(f).size} of ${orig.length} bytes in the file`);
+  assert.ok(fs.existsSync(journal), 'the journal stays, so a later replay can still put the original back');
+  assert.strictEqual(recoverDangling(proj, { home: SANDBOX_HOME }).recovered, 'rolled-back', 'and it does, once it can');
+  assert.strictEqual(fs.readFileSync(f, 'utf8'), orig);
+});
+
+// A run that stopped after its snapshot was whole: the file is as the run left it, the journal names its one step.
+function interruptedRunRecord(proj, store) {
+  const f = path.join(store, 'A.md');
+  const org = '# A\n\n- the fact as it was\n';
+  write(f, '# A\n\n- the fact as the run left it\n');
+  const tx = txDirFor(proj);
+  const snap = path.join(tx, 'snap-1');
+  write(path.join(snap, 'snap.complete'), '1');
+  write(path.join(snap, 'f0'), org);
+  write(path.join(snap, 'manifest.json'), JSON.stringify([{ snap: 'f0', original: f }]));
+  const journal = path.join(tx, 'journal.json');
+  write(journal, JSON.stringify({ version: 1, status: 'applying', snapDir: snap, roots: [proj], steps: [{ type: 'rewrite', path: f, expectedOrig: org }] }));
+  return { f, org, snap, journal, tx };
+}
+
+// Damages the record, then checks: nothing is restored or removed, the journal stands, a later run is refused, and the message names the journal and says what to do.
+function assertDamagedRecordKept(damage, expectMessage, platform) {
+  const { proj, store } = sandbox();
+  try {
+    const rec = interruptedRunRecord(proj, store);
+    damage(rec);
+    const before = fs.readFileSync(rec.f, 'utf8');
+    const r = recoverDangling(proj, platform ? { platform } : undefined);
+    assert.strictEqual(r.recovered, 'none', 'a damaged record is refused, not reported as an empty run');
+    assert.match(String(r.error), /the record of an interrupted run is damaged/);
+    assert.match(String(r.error), /Nothing was restored or removed/);
+    assert.ok(String(r.error).includes(JSON.stringify(rec.journal)), 'the message names the journal');
+    assert.match(String(r.error), /remove the journal by hand/);
+    assert.match(String(r.error), expectMessage);
+    assert.ok(fs.existsSync(rec.journal), 'the journal stands');
+    assert.strictEqual(fs.readFileSync(rec.f, 'utf8'), before, 'the file is untouched');
+    const g = path.join(store, 'G.md');
+    write(g, 'g\n');
+    const w = apply(planFor(proj, store, [{ type: 'rewrite', path: g, content: 'g two\n', expectedOrig: 'g\n' }]));
+    assert.strictEqual(w.ok, false, 'a later run is refused while the damaged record stands');
+    assert.match(String(w.error), /a kept or unfinished journal stands/);
+    assert.strictEqual(fs.readFileSync(g, 'utf8'), 'g\n', 'the later run wrote nothing');
+  } finally { clean(proj); }
+}
+
+test('a damaged run record with its completion marker gone is kept and refused, and the message names its snapshot folder', () => {
+  assertDamagedRecordKept((rec) => fs.rmSync(path.join(rec.snap, 'snap.complete')), /the snapshot folder is at/);
+});
+
+test('a damaged run record whose snapshot folder is gone is kept and refused, and the message points at the other snapshot folders', () => {
+  assertDamagedRecordKept((rec) => fs.rmSync(rec.snap, { recursive: true }), /look at the other snap- folders beside the journal/);
+});
+
+test('a damaged run record that is an empty object is kept and refused, and the message says it names no snapshot folder', () => {
+  assertDamagedRecordKept((rec) => fs.writeFileSync(rec.journal, '{}'), /names no snapshot folder/);
+});
+
+test('a damaged run record that is an empty array is kept and refused, and the message says it names no snapshot folder', () => {
+  assertDamagedRecordKept((rec) => fs.writeFileSync(rec.journal, '[]'), /names no snapshot folder/);
+});
+
+test('a damaged run record that names no snapshot folder is kept and refused, and the message says it names no snapshot folder', () => {
+  assertDamagedRecordKept((rec) => {
+    const j = JSON.parse(fs.readFileSync(rec.journal, 'utf8'));
+    delete j.snapDir;
+    fs.writeFileSync(rec.journal, JSON.stringify(j));
+  }, /names no snapshot folder/);
+});
+
+test('simulated: a write that makes no progress is refused, and the target is left as it was', () => {
+  const { proj, store } = sandbox();
+  const f = path.join(store, 'MEMORY.md');
+  const realWrite = fs.writeSync;
+  let calls = 0;
+  try {
+    write(f, 'the original\n');
+    fs.writeSync = () => { if (++calls > 100) { const e = new Error('still asking after 100 empty writes'); e.code = 'SPIN'; throw e; } return 0; };
+    assert.throws(() => writeDurable(f, 'the new text\n'), (e) => e.code === 'EIO');
+  } finally { fs.writeSync = realWrite; }
+  assert.strictEqual(calls, 1, 'one empty write is enough');
+  assert.strictEqual(fs.readFileSync(f, 'utf8'), 'the original\n');
+  assert.deepStrictEqual(fs.readdirSync(store), ['MEMORY.md'], 'no temp is left');
+  clean(proj);
+});
+
+test('a replay that cannot remove a file its interrupted run created names that file and its code, and keeps the journal', () => {
+  const { proj, store } = sandbox();
+  try {
+    const rec = interruptedRunRecord(proj, store);
+    const c = path.join(store, 'NEW.md');
+    write(c, 'made by the run\n');
+    const j = JSON.parse(fs.readFileSync(rec.journal, 'utf8'));
+    j.steps.push({ type: 'create', path: c, status: 'done' });
+    fs.writeFileSync(rec.journal, JSON.stringify(j));
+    fingerprint(rec.tx); // each step records what the target holds now, as a real run would have left it
+    const restoreRm = failDeleteOf(c);
+    let r;
+    try { r = recoverDangling(proj); } finally { restoreRm(); }
+    assert.strictEqual(r.recovered, 'partial', JSON.stringify(r));
+    assert.ok(String(r.error).includes(`${JSON.stringify(c)} (a created file that could not be removed)`), 'the file is named with its code');
+    assert.ok(fs.existsSync(rec.journal), 'the journal is kept');
+    assert.ok(fs.existsSync(c), 'the file the run created is still there');
+  } finally { clean(proj); }
+});
+
+test('simulated: after a partial replay, each of three later washes is refused, and the journal and the snapshot folder stay', () => {
+  const { proj, store } = sandbox();
+  const stand = simulatedFailingWrite({ match: () => false, failAfter: 1000, failingOpens: 0 });
+  try {
+    const target = path.join(store, 'MEMORY.md');
+    const original = 'O'.repeat(4000);
+    const { txDir, snapDir } = danglingRun(proj, store, [{ target, original, wrote: 'DAMAGED' }]);
+    stand.restore();
+    const stand2 = simulatedFailingWrite({ match: tempOf(target), failAfter: 1000, failingOpens: 1 });
+    try {
+      const r1 = recoverDangling(proj);
+      assert.ok(stand2.state.calls >= 1, 'the simulated stop was called');
+      assert.strictEqual(r1.recovered, 'partial', JSON.stringify(r1));
+    } finally { stand2.restore(); }
+    for (let i = 1; i <= 3; i++) {
+      const g = path.join(store, `G${i}.md`);
+      write(g, 'g\n');
+      const w = apply(planFor(proj, store, [{ type: 'rewrite', path: g, content: 'g two\n', expectedOrig: 'g\n' }]));
+      assert.strictEqual(w.ok, false, `later wash ${i} is refused: ${JSON.stringify(w)}`);
+      assert.match(String(w.error), /a kept or unfinished journal stands/, `later wash ${i} names the journal`);
+      assert.strictEqual(fs.readFileSync(g, 'utf8'), 'g\n', `later wash ${i} wrote nothing`);
+      assert.strictEqual(fs.existsSync(path.join(txDir, 'journal.json')), true, 'the journal stands');
+      assert.strictEqual(fs.existsSync(path.join(snapDir, 'f0')), true, 'the snapshot folder stands');
+    }
+  } finally { stand.restore(); clean(proj); }
+});
+
+// One wash whose named write does not finish: the wash must stop, report ok false, and leave the file as it was.
+function washWhoseNamedWriteStops(rx, failAfter) {
+  const { proj, store } = sandbox();
+  const stand = simulatedFailingWrite({ match: (p) => rx.test(p), failAfter, failingOpens: 1 });
+  try {
+    const f = path.join(store, 'MEMORY.md');
+    const original = 'the original text\n';
+    write(f, original);
+    const r = apply(planFor(proj, store, [{ type: 'rewrite', path: f, content: 'the new text\n', expectedOrig: original }]));
+    assert.ok(stand.state.calls >= 1, 'the simulated stop was called');
+    assert.strictEqual(r.ok, false, JSON.stringify(r));
+    assert.strictEqual(fs.readFileSync(f, 'utf8'), original, 'the file is byte-identical');
+  } finally { stand.restore(); clean(proj); }
+}
+
+test('simulated: a wash whose manifest cannot be written whole stops with ok false and leaves the file byte-identical', () => {
+  washWhoseNamedWriteStops(/manifest\.json\.[0-9a-f]+\.coalwash-tmp$/, 10);
+});
+
+test('simulated: a wash whose completion marker cannot be written whole stops with ok false and leaves the file byte-identical', () => {
+  washWhoseNamedWriteStops(/snap\.complete\.[0-9a-f]+\.coalwash-tmp$/, 1);
+});
+
+test('simulated: a wash whose journal cannot be written whole stops with ok false and leaves the file byte-identical', () => {
+  washWhoseNamedWriteStops(/journal\.json\.[0-9a-f]+\.coalwash-tmp$/, 10);
+});
+
+test('a damaged run record that is null is kept and refused, and the message says what stands', () => {
+  assertDamagedRecordKept((rec) => fs.writeFileSync(rec.journal, 'null'), /the record of an interrupted run is damaged/);
+});
+
+test('a damaged run record whose snapshot folder is not text is kept and refused, and the message says what stands', () => {
+  assertDamagedRecordKept((rec) => {
+    const j = JSON.parse(fs.readFileSync(rec.journal, 'utf8'));
+    j.snapDir = 7;
+    fs.writeFileSync(rec.journal, JSON.stringify(j));
+  }, /names no snapshot folder/);
+});
+
+test('an antigravity route with a damaged run record whose steps are not a list is kept and refused, with the message', () => {
+  assertDamagedRecordKept((rec) => {
+    const j = JSON.parse(fs.readFileSync(rec.journal, 'utf8'));
+    j.steps = {};
+    fs.rmSync(path.join(rec.snap, 'snap.complete'));
+    fs.writeFileSync(rec.journal, JSON.stringify(j));
+  }, /the record of an interrupted run is damaged/, 'antigravity');
+});

@@ -22,6 +22,12 @@ import { sweepWriteguard } from './writeguard.mjs';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(here, '..', '..');
 const AG_HOOK = path.join(REPO, 'hooks', 'ag-conductor.js');
+
+// A hook's test does not depend on the runner's own Node. On an affected Node (CVE-2026-143945) the hook prints a notice the
+// test's exact-text assertions do not expect, so the hook is run on a Node number the notice does not name. Copied into
+// other rooms' tests: change only the path to node-notice.cjs.
+const { isAffectedNode: pinAffected } = createRequire(import.meta.url)('./node-notice.cjs');
+const PIN = pinAffected(process.versions.node) ? ['--import', "data:text/javascript,Object.defineProperty(process.versions,'node',{value:'26.15.1',configurable:true})"] : [];
 const CC_HOOK = path.join(REPO, 'hooks', 'coalwash-conductor.js');
 const requireCjs = createRequire(import.meta.url);
 
@@ -44,7 +50,7 @@ function sandboxEnv(home) {
   return { ...process.env, HOME: home, USERPROFILE: home, TEMP: home, TMP: home, TMPDIR: home, CLAUDE_CONFIG_DIR: '' };
 }
 function spawnAg(cwd, home, argv, stdin) {
-  return spawnSync(process.execPath, [AG_HOOK, ...argv], {
+  return spawnSync(process.execPath, [...PIN, AG_HOOK, ...argv], {
     cwd,
     env: sandboxEnv(home),
     encoding: 'utf8',

@@ -23,11 +23,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(here, '..', '..');
 const HOOK = path.join(REPO, 'hooks', 'coalwash-conductor.js');
+
+// A hook's test does not depend on the runner's own Node. On an affected Node (CVE-2026-143945) the hook prints a notice the
+// test's exact-text assertions do not expect, so the hook is run on a Node number the notice does not name. Copied into
+// other rooms' tests: change only the path to node-notice.cjs.
+const { isAffectedNode: pinAffected } = createRequire(import.meta.url)('./node-notice.cjs');
+const PIN = pinAffected(process.versions.node) ? ['--import', "data:text/javascript,Object.defineProperty(process.versions,'node',{value:'26.15.1',configurable:true})"] : [];
 
 function sandbox() {
   const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwh-home-')));
@@ -40,7 +47,7 @@ function clean(...dirs) {
   for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
 }
 function run(cwd, home, input) {
-  return spawnSync(process.execPath, [HOOK], {
+  return spawnSync(process.execPath, [...PIN, HOOK], {
     cwd,
     env: { ...process.env, HOME: home, USERPROFILE: home, TEMP: home, TMP: home, CLAUDE_CONFIG_DIR: '' },
     encoding: 'utf8',
@@ -1893,7 +1900,7 @@ test('CWK-057 disclosure: OFF is silent even with a real store — the control t
 // It is bounded by STDIN_HANG_CEILING_MS, which this case must never approach.
 function runDelayed(cwd, home, input, delayMs) {
   return new Promise((resolve) => {
-    const c = spawn(process.execPath, [HOOK], {
+    const c = spawn(process.execPath, [...PIN, HOOK], {
       cwd,
       env: { ...process.env, HOME: home, USERPROFILE: home, TEMP: home, TMP: home, CLAUDE_CONFIG_DIR: '' },
       stdio: ['pipe', 'pipe', 'pipe'],

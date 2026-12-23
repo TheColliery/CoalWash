@@ -42,6 +42,7 @@ const TESTS = [
   'scripts/lib/classa-no-auto.test.mjs',
   'scripts/lib/receipt.test.mjs',
   'scripts/lib/conductor.test.mjs',
+  'scripts/lib/node-notice.test.mjs', // order 1346: the CVE-2026-143945 notice, the table and the four shipped conductor copies
   'scripts/lib/ask.test.mjs',
   'scripts/lib/tailings.test.mjs',
   'scripts/lib/broom.test.mjs',

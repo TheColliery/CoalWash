@@ -230,6 +230,9 @@ function updateDue(cfg, clampedRead, caliper) {
 async function handleSessionStart(input, opts = {}) {
   // opts.emit: the sanctioned-channel writer (default: CC's plain-stdout injection). opts.updateNudge: false skips the self-update schedule entirely, so no stamp is written for a host whose context channel cannot carry it.
   const emit = opts.emit || ((text) => console.log(text));
+  // CVE-2026-143945 (order 1346): on an affected Node runtime the notice is the FIRST line of this handler's one emit. A load that fails costs the notice only.
+  let nodeLine = null;
+  try { nodeLine = require(path.join(__dirname, '..', 'scripts', 'lib', 'node-notice.cjs')).nodeNotice('CoalWash'); } catch { /* fail-silent: the notice is optional */ }
   const [{ loadMergedConfigReport, unreadableNotice, rejectedNotice, ignoredNotice, projectRootFor, discoverIgnoredConfigs, movedRootNotice }, { clampedRead, envelopeForConfig }, classB, caliper] = await Promise.all([
     import(lib('config-load.mjs')),
     import(lib('config-schema.mjs')),
@@ -253,7 +256,7 @@ async function handleSessionStart(input, opts = {}) {
     // 'off' from an UNREADABLE config (either tier: W2-3, T-31A-P2) or an UNRECOGNIZED value (T-31A-P1) is the fail-safe
     // reading of an unknown stance, never the user's own off: staying fully silent then would hide the very reason the
     // skill went quiet. A readable `off` the user wrote stays fully silent (nothing to report to someone who switched it off).
-    if (modeSource && (modeSource.unreadable || modeSource.rejected) && notices.length) emit(notices.join('\n')); // sanctioned SessionStart context-injection channel (Phoenix #13)
+    if (modeSource && (modeSource.unreadable || modeSource.rejected) && notices.length) emit([...(nodeLine ? [nodeLine] : []), ...notices].join('\n')); // sanctioned SessionStart context-injection channel (Phoenix #13)
     return;
   }
   const language = clampedRead(cfg, 'language');
@@ -438,10 +441,10 @@ async function handleSessionStart(input, opts = {}) {
     out.push('[CoalWash] [self-update due] Offer the /coalwash:update check: web-check the latest CoalWash tag vs the installed plugin.json version; if newer, OFFER `claude plugin update coalwash@coalwash`; if current, say "up to date"; if git/network is unavailable, say so and suggest updating manually later (never assume). Consent-gated; the hook only scheduled it.');
   }
 
-  if (out.length) {
-    if (language !== 'auto') out.push(`[CoalWash] (language=${language} — deliver user-facing prose in that language; keep technical terms, commands, and paths verbatim)`);
-    emit(out.join('\n')); // sanctioned SessionStart context-injection channel (Phoenix #13)
-  }
+  // The language line belongs to the handler's own lines: the notice alone never brings one (order 1346).
+  if (out.length && language !== 'auto') out.push(`[CoalWash] (language=${language} — deliver user-facing prose in that language; keep technical terms, commands, and paths verbatim)`);
+  if (nodeLine) out.unshift(nodeLine);
+  if (out.length) emit(out.join('\n')); // sanctioned SessionStart context-injection channel (Phoenix #13)
 }
 
 // Stop conductor branch — the ONLY ask/directive/advisory delivery surface
