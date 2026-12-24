@@ -318,12 +318,27 @@ export function globalLockPath(home = os.homedir()) {
 // unpredictable name — and surfaces to applyPlan's step catch -> whole-run
 // rollback: fail-closed, destination untouched, no stranded temp.
 // 29n F470-f: the temp is created with `mode` (owner-only 0600 by default). A rewrite of a user file passes that file's own mode.
+// ORDER 1351: writes all of buf or throws. The loop repeats the call for what is left, and a call that makes no progress throws, so it cannot spin (the guard writeFull in explode.mjs carries).
+function writeAllOrThrow(fd, buf) {
+  let off = 0;
+  while (off < buf.length) {
+    const n = fs.writeSync(fd, buf, off, buf.length - off);
+    if (!(n > 0)) { const e = new Error('write made no progress'); e.code = 'EIO'; throw e; }
+    off += n;
+  }
+}
+// ORDER 1351: a file a replay could not put back, named by its path (JSON-escaped, as the refusals escape it) and the code its write gave.
+function unrestoredNote(list) {
+  return list.length ? ` (not put back: ${list.map((x) => `${JSON.stringify(x.path)} (${x.code})`).join(', ')})` : '';
+}
 export function writeDurable(p, data, mode = 0o600) {
   const tmp = `${p}.${crypto.randomBytes(12).toString('hex')}.coalwash-tmp`;
   let fd = null;
   try {
     fd = fs.openSync(tmp, 'wx', mode);
-    fs.writeSync(fd, data);
+    // ORDER 1351: every byte is down, or the write throws before the rename. A Buffer, so every
+    // call goes through fs.writeSync, which a test can replace.
+    writeAllOrThrow(fd, Buffer.isBuffer(data) ? data : Buffer.from(data, 'utf8'));
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = null;
@@ -2151,6 +2166,19 @@ export function applyPlan(plan, opts = {}) {
           fence(`the journal record of ${stepLabel}`);
           writeJournal(journal);
         }
+        fence('the commit record'); // the run's last step: until its record stands, the run is rolled back like any failed step
+        journal.status = 'committed';
+        try { writeJournal(journal); } catch (e) {
+          // the journal on disk decides, as it does for the recovery. This run's whole record stands there: the run is done. The one before
+          // it stands: rolled back below. Neither can be told: nothing is undone, and the answer names the snapshot.
+          const at = repoReadOutcome(journalPath, txDir, MAX_DOC_BYTES).buf;
+          if (!at || !at.equals(Buffer.from(JSON.stringify(journal, null, 2), 'utf8'))) {
+            if (readTxJournal(txDir).kind === 'dangling') throw e;
+            fence('its answer that it cannot tell whether it finished'); // a lock taken over meanwhile is a robbed run, not this answer
+            return { ok: false, unsettled: true, snapshotDir: snapDir, error: `apply: this run cannot tell whether it finished (${e.message}): its journal ${journalPath} does not say. Nothing was undone: every file is as this run wrote it, and the snapshot ${snapDir} holds every original. The next recoverDangling goes by what the journal then says, and leaves a journal it cannot read for you to look at.` };
+          }
+        }
+        committed = true;
       } catch (e) {
         if (e && e.robbed) throw e; // a robbed run never rolls back (the fence's comment says why)
         const failed = rollback(e.message);
@@ -2161,11 +2189,7 @@ export function applyPlan(plan, opts = {}) {
         return journalUnrecorded ? { ...res, journalUnrecorded, error: withSentence(res.error, journalUnrecorded) } : res;
       }
 
-      // ---- commit: mark, clear the WAL, sweep old snapshots (keep the newest N) ----
-      fence('the commit record');
-      journal.status = 'committed';
-      writeJournal(journal);
-      committed = true;
+      // ---- after the commit: clear the WAL, sweep old snapshots (keep the newest N) ----
       // 29fd: the only place a wash records its post-wash reading (caliper
       // recordPostWash). A rolled-back or torn run never reaches this line.
       recordPostWash(home, projectRoot, preCounts);
@@ -2444,8 +2468,8 @@ export function sweepSnapshots(txDir, keep = KEEP_SNAPSHOTS, known = null) {
 
 // Cold-start recovery (CoalHearth's SessionStart — or the next CW run — calls
 // this): a dangling 'applying' journal with a complete snapshot rolls back
-// wholesale; without the snap marker nothing was ever mutated (first mutation
-// happens only after the marker exists) so the journal is just cleared.
+// wholesale; without the snap marker the run is damaged (first mutation
+// happens only after the marker exists); a journal with no snap marker is a damaged record and is refused (the marker is written before the journal), unless its list of steps is empty: then it is just cleared.
 // Returns { recovered, ... } with FIVE values, not four. 'partial' was missing
 // from this list while the body returned it, and it is the one a caller must
 // branch on — it is the only outcome that leaves the store in a MIXED state:
@@ -2456,7 +2480,7 @@ export function sweepSnapshots(txDir, keep = KEEP_SNAPSHOTS, known = null) {
 //                    clean. Carries { restored, restoreFailures, refusedOutOfRoot,
 //                    refusedPinned, error }. The journal is rewritten with what
 //                    each target holds now (T-36B-L1; `unrecorded` if it cannot be).
-//   'no-mutation'  — no completion marker, so the first mutation never happened.
+//   'no-mutation'  — no completion marker and an empty list of steps: nothing was changed. Any other journal with no marker is refused (error), never this.
 //   'cleaned'      — a terminal journal (committed/rolled-back) was just removed.
 //   'none'         — nothing done. WITH an `error` field this is a REFUSAL (the
 //                    anchor gate, an unreadable/schema-newer journal, an out-of-tx
@@ -2530,6 +2554,8 @@ function recoverDanglingHeld(projectRoot, opts, held) {
       // fail-closed: leave it for a human (never guess at memory state).
       return { recovered: 'none', error: 'journal unreadable — left in place for inspection' };
     }
+    // a damaged record is refused by the marker branch below, whatever it holds: its shape is read only after this check.
+    if (!journal || typeof journal !== 'object') journal = {};
     // Artifact schema-version (ports XP-deletes-Vista-restore-points): a
     // journal from a NEWER CoalWash schema is untouchable to this older code —
     // refuse recovery AND refuse cleanup (we cannot know what either would
@@ -2553,7 +2579,7 @@ function recoverDanglingHeld(projectRoot, opts, held) {
       fs.rmSync(journalPath, { force: true });
       return { recovered: 'cleaned' };
     }
-    const snapDir = journal.snapDir;
+    const snapDir = typeof journal.snapDir === 'string' ? journal.snapDir : ''; // a damaged record may name anything
     // PROVENANCE GATE (F1). THE RULE: a containment root must be PROVENANCE-TRUSTED
     // — caller-derived, or a fixed home/project anchor — NEVER data-derived.
     // Canonicalizing a data-derived root does not launder it.
@@ -2580,14 +2606,24 @@ function recoverDanglingHeld(projectRoot, opts, held) {
     if (opts.platform === 'antigravity') {
       const outside = (p) => typeof p !== 'string' || !physicalForCreate(p) || !containedIn(physicalForCreate(p), trustedRoots);
       const declared = Array.isArray(journal.roots) ? journal.roots : [];
-      const creates = (journal.steps || []).filter((s) => s && s.type === 'create').map((s) => s.path);
+      const creates = (Array.isArray(journal.steps) ? journal.steps : []).filter((s) => s && s.type === 'create').map((s) => s.path);
       if (declared.some(outside) || creates.some(outside)) {
         return { recovered: 'none', error: 'the journal reaches outside this platform\'s trusted roots (the Antigravity project root); left for a Claude Code session to recover' };
       }
     }
     const marker = snapPhys && fs.existsSync(path.join(snapPhys, SNAP_MARKER));
     if (!marker) {
-      // no complete snapshot => the first mutation never happened
+      // The journal is written after the marker, so a journal that names steps and has no marker is a damaged record, not a run
+      // that changed nothing: it is kept, and the message says what stands and what to do by hand.
+      if (!Array.isArray(journal.steps) || journal.steps.length) {
+        const where = typeof snapDir !== 'string' || !snapDir
+          ? `the journal names no snapshot folder; look at the snap- folders beside it in ${JSON.stringify(txDir)}, the newest first`
+          : (snapPhys && fs.existsSync(snapPhys))
+            ? `the snapshot folder is at ${JSON.stringify(snapDir)}`
+            : `the snapshot folder named there is not there; look at the other snap- folders beside the journal in ${JSON.stringify(txDir)}, the newest first: they hold copies from other runs, which can be older than what a file last held`;
+        return { recovered: 'none', error: `the record of an interrupted run is damaged and cannot be replayed. Nothing was restored or removed. The journal is at ${JSON.stringify(journalPath)}; ${where}. New runs are refused while the journal stands. To recover by hand, compare each file with its copy (manifest.json in the snapshot folder names each copy), and when the files are right, remove the journal by hand.` };
+      }
+      // no complete snapshot, and no step named => the first mutation never happened
       fs.rmSync(journalPath, { force: true });
       return { recovered: 'no-mutation' };
     }
@@ -2678,6 +2714,7 @@ function recoverDanglingHeld(projectRoot, opts, held) {
     // restore fail after the judge passed). Nothing in production sets it.
     if (typeof __testHooks.onReplayJudged === 'function') __testHooks.onReplayJudged({ snapDir });
     let restored = 0, failed = 0, refused = 0, refusedPinned = 0, refusedGit = 0;
+    const unrestored = []; // ORDER 1351: each file whose put-back write failed, by path and code, named in the partial answer
     const replayed = new Set(); // CWK-162 B8: each distinct target is replayed once, however many manifest rows name it
     for (const m of manifest) {
       const src = path.join(snapPhys, m.snap);
@@ -2732,10 +2769,10 @@ function recoverDanglingHeld(projectRoot, opts, held) {
       try {
         // the snapshot is read contained and bounded, then restored the forward path's way (a link at the target is replaced).
         const snapBuf = snapshotCopy(snapPhys, path.basename(src), MAX_DOC_BYTES);
-        if (!snapBuf.buf) { failed++; continue; }
+        if (!snapBuf.buf) { failed++; unrestored.push({ path: lit, code: `its snapshot copy is ${snapBuf.missing || 'unreadable'}` }); continue; }
         restoreFile(lit, snapBuf.buf, src, trustedRoots);
         restored++;
-      } catch { failed++; /* restore the rest */ }
+      } catch (e) { failed++; unrestored.push({ path: lit, code: (e && e.code) || 'error' }); /* restore the rest */ }
     }
     // creates the interrupted run added are removed — REGARDLESS of the journal's
     // step.status. A crash BETWEEN atomicWrite and the writeJournal that would
@@ -2800,7 +2837,7 @@ function recoverDanglingHeld(projectRoot, opts, held) {
         // loop above was fixed for this and this line was written after the rule.
         // T-31A-Civ-1: a create that lingers is a mixed state, counted like the in-process rollback's; the journal stays.
         // F-1106-1: counted unless a metadata read says the path is gone (ENOENT), never by existsSync.
-        try { fs.rmSync(p, { force: true }); } catch { let gone = false; try { fs.lstatSync(p); } catch (e) { gone = !!e && e.code === 'ENOENT'; } if (!gone) failed++; }
+        try { fs.rmSync(p, { force: true }); } catch { let gone = false; try { fs.lstatSync(p); } catch (e) { gone = !!e && e.code === 'ENOENT'; } if (!gone) { failed++; unrestored.push({ path: p, code: 'a created file that could not be removed' }); } }
       }
     }
     // Only clear the WAL when the recovery was CLEAN. A partial/refused replay keeps
@@ -2811,7 +2848,7 @@ function recoverDanglingHeld(projectRoot, opts, held) {
       try { writeDurable(journalPath, JSON.stringify(journal, null, 2)); } catch (e) { unrecorded = `the kept journal could not be rewritten (${(e && e.code) || (e && e.message)}): it still allows the next replay to write over what the interrupted run wrote`; }
       // ORDER 1253, F-1252-3: the lines the record holds that no live file answers for AFTER this replay's own restores, named as the refusal names them.
       const partialNamed = namedLines(journal.snapshotOnly, recordedLinesInNoLiveFile(journal.carriedRecord, [...judged.keys()].map((p) => ({ path: p, snapText: judgedSnap.has(p) ? judgedSnap.get(p) : '' }))));
-      const partial = { recovered: 'partial', restored, restoreFailures: failed, refusedOutOfRoot: refused, refusedPinned, refusedGit, error: `recovery incomplete — ${failed} restore or removal failure(s), ${refused} target(s) refused as out-of-root or as a create whose copy could not be binned, ${refusedPinned} refused as pinned, ${refusedGit} refused as inside a .git directory; journal + snapshot kept at ${snapDir}${snapshotOnlyNote(partialNamed)}${recordCutNote(journal.carriedRecordCuts)}` };
+      const partial = { recovered: 'partial', restored, restoreFailures: failed, unrestored, refusedOutOfRoot: refused, refusedPinned, refusedGit, error: `recovery incomplete — ${failed} restore or removal failure(s)${unrestoredNote(unrestored)}, ${refused} target(s) refused as out-of-root or as a create whose copy could not be binned, ${refusedPinned} refused as pinned, ${refusedGit} refused as inside a .git directory; journal + snapshot kept at ${snapDir}${snapshotOnlyNote(partialNamed)}${recordCutNote(journal.carriedRecordCuts)}` };
       return unrecorded ? { ...partial, unrecorded, error: withSentence(partial.error, unrecorded) } : partial;
     }
     fs.rmSync(journalPath, { force: true });

@@ -1781,3 +1781,45 @@ test('snapshotCopy refuses a copy name that differs from the on-disk entry only 
   catch (e) { t.skip(`the other spelling does not name the created entry on this volume (${e.code ?? e.message}): a case-sensitive directory`); return; }
   assert.strictEqual(snapshotCopyRow(snap, 'F0', 1 << 20).missing, 'a link');
 });
+
+// Order 1337, study row 5 (Y): the class-B repository top, read from the root (the config folder with my own .git), never reaches the
+// foreign folder above it: the foreign folder's CLAUDE.md is not among the entries.
+test('study row 5 (Y): the class-B top from a config folder root never reads the foreign folder above it', (t) => {
+  const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cb-row5-')));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const home = path.join(base, 'home'); fs.mkdirSync(home);
+  const T = path.join(base, 'T'); fs.mkdirSync(path.join(T, '.git'), { recursive: true });
+  fs.writeFileSync(path.join(T, 'CLAUDE.md'), 'foreign instruction\n', 'utf8');
+  const CFG = path.join(T, 'claude-config'); fs.mkdirSync(path.join(CFG, '.git'), { recursive: true });
+  const prev = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = CFG;
+  try {
+    const d = discoverClassB({ projectRoot: CFG, home, platform: 'claude-code' });
+    const needle = JSON.stringify(path.join(T, 'CLAUDE.md')).slice(1, -1);
+    assert.ok(!JSON.stringify([d.entries, d.inherited]).includes(needle), 'the foreign folder\'s CLAUDE.md is not read: the top is the root (a skipped-path flag is not a read)');
+  } finally {
+    if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev;
+  }
+});
+
+
+test('a CLAUDE.md above a nested session root keeps the project rule when home is the top folder of a disk: a file of the config folder it imports is not read', () => {
+  const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cb-toph-')));
+  const cfg = path.join(base, 'cfg'); const sub = path.join(base, 'repo', 'sub');
+  const prev = process.env.CLAUDE_CONFIG_DIR; const uid = Object.getOwnPropertyDescriptor(process, 'getuid');
+  try {
+    fs.mkdirSync(cfg); fs.mkdirSync(sub, { recursive: true }); fs.mkdirSync(path.join(base, 'repo', '.git'));
+    fs.writeFileSync(path.join(cfg, 'own.md'), 'own\n', 'utf8');
+    fs.writeFileSync(path.join(base, 'repo', 'CLAUDE.md'), '@../cfg/own.md\n', 'utf8');
+    process.env.CLAUDE_CONFIG_DIR = cfg;
+    const other = fs.lstatSync(base).uid + 1; // the .git above is another account's, on every system
+    Object.defineProperty(process, 'getuid', { value: () => other, configurable: true });
+    const d = discoverClassB({ projectRoot: sub, home: path.parse(base).root, platform: 'claude-code' });
+    const read = [...d.entries, ...(d.inherited ?? [])].filter((e) => e.path === path.join(cfg, 'own.md') && e.scope !== 'outside');
+    assert.deepStrictEqual(read, []);
+  } finally {
+    if (uid) Object.defineProperty(process, 'getuid', uid); else delete process.getuid;
+    if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev;
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
