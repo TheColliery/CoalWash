@@ -46,6 +46,9 @@ import path from 'node:path';
 import os from 'node:os';
 import { claudeBaseDir, canonicalOrNull, pathExists, isCanonicalShape, repoEntryKind, repoReadOutcome, readRepoBytesBounded, volumeCaseFolds, MAX_DOC_BYTES } from './config-load.mjs';
 import { escapesRoot } from './repo-fs.mjs';
+import { createRequire } from 'node:module';
+// The project root walk shared with config-load.mjs (scripts/lib/project-root.cjs): the repository top below asks it.
+const { findMarkedRoot } = createRequire(import.meta.url)('./project-root.cjs');
 
 const IMPORT_DEPTH_MAX = 5; // CC @import recursion cap (docs: max 5 hops)
 // CWK-162 (AI Deep Scan A3): the closure had a DEPTH cap and no visited set, so one CLAUDE.md of 8 self-imports was read
@@ -628,18 +631,14 @@ export function discoverClassB({ projectRoot = process.cwd(), home = os.homedir(
   const basePhys = homePhys ? physicalOrNull(claudeBaseDir(home)) : null;
   // RE-INSPECT 102 R102-1: ancestor governance begins strictly ABOVE the project's repository top, the nearest folder
   // at or above the project root (up to HOME or the filesystem root) holding a `.git` entry, file or folder, read by
-  // lstat and never followed. A clone cannot commit a `.git` entry, so it cannot move its own top. A CLAUDE.md between
+  // lstat and never followed. Outside home that `.git` must also be the runner's own (see the walk below). A clone cannot commit a `.git` entry, so it cannot move its own top. A CLAUDE.md between
   // the room and that top is the clone's own (`ownFiles`): it stays in the inherited tier and keeps the room rule, so a
   // nested session root no longer turns the clone's top CLAUDE.md into an ancestor. With no `.git` found the walk
   // starts above the room as before: a named residual (a tree with no git history, a session in a nested folder).
   const hasGitEntry = (dir) => { try { fs.lstatSync(path.join(dir, '.git')); return true; } catch { return false; } };
-  let topPhys = null;
-  if (projPhys) {
-    for (let dir = projPhys; ; dir = path.dirname(dir)) {
-      if (hasGitEntry(dir)) { topPhys = dir; break; }
-      if (dir === homePhys || path.dirname(dir) === dir) break;
-    }
-  }
+  // Outside home only a .git the runner owns marks the top (findMarkedRoot): a foreign .git above a project outside home is not the
+  // project's top, so the folders between do not count as the project's own. Inside home the walk stops at home, as before.
+  let topPhys = projPhys ? findMarkedRoot(projPhys, homePhys ?? home, hasGitEntry) : null;
   const ownFiles = new Set();
   if (projPhys && topPhys && topPhys !== projPhys) {
     for (let dir = path.dirname(projPhys); ; dir = path.dirname(dir)) {
@@ -651,7 +650,7 @@ export function discoverClassB({ projectRoot = process.cwd(), home = os.homedir(
   const anchorPhys = topPhys || projPhys;
   const ancestorFiles = new Set();
   const ancestorDirs = [];
-  if (projPhys && homePhys && anchorPhys !== homePhys && containedIn(anchorPhys, [homePhys])) {
+  if (projPhys && homePhys && path.dirname(homePhys) !== homePhys && anchorPhys !== homePhys && containedIn(anchorPhys, [homePhys])) {
     for (let dir = path.dirname(anchorPhys); ; dir = path.dirname(dir)) {
       const cl = physicalOrNull(path.join(dir, 'CLAUDE.md'));
       if (cl && path.dirname(cl) === dir) {

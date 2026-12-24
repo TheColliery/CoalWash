@@ -1067,7 +1067,8 @@ test('E1: the value comes from a cloned repo, so the line is ONE line and bounde
 // writeguard commands find the project root only with --platform antigravity (the directive's restore command acts on AG's files).
 test('D7 writeguard-list and writeguard-restore take --platform antigravity, and find the AG root from a subfolder', () => {
   const { home } = sandbox();
-  const proj = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-agproj-'))); // bare: the sandbox() project has CLAUDE.md and .coalwash.json
+  const proj = path.join(home, 'agproj'); // inside home: outside home only a .git the runner owns decides the AG root (findProjectRoot)
+  fs.mkdirSync(proj);
   fs.mkdirSync(path.join(proj, '.git')); // an AG project is a repository: the root is the repository root (29g fire 417)
   try {
     const sub = path.join(proj, 'sub');
@@ -1148,7 +1149,8 @@ test('(h) RE-TIER and ULTRA commands refuse --platform antigravity by name', () 
 // subfolder walk that stops at a Claude Code marker. Without the flag the CC walk is unchanged.
 test('(e) config-status --platform antigravity reports the repository-root config from a subfolder with a CC marker', () => {
   const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-e-home-')));
-  const repo = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-e-repo-')));
+  const repo = path.join(home, 'repo'); // inside home: outside home only a .git the runner owns decides the AG root (findProjectRoot)
+  fs.mkdirSync(repo);
   try {
     fs.mkdirSync(path.join(repo, '.git'));
     fs.mkdirSync(path.join(repo, '.claude', 'coal'), { recursive: true });

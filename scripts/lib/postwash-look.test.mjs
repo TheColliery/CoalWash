@@ -150,9 +150,10 @@ test('control (c): a torn run recovered by recoverDangling records nothing', () 
   const c = makeCase('control-c');
   armAndConsume(c);
   const before = stateOf(c);
-  __testHooks.onFence = (where) => { if (where === 'the commit record') throw new Error('torn: injected crash before the commit record'); };
+  let dead = false; // from the commit record on, every fence throws: nothing more is written, the rollback included
+  __testHooks.onFence = (where) => { dead ||= where === 'the commit record'; if (dead) throw new Error('torn: injected crash before the commit record'); };
   try { applyPlan(plan(c, [dedupAction(c)]), opts(c)); } catch { /* the torn run ends here */ } finally { __testHooks.onFence = null; }
-  recoverDangling(c.proj, { home: c.home, now: Date.now() });
+  assert.strictEqual(recoverDangling(c.proj, { home: c.home, now: Date.now() }).recovered, 'rolled-back', 'the fixture: the run was torn, and the recovery put it back');
   assert.strictEqual(fs.readFileSync(c.mem, 'utf8'), MEM_ORIG, 'recovery returns the store to its pre-run bytes');
   assert.deepStrictEqual(stateOf(c), before, 'a torn run writes no post-wash reading');
   assert.strictEqual(runHook(c, 'Stop').out, '', 'and the next look stays silent');

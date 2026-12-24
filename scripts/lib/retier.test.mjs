@@ -1493,6 +1493,59 @@ test('fire 119: when the transaction under RE-TIER is robbed after its deletes, 
   } finally { clean(home, proj); }
 });
 
+test('when the transaction under RE-TIER cannot tell whether it is done, RE-TIER keeps the archive copies (a deleted topic is never left without its copy)', () => {
+  const { home, proj } = sandbox();
+  const real = fs.renameSync;
+  const journal = path.join(txDirFor(proj), 'journal.json');
+  try {
+    const dir = seedMainStore(home, proj);
+    let hits = 0;
+    fs.renameSync = (from, to) => {
+      const last = to === journal && fs.readFileSync(from, 'utf8').includes('"status": "committed"');
+      real.call(fs, from, to);
+      if (last) { hits++; fs.writeFileSync(journal, 'no record'); throw Object.assign(new Error('simulated'), { code: 'EIO' }); }
+    };
+    const res = runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home), now: Date.now() });
+    assert.strictEqual(hits, 1, 'the fixture: the last record was reached');
+    assert.strictEqual(res.ok, false, runRetierReport(res));
+    assert.strictEqual(res.unsettled, true, runRetierReport(res));
+    assert.ok(res.error.includes('RE-TIER kept its 1 archive copy(ies)'), res.error);
+    assert.strictEqual(fs.existsSync(path.join(dir, 'zeta-old.md')), false, 'the delete had landed');
+    const gz = gzOf(home);
+    assert.strictEqual(gz.length, 1, 'its archive copy stays');
+    assert.ok(zlib.gunzipSync(fs.readFileSync(gz[0])).toString('utf8').startsWith('ZETA-ORIGINAL-BYTES'), 'and holds the deleted topic');
+  } finally { fs.renameSync = real; clean(home, proj); }
+});
+
+test('a topic that RE-TIER deleted and that does not stand in the store again keeps its archive copy, and the answer says where', () => {
+  const { home, proj } = sandbox();
+  const real = fs.renameSync;
+  const tx = txDirFor(proj);
+  const journal = path.join(tx, 'journal.json');
+  try {
+    const dir = seedMainStore(home, proj);
+    let hits = 0;
+    fs.renameSync = (from, to) => {
+      if (to === journal && fs.readFileSync(from, 'utf8').includes('"status": "committed"')) {
+        hits++;
+        const snap = path.join(tx, fs.readdirSync(tx).find((n) => n.startsWith('snap-')));
+        const row = JSON.parse(fs.readFileSync(path.join(snap, 'manifest.json'), 'utf8')).find((m) => m.original.endsWith('zeta-old.md'));
+        fs.rmSync(path.join(snap, row.snap)); // the topic's snapshot copy is gone, so the rollback cannot put it back
+        throw Object.assign(new Error('simulated'), { code: 'EIO' });
+      }
+      return real.call(fs, from, to);
+    };
+    const res = runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home), now: Date.now() });
+    assert.strictEqual(hits, 1, 'the fixture: the last record was reached');
+    assert.strictEqual(res.rolledBack, 'partial', runRetierReport(res));
+    assert.strictEqual(fs.existsSync(path.join(dir, 'zeta-old.md')), false, 'the topic is not back');
+    const gz = gzOf(home);
+    assert.strictEqual(gz.length, 1, 'its archive copy stays');
+    assert.ok(zlib.gunzipSync(fs.readFileSync(gz[0])).toString('utf8').startsWith('ZETA-ORIGINAL-BYTES'), 'and holds the deleted topic');
+    assert.ok(res.error.includes('kept the archive copy of 1 topic(s) that do not stand in the store: ') && res.error.includes(gz[0]), res.error);
+  } finally { fs.renameSync = real; clean(home, proj); }
+});
+
 test('fire 119: a RE-TIER run robbed of its global lock during the transaction stops before the dig-index rows (the topic stays restorable from the archive)', () => {
   const { home, proj } = sandbox();
   try {
@@ -2496,4 +2549,52 @@ test('ORDER 1218 N1 RE-TIER after the commit, the overflow file already exists: 
     const lost = indexLinesIn(before).filter((l) => !live.includes(l));
     assert.deepStrictEqual(lost, [], `every demoted index line is in a live file (lost: ${lost.join(', ')})`);
   } finally { applyHooks.onFence = null; fs.openSync = realOpen; clean(home, proj); }
+});
+
+// simulated: a write that does not finish (the stand-in of apply.test.mjs, copied). Its tests assert it was called.
+function simulatedFailingWrite({ match, failAfter, failingOpens, skipOpens = 0 }) {
+  const realOpen = fs.openSync;
+  const realWrite = fs.writeSync;
+  const state = { calls: 0, opened: 0, matched: 0, failing: new Map() };
+  const realClose = fs.closeSync;
+  fs.openSync = function simulatedOpen(p, ...rest) {
+    const fd = realOpen.call(fs, p, ...rest);
+    if (match(String(p)) && state.matched++ >= skipOpens && state.opened < failingOpens) { state.opened++; state.failing.set(fd, { landed: 0 }); }
+    return fd;
+  };
+  // a closed descriptor number is reused by the next open: forget its stand-in on close, or the next file inherits it
+  fs.closeSync = function simulatedClose(fd) { state.failing.delete(fd); return realClose.call(fs, fd); };
+  fs.writeSync = function simulatedWrite(fd, data, ...rest) {
+    const st = state.failing.get(fd);
+    if (!st) return realWrite.call(fs, fd, data, ...rest);
+    state.calls++;
+    const buf = typeof data === 'string'
+      ? Buffer.from(data, typeof rest[1] === 'string' ? rest[1] : 'utf8')
+      : Buffer.from(data.buffer, data.byteOffset + (rest[0] || 0), rest[1] ?? (data.length - (rest[0] || 0)));
+    if (st.landed >= failAfter) { const e = new Error('simulated: the write fails'); e.code = 'ENOSPC'; throw e; }
+    const n = Math.min(failAfter - st.landed, buf.length);
+    realWrite.call(fs, fd, buf, 0, n);
+    st.landed += n;
+    return n;
+  };
+  return { state, restore() { fs.openSync = realOpen; fs.writeSync = realWrite; fs.closeSync = realClose; } };
+}
+
+test('RE-TIER rollback after its commit: a copy it cannot put back is counted as failed, and the file stays as it was', () => {
+  const proj = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'rt-rollback-')));
+  const stand = simulatedFailingWrite({ match: (p) => /mem\.md\.[0-9a-f]+\.coalwash-tmp$/.test(p), failAfter: 5, failingOpens: 1 });
+  try {
+    const store = path.join(proj, 'memory');
+    fs.mkdirSync(store);
+    const target = path.join(store, 'mem.md');
+    fs.writeFileSync(target, 'the current text');
+    const snapDir = path.join(proj, 'snap');
+    fs.mkdirSync(snapDir);
+    fs.writeFileSync(path.join(snapDir, 's1'), 'the original text, whole');
+    fs.writeFileSync(path.join(snapDir, 'manifest.json'), JSON.stringify([{ snap: 's1', original: target }]));
+    const failed = rollbackFromSnapshot(snapDir, [], [proj], null, [], null);
+    assert.ok(stand.state.calls >= 1, 'the simulated stop was called');
+    assert.ok(failed >= 1, `a copy that could not be put back is counted as failed: ${failed}`);
+    assert.strictEqual(fs.readFileSync(target, 'utf8'), 'the current text', 'the file is as it was');
+  } finally { stand.restore(); fs.rmSync(proj, { recursive: true, force: true }); }
 });

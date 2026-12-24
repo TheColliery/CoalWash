@@ -1980,3 +1980,52 @@ test('F1 later run: the next estate-run retries a stuck cold original, deletes i
   const log = fs.readFileSync(deathLog, 'utf8');
   assert.ok(log.includes('destroyed-cold sess-stuck'), 'the destroyed record is written by the run that destroyed it');
 });
+
+// simulated: a write that does not finish (the stand-in of apply.test.mjs, copied). Its tests assert it was called.
+function simulatedFailingWrite({ match, failAfter, failingOpens, skipOpens = 0 }) {
+  const realOpen = fs.openSync;
+  const realWrite = fs.writeSync;
+  const state = { calls: 0, opened: 0, matched: 0, failing: new Map() };
+  const realClose = fs.closeSync;
+  fs.openSync = function simulatedOpen(p, ...rest) {
+    const fd = realOpen.call(fs, p, ...rest);
+    if (match(String(p)) && state.matched++ >= skipOpens && state.opened < failingOpens) { state.opened++; state.failing.set(fd, { landed: 0 }); }
+    return fd;
+  };
+  // a closed descriptor number is reused by the next open: forget its stand-in on close, or the next file inherits it
+  fs.closeSync = function simulatedClose(fd) { state.failing.delete(fd); return realClose.call(fs, fd); };
+  fs.writeSync = function simulatedWrite(fd, data, ...rest) {
+    const st = state.failing.get(fd);
+    if (!st) return realWrite.call(fs, fd, data, ...rest);
+    state.calls++;
+    const buf = typeof data === 'string'
+      ? Buffer.from(data, typeof rest[1] === 'string' ? rest[1] : 'utf8')
+      : Buffer.from(data.buffer, data.byteOffset + (rest[0] || 0), rest[1] ?? (data.length - (rest[0] || 0)));
+    if (st.landed >= failAfter) { const e = new Error('simulated: the write fails'); e.code = 'ENOSPC'; throw e; }
+    const n = Math.min(failAfter - st.landed, buf.length);
+    realWrite.call(fs, fd, buf, 0, n);
+    st.landed += n;
+    return n;
+  };
+  return { state, restore() { fs.openSync = realOpen; fs.writeSync = realWrite; fs.closeSync = realClose; } };
+}
+
+test('estate-restore: a file it cannot write whole is refused with the reason, nothing stands at the target, and a later restore writes it whole', () => {
+  const { home, proj } = sandbox();
+  const stand = simulatedFailingWrite({ match: (p) => /sess-warm\.jsonl\.[0-9a-f]+\.coalwash-tmp$/.test(p), failAfter: 10, failingOpens: 1 });
+  try {
+    const files = seedSession(home, proj, 'sess-warm', 30);
+    const orig = fs.readFileSync(files.jsonl);
+    const res = runEstate({ projectRoot: proj, home, estate: estateCfg() });
+    const to = path.join(home, 'restore-target');
+    const r = restoreSession('sess-warm', { archiveDir: res.archiveDir, to });
+    assert.ok(stand.state.calls >= 1, 'the simulated stop was called');
+    assert.strictEqual(r.ok, false, JSON.stringify(r));
+    assert.match(String(r.error), /restore failed on sess-warm\.jsonl/, 'the refusal names the file');
+    assert.strictEqual(fs.existsSync(path.join(to, 'sess-warm.jsonl')), false, 'nothing stands at the target');
+    stand.restore();
+    const r2 = restoreSession('sess-warm', { archiveDir: res.archiveDir, to: path.join(home, 'restore-target-2') });
+    assert.strictEqual(r2.ok, true, JSON.stringify(r2));
+    assert.ok(fs.readFileSync(path.join(r2.dir, 'sess-warm.jsonl')).equals(orig), 'a later restore is byte-exact');
+  } finally { stand.restore(); clean(home, proj); }
+});

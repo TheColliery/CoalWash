@@ -2,6 +2,30 @@
 
 All notable changes to CoalWash are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/) (the version lives in `.claude-plugin/plugin.json`).
 
+## [1.23.3] - 2026-12-24
+
+Project folder rule outside home; a failed write is undone or named; a notice on Node 26
+
+### Changed
+
+- In Claude Code, at the start of a session outside your home folder, when an earlier version took a folder marked by a `.git`, a `CLAUDE.md` or a CoalWash config and that folder is no longer the project, CoalWash prints one line naming both folders and what to do. With `coalwashMode` set to `off` it prints nothing, except beside a line that says a config could not be used. Hidden direction and zero-width characters in a folder name are printed as spaces.
+- Node.js: on Node 26.0.0 to 26.15.0, and on a 27 alpha lower than 27.0.0-alpha.0.4.0, CoalWash prints one line at session start naming Node's fix for CVE-2026-143945 and the versions to move to; nothing else changes. With `coalwashMode` set to `off` it prints nothing, except beside a line that says a config could not be used. Bun and Deno get no such notice.
+
+### Fixed
+
+- A file that CoalWash could not write whole is never reported as written. The run stops and puts back the files it wrote. A run that lost its lock, or that cannot tell from its own journal whether it finished, undoes nothing more; if it had written anything, it names the snapshot that holds the originals. A file that cannot be put back is named, and the journal and the snapshot are kept; new washes are refused while they stand. The next `/coalwash` run or `cli.mjs gauge` tries again, and refuses if any of the files was changed meanwhile (`cli.mjs gauge --json` names each one). RE-TIER's rollback after its own commit only counts such a file (SECURITY.md, Known limits). `estate-restore` reports such a file as failed and stops; files it had already restored stay. When a RE-TIER run is undone, it removes an archive copy only while its topic stands in the memory folder, and names each copy it keeps. 1.23.2 and every earlier version are affected. A session, or a memory topic that RE-TIER had archived, that `estate-restore` gave back on one of these versions may not be whole. Run `estate-restore` for it again without naming a folder: it writes a copy from the session archive into a new folder. Compare that copy, and any other copy the command lists, with the one you have before you replace anything. A person whose wash or RE-TIER run was interrupted or stopped with an error looks in the `snap-` folders in `.claude/coalwash/` of that project, also where the recovery after it said the run was rolled back. Compare each file with its copy in every one of these folders, the newest first: the copies are named `f0`, `f1` and so on, and `manifest.json` beside them says which file each one is. Later washes keep only the newest three of these folders, so copy out what you need before the next wash.
+- A damaged record of an interrupted run is no longer taken for a run that changed nothing. The `/coalwash` preflight and `cli.mjs gauge` refuse it (`--json` gives the message): nothing is restored or removed, and new washes are refused while the journal stands. To recover by hand, compare each file with its copy: `manifest.json` in the snapshot folder names each copy. When the files are right, remove the journal.
+
+### Security
+
+- Outside your home folder, a folder above the one the session started in is no longer the project folder unless its `.git` is yours. Its settings, state, snapshots, bins and write-guard copies are no longer used for that session.
+  - On macOS and Linux, a `.git` above the start folder counts when you own both the folder and the `.git`. On Windows no owner can be read, so only a `.git` in the folder the session started in counts.
+  - To keep using a repository's settings, start the session in the repository's top folder, the one with the `.git`. Or put the config at `.claude/coal/coalwash.json` in the project folder the session now uses, which the start-of-session line, where one is printed, names.
+  - A config file, or a `CLAUDE.md`, no longer marks a project outside your home folder.
+  - If your home folder is the top folder of a disk (`/`, a drive root such as `C:\`, or the top of a network share), it counts as no home folder: every folder is then outside it.
+  - Outside your home folder, a Claude configuration folder that is itself a git repository of yours is now its own project folder, also for a session started below it on macOS and Linux. 1.23.2 did not count that folder's own `.git`: it took the nearest other marked folder, at or above the one the session started in, such as an outer repository of yours, or, with none, the folder the session started in. A session started in that configuration folder reads and keeps its own settings and state there; a wash there is refused, as before.
+  - What CoalWash kept at the old folder stays where it is: snapshots, bins, write-guard copies, the files you chose to keep, its saved measurements, and an unfinished run's journal. Nothing is moved or deleted. Start a session at that folder to reach them; if it has no `.git` of its own, run `git init` in it first. A run from another folder does not honour those keeps and is not held back by an unfinished run there; an unfinished run is settled only from the folder it started in.
+
 ## [1.23.2] - 2026-12-17
 
 A link or a hard link at a snapshot copy's name is now treated as a missing copy

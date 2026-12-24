@@ -1022,7 +1022,13 @@ export function runRetier({
   const lock = acquireLock(globalLockPath(home), { sessionId: sessionId || String(process.pid), now });
   if (!lock.acquired) return { ok: false, deferred: true, error: lock.reason };
   const gzWritten = [];
-  const rmGz = () => { for (const g of gzWritten) { try { fs.rmSync(g, { force: true }); } catch {} } };
+  const topicOf = new Map(); // archive copy -> the topic it was made from
+  // A copy goes only while its topic stands in the store: a topic that is not there may have no other copy. Returns the sentence that names what stayed.
+  const rmGz = () => {
+    const stayed = [];
+    for (const g of gzWritten) { if (!fs.existsSync(topicOf.get(g))) { stayed.push(g); continue; } try { fs.rmSync(g, { force: true }); } catch {} }
+    return stayed.length ? ` RE-TIER kept the archive copy of ${stayed.length} topic(s) that do not stand in the store: ${stayed.join(', ')}.` : '';
+  };
   // THE FENCE (fire 119, 18a): this run's global lock can be taken over once it is LOCK_STALE_MS old. Before each write the
   // run re-reads it, and a robbed run stops with no clean-up and no rollback (either could undo or overwrite what the new
   // holder wrote since). The archive copies it already wrote stay, so a topic it deleted is never left without its copy.
@@ -1133,6 +1139,7 @@ export function runRetier({
           fs.mkdirSync(path.dirname(dest), { recursive: true });
           writeDurable(dest, gz); // a temp then a rename, so a link at dest is replaced and its target untouched; 0600 by default
           // 29n F472-2: the archive holds a copy of memory content, owner-only
+          topicOf.set(dest, t.path);
           gzWritten.push(dest);
           const back = zlib.gunzipSync(fs.readFileSync(dest), { maxOutputLength: buf.length + 1 }); // bounded by the topic's own length
           if (!back.equals(buf)) throw new Error('verify mismatch');
@@ -1199,11 +1206,11 @@ export function runRetier({
     // 29fd fire 696 (F695-1): read BEFORE the commit records its reading, so a rollback below can put these back.
     const washSnap = postWashSnapshot(home, projectRoot);
     const r = applyPlan({ projectRoot, roots, actions, sessionId, origin: 'wizard-cut', approvedDrops }, { home, now, projectRoot });
-    // A robbed transaction may already have deleted topics, so their archive copies stay (removing them would leave no copy).
+    // A robbed or unsettled transaction may already have deleted topics, so their archive copies stay (removing them would leave no copy).
     if (!r.ok) {
-      if (r.robbed) return { ...r, env, kept, error: `${r.error} RE-TIER kept its ${gzWritten.length} archive copy(ies) in ${archiveDir}.` };
-      rmGz();
-      return { ...r, env, kept };
+      if (r.robbed || r.unsettled) return { ...r, env, kept, error: `${r.error} RE-TIER kept its ${gzWritten.length} archive copy(ies) in ${archiveDir}.` };
+      const stayed = rmGz();
+      return { ...r, env, kept, ...(stayed ? { error: `${r.error}${stayed}` } : {}) };
     }
     const afterCommit = (what) => `the transaction had committed and ${what}; the snapshot ${r.snapshotDir} holds every original and the ${gzWritten.length} archive copy(ies) stay in ${archiveDir} (no rollback ran: compare the store against the snapshot by hand)`;
 
@@ -1238,12 +1245,12 @@ export function runRetier({
       const leftFiles = [];
       const failed = rollbackFromSnapshot(r.snapshotDir, createdPaths, roots, postsOfActions(actions), leftFiles, postTextsOfActions(actions)); // ORDER 1192: the files left as they are
       restorePostWashSnapshot(home, projectRoot, washSnap); // 29fd 696: a rolled-back run records nothing
-      rmGz();
+      const stayed = rmGz();
       return {
         ok: false,
         rolledBack: failed === 0 ? true : 'partial',
         ...(leftFiles.length ? { leftFiles } : {}),
-        error: `top-anchor survival probe THREW (${e.message}) — run rolled back${failed ? ` (${failed} restore or removal failure(s) — check snapshot ${r.snapshotDir})` : ''}`,
+        error: `top-anchor survival probe THREW (${e.message}) — run rolled back${failed ? ` (${failed} restore or removal failure(s) — check snapshot ${r.snapshotDir})` : ''}${stayed}`,
         // grad7 ruling Root D: applyPlan's own per-file refusals (e.g. a
         // bin-stash failure) describe what happened during the now-rolled-
         // back apply — real diagnostic context, not something the rollback
@@ -1260,13 +1267,13 @@ export function runRetier({
       const leftFiles = [];
       const failed = rollbackFromSnapshot(r.snapshotDir, createdPaths, roots, postsOfActions(actions), leftFiles, postTextsOfActions(actions)); // ORDER 1192: the files left as they are
       restorePostWashSnapshot(home, projectRoot, washSnap); // 29fd 696: a rolled-back run records nothing
-      rmGz();
+      const stayed = rmGz();
       return {
         ok: false,
         rolledBack: failed === 0 ? true : 'partial',
         anchorMisses: misses,
         ...(leftFiles.length ? { leftFiles } : {}),
-        error: `top-anchor survival probe FAILED (${misses.length} of ${anchors.length} anchors unresolved) — run rolled back${failed ? ` (${failed} restore or removal failure(s) — check snapshot ${r.snapshotDir})` : ''}`,
+        error: `top-anchor survival probe FAILED (${misses.length} of ${anchors.length} anchors unresolved) — run rolled back${failed ? ` (${failed} restore or removal failure(s) — check snapshot ${r.snapshotDir})` : ''}${stayed}`,
         flagged: r.flagged || [], // grad7 ruling Root D — see the sibling throw-path return above
       };
     }
