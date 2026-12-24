@@ -4187,9 +4187,9 @@ test('R14 D3: where git cannot be run the behaviour is unchanged (the named resi
 //      present it now reads as TRACKED. No git on PATH, or no repository at all, stays the named cannot-tell residual.
 // ---------------------------------------------------------------------------
 function volumeFoldsCase(dir) { // the capability, probed on the volume the fixture lives on -- never the platform's name
-  const probe = path.join(dir, 'CwCaseProbe');
-  fs.writeFileSync(probe, '');
-  try { return fs.existsSync(path.join(dir, 'cwcaseprobe')); } finally { fs.rmSync(probe, { force: true }); }
+  const own = fs.mkdtempSync(path.join(dir, 'cwa-fold-'));
+  fs.writeFileSync(path.join(own, 'CwCaseProbe'), '');
+  try { return fs.existsSync(path.join(own, 'cwcaseprobe')); } finally { clean(own); }
 }
 
 test('R14 D3 bounce 2 (HIGH): a journal and snapshot that git tracks under a CASE-VARIANT spelling are refused -- the match is by what the filesystem resolves, not by the spelling the query was given', (t) => {
@@ -7649,7 +7649,7 @@ for (const row of Object.keys(TRACKED_ROWS)) {
 for (const row of ['F', 'G', 'H', 'I', 'J']) {
   test(`recovery and keeps: the user's own untracked files work as before, row ${row}`, (t) => {
     if (!HAS_GIT) return t.skip('git is not available on this host');
-    const { proj, store } = sandbox();
+    const { proj } = sandbox();
     const clones = [];
     try {
       let folder;
@@ -7777,7 +7777,7 @@ test("recovery and keeps: the user's own untracked files work as before, row L",
   const NAME = 'NoDefaultCurrentDirectoryInExePath';
   const hadName = Object.prototype.hasOwnProperty.call(process.env, NAME);
   const savedValue = process.env[NAME];
-  const { proj, store } = sandbox();
+  const { proj } = sandbox();
   try {
     gitFx(proj, ['init', '-q']);
     write(path.join(proj, 'README.md'), 'x\n'); gitFx(proj, ['add', '--', 'README.md']); gitFx(proj, ['commit', '-q', '-m', 'fixture']);
