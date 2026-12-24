@@ -2,6 +2,21 @@
 
 All notable changes to CoalWash are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/) (the version lives in `.claude-plugin/plugin.json`).
 
+## [1.23.4] - 2026-12-25
+
+A security fix: update now, on every system
+
+### Security
+
+- This release addresses two security faults. One of them is not fully resolved; a further update will follow. Update now, on every system. We know of no use of either.
+
+### Changed
+
+- CoalWash refuses a wash or a keep in more cases than before. Where git is on your path, it writes nothing when your project's git repository, or one above it, tracks files in CoalWash's own folder, and the message names that repository. Without git it asks nothing and goes on; the known limits are in `SECURITY.md`.
+- With git, it also refuses when it cannot get a whole answer from such a repository, and the message names it too. That includes a repository that git cannot read or that answers with an error; a list of files that is larger than 256 MiB, takes longer than 5 seconds, or holds a name that cannot be read as text; more than 20,000 folder names to compare; and more than 20,000 tracked files in CoalWash's folder.
+- In some of these cases the recovery of an interrupted run stops too, and leaves everything as it stands.
+- In a very large repository the check takes longer: at the limit of 20,000 folder names it took up to 20 seconds on one machine.
+
 ## [1.23.3] - 2026-12-24
 
 Project folder rule outside home; a failed write is undone or named; a notice on Node 26
