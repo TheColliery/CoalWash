@@ -180,3 +180,11 @@ export function buildReceipt(r) {
   if (r.pendingUserKeeps > 0) lines.push(`${r.pendingUserKeeps} keep(s) await YOUR decision — the reason named you, not the agent (see .claude/coalwash/keeps.json)`);
   return lines.join('\n');
 }
+// How a path is shown in a message: control characters, and the characters listed below, by their code; every other
+// character as it is.
+const SHOWN_BY_CODE = /[$`"'%!\u2018-\u201e]/u;
+export function escapeShownPath(text) {
+  let out = '';
+  for (const ch of String(text)) out += isRawControl(ch) || SHOWN_BY_CODE.test(ch) ? escapeText(ch.codePointAt(0)) : ch;
+  return out;
+}

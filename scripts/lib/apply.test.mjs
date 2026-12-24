@@ -7729,9 +7729,9 @@ test('recovery and keeps: every repository above the folder is asked, row K', (t
     assert.ok(r.refusedTracked >= 1, `the outer repository is asked: ${JSON.stringify(r)}`);
     assert.strictEqual(r.recovered, 'none', JSON.stringify(r));
     const keep = applyLib.trackedInOwnFolder(path.join(inner, '.claude', 'coalwash'));
-    assert.match(keep || '', /git -C "[^"]+" ls-files/, `the keep hint names the repository: ${keep}`);
-    assert.ok((keep || '').includes(`git -C "${fs.realpathSync.native(proj)}" ls-files`), `the keep message names the outer repository: ${keep}`);
-    assert.ok((keep || '').includes('look for the ones in inner/.claude/coalwash)'), `the hint names the folder from the outer repository: ${keep}`);
+    assert.ok(!/\bgit\s+(-|ls-files\s)/.test(keep || ''), `the keep hint is words and paths only:${keep}`);
+    assert.ok((keep || '').includes(`in the repository at ${fs.realpathSync.native(proj)}, look for the files it tracks under `), `the keep message names the outer repository: ${keep}`);
+    assert.ok((keep || '').includes('it tracks under inner/.claude/coalwash)'), `the hint names the folder from the outer repository: ${keep}`);
     assert.strictEqual(fs.readFileSync(victim, 'utf8'), D3_WASHED);
     const k = rowKeep(inner, victim);
     assert.strictEqual(k.ok, false, JSON.stringify(k));
@@ -7891,6 +7891,53 @@ test("keeps: the refusal names a folder when CoalWash's own folder is a reposito
     gitFx(own, ['add', '--', 'keeps.json']); gitFx(own, ['commit', '-q', '-m', 'fixture']);
     const k = recordKeep(proj, { target: 'MEMORY.md:own', anchor: 'own memory', anchorFile: victim });
     assert.strictEqual(k.ok, false, JSON.stringify(k));
-    assert.ok(String(k.error).includes('look for the ones in .)'), `the hint names the folder as the top: ${k.error}`);
+    assert.ok(String(k.error).includes('it tracks under .)'), `the hint names the folder as the top: ${k.error}`);
+  } finally { clean(proj); }
+});
+test('a path in a refusal is shown as data', (t) => {
+  if (!HAS_GIT) return t.skip('git is not available on this host');
+  const ODD = "s $(q) `q` 'q' %q% !q";
+  const SHOWN = "s \\u0024(q) \\u0060q\\u0060 \\u0027q\\u0027 \\u0025q\\u0025 \\u0021q";
+  const { proj } = sandbox();
+  try {
+    const odd = path.join(proj, ODD);
+    fs.mkdirSync(odd);
+    gitFx(odd, ['init', '-q']);
+    write(path.join(odd, '.claude', 'coalwash', 'note.txt'), 'x\n');
+    gitFx(odd, ['add', '-f', '--', '.claude/coalwash/note.txt']);
+    gitFx(odd, ['commit', '-q', '-m', 'tracked']);
+    const victim = path.join(odd, 'MEMORY.md'); write(victim, D3_WASHED);
+    const shown = (msg) => {
+      assert.ok(String(msg).includes(SHOWN), `the escaped name is shown: ${msg}`);
+      assert.ok(!/[$`"]/.test(String(msg)), `the name is not shown raw:${msg}`);
+      assert.ok(!/\bgit\s+(-|ls-files\s)/.test(String(msg)), `the message is words and paths only:${msg}`);
+    };
+    const k = rowKeep(odd, victim);
+    assert.match(String(k.error), /git tracks 1 file\(s\)/, `the keep is refused for the tracked file: ${k.error}`);
+    shown(k.error);
+    const w = applyLib.trackedInOwnFolder(path.join(odd, '.claude', 'coalwash'));
+    assert.match(String(w), /git tracks 1 file\(s\)/, `the wash is refused for the tracked file: ${w}`);
+    shown(w);
+    const whole = path.join(proj, 'whole');
+    write(path.join(whole, ODD, '.claude', 'coalwash', 'note.txt'), 'x\n');
+    gitFx(whole, ['init', '-q']);
+    gitFx(whole, ['add', '-f', '--', '.']);
+    const inside = applyLib.trackedInOwnFolder(path.join(whole, ODD, '.claude', 'coalwash'));
+    assert.ok(String(inside).includes(`it tracks under ${SHOWN}/.claude/coalwash)`), `the folder in the repository is shown: ${inside}`);
+    shown(inside);
+    const unable = path.join(proj, `${ODD} unable`);
+    fs.mkdirSync(path.join(unable, 'inner'), { recursive: true });
+    fs.writeFileSync(path.join(unable, '.git'), 'gitdir: nowhere\n');
+    gitFx(path.join(unable, 'inner'), ['init', '-q']);
+    const folder = applyLib.trackedInOwnFolder(path.join(unable, 'inner', '.claude', 'coalwash'));
+    assert.match(String(folder), /cannot tell whether git tracks files/, `the folder check cannot tell: ${folder}`);
+    shown(folder);
+    const inner = path.join(unable, 'inner');
+    const tx = path.join(inner, '.claude', 'coalwash');
+    const victim2 = path.join(inner, 'MEMORY.md'); write(victim2, D3_WASHED);
+    recordFiles(inner, tx, victim2);
+    const r = recoverDangling(inner, { home: SANDBOX_HOME });
+    assert.match(String(r.error), /git could not say whether/, `the recovery cannot tell: ${r.error}`);
+    shown(r.error);
   } finally { clean(proj); }
 });
