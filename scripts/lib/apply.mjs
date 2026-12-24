@@ -2166,6 +2166,19 @@ export function applyPlan(plan, opts = {}) {
           fence(`the journal record of ${stepLabel}`);
           writeJournal(journal);
         }
+        fence('the commit record'); // the run's last step: until its record stands, the run is rolled back like any failed step
+        journal.status = 'committed';
+        try { writeJournal(journal); } catch (e) {
+          // the journal on disk decides, as it does for the recovery. This run's whole record stands there: the run is done. The one before
+          // it stands: rolled back below. Neither can be told: nothing is undone, and the answer names the snapshot.
+          const at = repoReadOutcome(journalPath, txDir, MAX_DOC_BYTES).buf;
+          if (!at || !at.equals(Buffer.from(JSON.stringify(journal, null, 2), 'utf8'))) {
+            if (readTxJournal(txDir).kind === 'dangling') throw e;
+            fence('its answer that it cannot tell whether it finished'); // a lock taken over meanwhile is a robbed run, not this answer
+            return { ok: false, unsettled: true, snapshotDir: snapDir, error: `apply: this run cannot tell whether it finished (${e.message}): its journal ${journalPath} does not say. Nothing was undone: every file is as this run wrote it, and the snapshot ${snapDir} holds every original. The next recoverDangling goes by what the journal then says, and leaves a journal it cannot read for you to look at.` };
+          }
+        }
+        committed = true;
       } catch (e) {
         if (e && e.robbed) throw e; // a robbed run never rolls back (the fence's comment says why)
         const failed = rollback(e.message);
@@ -2176,11 +2189,7 @@ export function applyPlan(plan, opts = {}) {
         return journalUnrecorded ? { ...res, journalUnrecorded, error: withSentence(res.error, journalUnrecorded) } : res;
       }
 
-      // ---- commit: mark, clear the WAL, sweep old snapshots (keep the newest N) ----
-      fence('the commit record');
-      journal.status = 'committed';
-      writeJournal(journal);
-      committed = true;
+      // ---- after the commit: clear the WAL, sweep old snapshots (keep the newest N) ----
       // 29fd: the only place a wash records its post-wash reading (caliper
       // recordPostWash). A rolled-back or torn run never reaches this line.
       recordPostWash(home, projectRoot, preCounts);

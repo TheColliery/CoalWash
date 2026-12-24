@@ -192,7 +192,7 @@ test('the 8.3 short spelling of a start folder walks to the canonical long spell
     const repo = path.join(root, 'longproj'); fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
     const src = path.join(repo, 'src'); fs.mkdirSync(src);
     // The short name of the repository folder, asked of the volume itself (the same probe the 8.3 suite runner uses).
-    const probe = spawnSync('cmd', ['/d', '/c', `for %A in ("${repo}") do @echo %~sA`], { encoding: 'utf8', timeout: 15000, windowsVerbatimArguments: true });
+    const probe = spawnSync('cmd', ['/d', '/c', `for %A in ("${repo}") do @echo %~sA`], { env: hostEnv(home), encoding: 'utf8', timeout: 15000, windowsVerbatimArguments: true });
     const short = (probe.stdout || '').trim();
     if (!short || !short.includes('~')) { t.skip('this volume gives no 8.3 name for the folder'); return; }
     const got = findProjectRoot(path.join(short, 'src'), home);
@@ -200,18 +200,18 @@ test('the 8.3 short spelling of a start folder walks to the canonical long spell
   } finally { cleanup(root); }
 });
 
-// N1 (order 1328): a session started below its Claude config folder roots at the repository the folder sits in, never at the folder.
+// N1 (order 1328, under (Y)): a session started below its Claude config folder, itself a git repository, roots at that folder, never above it.
 function configFolderTree(tag) {
   const root = tmpRoot(tag);
   const home = path.join(root, 'home'); fs.mkdirSync(home);
   const repo = path.join(root, 'repo'); fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
   const cfg = path.join(repo, 'claude-configuration'); fs.mkdirSync(path.join(cfg, '.git'), { recursive: true });
   fs.mkdirSync(path.join(cfg, 'projects'));
-  return { root, home, repo, cfg };
+  return { root, home, cfg };
 }
 
 test('N1: a session started below its Claude config folder roots at that folder under (Y), never above it, outside home', () => {
-  const { root, home, repo, cfg } = configFolderTree('cfgbelow');
+  const { root, home, cfg } = configFolderTree('cfgbelow');
   const prev = process.env.CLAUDE_CONFIG_DIR;
   try {
     process.env.CLAUDE_CONFIG_DIR = cfg;
@@ -224,10 +224,10 @@ test('N1: a session started below its Claude config folder roots at that folder 
 });
 
 test('N1: a session started at the Claude config folder\'s 8.3 short name roots at the same folder as the long name (Y)', (t) => {
-  const { root, home, repo, cfg } = configFolderTree('cfg83');
+  const { root, home, cfg } = configFolderTree('cfg83');
   const prev = process.env.CLAUDE_CONFIG_DIR;
   try {
-    const probe = spawnSync('cmd', ['/d', '/c', `for %A in ("${cfg}") do @echo %~sA`], { encoding: 'utf8', timeout: 15000, windowsVerbatimArguments: true });
+    const probe = spawnSync('cmd', ['/d', '/c', `for %A in ("${cfg}") do @echo %~sA`], { env: hostEnv(home), encoding: 'utf8', timeout: 15000, windowsVerbatimArguments: true });
     const short = (probe.stdout || '').trim();
     if (!short || !short.includes('~') || short.toLowerCase() === cfg.toLowerCase()) { t.skip('this volume gives no 8.3 name for the config folder'); return; }
     process.env.CLAUDE_CONFIG_DIR = cfg;

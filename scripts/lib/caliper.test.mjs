@@ -3905,13 +3905,16 @@ test('N6: the state recorded for the Claude config folder is kept when that sess
     const home = path.join(root, 'home');
     const dotc = path.join(home, '.claude');
     fs.mkdirSync(dotc, { recursive: true });
+    fs.writeFileSync(path.join(home, 'CLAUDE.md'), '# home\n', 'utf8'); // the marker that makes home the project
     const slugDir = ccSlugDir(home, dotc);
     fs.mkdirSync(path.join(slugDir, 'coalwash'), { recursive: true });
     const oldState = path.join(slugDir, 'coalwash', 'state.json');
-    fs.writeFileSync(oldState, JSON.stringify({ stateSchema: STATE_SCHEMA, projectRoot: dotc, leanFloorTokens: 1234 }), 'utf8');
+    const recorded = JSON.stringify({ stateSchema: STATE_SCHEMA, projectRoot: dotc, leanFloorTokens: 1234 });
+    fs.writeFileSync(oldState, recorded, 'utf8');
     const rootNow = findProjectRoot(dotc, home);
+    assert.strictEqual(rootNow, home, 'the fixture: the session roots at the folder above');
     recordStamp(home, rootNow, 500, 1);
-    assert.ok(fs.existsSync(oldState), `the older root's state is kept: this session now roots at ${rootNow}`);
+    assert.strictEqual(fs.readFileSync(oldState, 'utf8'), recorded, 'the state recorded for the config folder is kept as it was');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 

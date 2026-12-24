@@ -4975,9 +4975,9 @@ test('fire 122: a bin recorder that cannot read its bin lock after a theft re-me
 test('fire 123: an unexpected error inside the transaction still names a lock the release had to leave behind', () => {
   const fx = unreadableFixture('g');
   const fault = faultLockReads(fx.lockPath);
-  // the seam throws an ordinary error at the commit record (outside the per-step catch) and, from then on, the lock
+  // the seam throws an ordinary error right after the commit record (outside the handler that rolls back) and, from then on, the lock
   // file cannot be read, so the finally's release has to leave it
-  __testHooks.onFence = (w) => { if (w === 'the commit record') { fault.armed = true; throw new Error('simulated failure'); } };
+  __testHooks.onFence = (w) => { if (w === 'removing the committed journal') { fault.armed = true; throw new Error('simulated failure'); } };
   try {
     const r = apply(fx.plan, { home: fx.home });
     fault.restore();
@@ -7302,6 +7302,22 @@ test('a damaged run record that names no snapshot folder is kept and refused, an
   }, /names no snapshot folder/);
 });
 
+test('simulated: writeDurable leaves the whole text on disk', (t) => {
+  const { proj, store } = sandbox();
+  t.after(() => clean(proj));
+  const f = path.join(store, 'MEMORY.md');
+  const text = `${String.fromCharCode(0xe01)} a line to keep\n`.repeat(500);
+  const realWrite = fs.writeSync;
+  let calls = 0;
+  try {
+    fs.writeSync = (fd, data, off, len) => { calls++; return realWrite.call(fs, fd, data, off, Math.min(len, 1000)); };
+    writeDurable(f, text);
+  } finally { fs.writeSync = realWrite; }
+  assert.ok(calls > 1, `the fixture: the text took more than one call (${calls})`);
+  assert.strictEqual(fs.readFileSync(f, 'utf8'), text);
+  assert.deepStrictEqual(fs.readdirSync(store), ['MEMORY.md'], 'no temp is left');
+});
+
 test('simulated: a write that makes no progress is refused, and the target is left as it was', () => {
   const { proj, store } = sandbox();
   const f = path.join(store, 'MEMORY.md');
@@ -7316,6 +7332,127 @@ test('simulated: a write that makes no progress is refused, and the target is le
   assert.strictEqual(fs.readFileSync(f, 'utf8'), 'the original\n');
   assert.deepStrictEqual(fs.readdirSync(store), ['MEMORY.md'], 'no temp is left');
   clean(proj);
+});
+
+test('a wash that reports a rollback has put every file back, up to its last step', () => {
+  const { proj, store } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-1371-')));
+  const a = path.join(store, 'A.md');
+  const d = path.join(store, 'D.md');
+  const originalA = '# a\n\n- fact one\n- fact two\n';
+  const originalD = '# d\n\n- fact three\n';
+  const realWrite = fs.writeSync;
+  let stops = 0;
+  try {
+    write(a, originalA);
+    write(d, originalD);
+    fs.writeSync = (fd, data, ...rest) => {
+      if (String(data).includes('"status": "committed"')) { stops++; const e = new Error('simulated: the run stops here'); e.code = 'EIO'; throw e; }
+      return realWrite.call(fs, fd, data, ...rest);
+    };
+    const r = applyPlan(planFor(proj, store, [
+      { type: 'rewrite', path: a, content: '# a\n\n- fact one\n', expectedOrig: originalA },
+      { type: 'delete', path: d, expectedOrig: originalD },
+    ]), { cwd: proj, projectRoot: proj, home });
+    assert.strictEqual(stops, 1, 'the fixture: the run was stopped at its last step');
+    assert.strictEqual(r.ok, false, JSON.stringify(r));
+    assert.strictEqual(r.rolledBack, true, `the answer says the run was rolled back: ${JSON.stringify(r)}`);
+    assert.strictEqual(fs.readFileSync(a, 'utf8'), originalA, 'the rewritten file is as it was');
+    assert.strictEqual(fs.readFileSync(d, 'utf8'), originalD, 'the deleted file is back');
+    assert.strictEqual(recoverDangling(proj, { home }).recovered, 'cleaned', 'nothing is left for a later run to put back');
+  } finally { fs.writeSync = realWrite; clean(proj, home); }
+});
+
+// Acts at the moment a run's last record takes the journal's name: land() puts it there, and act decides what the run is told.
+function atLastRecord(journal, act) {
+  const real = fs.renameSync;
+  let hits = 0;
+  fs.renameSync = (from, to) => {
+    if (to === journal && !hits && fs.readFileSync(from, 'utf8').includes('"status": "committed"')) { hits++; return act(() => real.call(fs, from, to)); }
+    return real.call(fs, from, to);
+  };
+  return { hits: () => hits, restore() { fs.renameSync = real; } };
+}
+const simulatedStop = () => Object.assign(new Error('simulated'), { code: 'EIO' });
+
+test('a wash whose last record stands is reported as done, and every file stays as it wrote it', () => {
+  const { proj, store } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-1375-')));
+  const a = path.join(store, 'A.md');
+  const d = path.join(store, 'D.md');
+  const originalA = '# a\n\n- fact one\n- fact two\n';
+  const originalD = '# d\n\n- fact three\n';
+  const wroteA = '# a\n\n- fact one\n';
+  const journal = path.join(txDirFor(proj), 'journal.json');
+  const stand = atLastRecord(journal, (land) => { land(); throw simulatedStop(); });
+  try {
+    write(a, originalA);
+    write(d, originalD);
+    const r = applyPlan(planFor(proj, store, [
+      { type: 'rewrite', path: a, content: wroteA, expectedOrig: originalA },
+      { type: 'delete', path: d, expectedOrig: originalD },
+    ]), { cwd: proj, projectRoot: proj, home });
+    assert.strictEqual(stand.hits(), 1, 'the fixture: the last record was reached');
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(fs.readFileSync(a, 'utf8'), wroteA, 'the rewritten file stays as written');
+    assert.strictEqual(fs.existsSync(d), false, 'the deleted file stays deleted');
+    assert.strictEqual(recoverDangling(proj, { home }).recovered, 'none', 'nothing is left for a later run');
+  } finally { stand.restore(); clean(proj, home); }
+});
+
+test('a wash that cannot tell whether it is done leaves every file as it wrote it, and names the snapshot that holds the originals', () => {
+  const { proj, store } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-1375-')));
+  const a = path.join(store, 'A.md');
+  const d = path.join(store, 'D.md');
+  const originalA = '# a\n\n- fact one\n- fact two\n';
+  const originalD = '# d\n\n- fact three\n';
+  const wroteA = '# a\n\n- fact one\n';
+  const journal = path.join(txDirFor(proj), 'journal.json');
+  const stand = atLastRecord(journal, (land) => { land(); fs.writeFileSync(journal, 'no record'); throw simulatedStop(); });
+  try {
+    write(a, originalA);
+    write(d, originalD);
+    const r = applyPlan(planFor(proj, store, [
+      { type: 'rewrite', path: a, content: wroteA, expectedOrig: originalA },
+      { type: 'delete', path: d, expectedOrig: originalD },
+    ]), { cwd: proj, projectRoot: proj, home });
+    assert.strictEqual(stand.hits(), 1, 'the fixture: the last record was reached');
+    assert.strictEqual(r.ok, false, JSON.stringify(r));
+    assert.strictEqual(r.unsettled, true, JSON.stringify(r));
+    assert.strictEqual(r.rolledBack, undefined, 'it claims no rollback');
+    assert.strictEqual(fs.readFileSync(a, 'utf8'), wroteA, 'the rewritten file is as the run wrote it');
+    assert.strictEqual(fs.existsSync(d), false, 'the deleted file is as the run left it');
+    assert.ok(r.error.includes(r.snapshotDir), 'the answer names the snapshot');
+    const held = JSON.parse(fs.readFileSync(path.join(r.snapshotDir, 'manifest.json'), 'utf8')).map((m) => fs.readFileSync(path.join(r.snapshotDir, m.snap), 'utf8'));
+    assert.deepStrictEqual(held.sort(), [originalA, originalD].sort(), 'and the snapshot holds every original');
+  } finally { stand.restore(); clean(proj, home); }
+});
+
+test('a wash whose lock was taken over at its last step says so, and claims nothing about the files', () => {
+  const { proj, store } = sandbox();
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-1380-')));
+  const a = path.join(store, 'A.md');
+  const d = path.join(store, 'D.md');
+  const originalA = '# a\n\n- fact one\n- fact two\n';
+  const originalD = '# d\n\n- fact three\n';
+  const wroteA = '# a\n\n- fact one\n';
+  const journal = path.join(txDirFor(proj), 'journal.json');
+  // another session takes the stale lock over and recovers the store: the journal goes, and the commit write then fails
+  const stand = atLastRecord(journal, () => { stealLock(txLockOf(proj)); fs.rmSync(journal, { force: true }); throw simulatedStop(); });
+  try {
+    write(a, originalA);
+    write(d, originalD);
+    const r = applyPlan(planFor(proj, store, [
+      { type: 'rewrite', path: a, content: wroteA, expectedOrig: originalA },
+      { type: 'delete', path: d, expectedOrig: originalD },
+    ]), { cwd: proj, projectRoot: proj, home });
+    assert.strictEqual(stand.hits(), 1, 'the fixture: the last record was reached');
+    assert.strictEqual(r.ok, false, JSON.stringify(r));
+    assert.ok(r.robbed, `the answer says the lock was taken over: ${JSON.stringify(r)}`);
+    assert.strictEqual(r.unsettled, undefined, JSON.stringify(r));
+    assert.ok(!String(r.error).includes('Nothing was undone'), `the answer claims nothing about the files: ${r.error}`);
+  } finally { stand.restore(); clean(proj, home); }
 });
 
 test('a replay that cannot remove a file its interrupted run created names that file and its code, and keeps the journal', () => {

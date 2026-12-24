@@ -650,7 +650,7 @@ export function discoverClassB({ projectRoot = process.cwd(), home = os.homedir(
   const anchorPhys = topPhys || projPhys;
   const ancestorFiles = new Set();
   const ancestorDirs = [];
-  if (projPhys && homePhys && anchorPhys !== homePhys && containedIn(anchorPhys, [homePhys])) {
+  if (projPhys && homePhys && path.dirname(homePhys) !== homePhys && anchorPhys !== homePhys && containedIn(anchorPhys, [homePhys])) {
     for (let dir = path.dirname(anchorPhys); ; dir = path.dirname(dir)) {
       const cl = physicalOrNull(path.join(dir, 'CLAUDE.md'));
       if (cl && path.dirname(cl) === dir) {

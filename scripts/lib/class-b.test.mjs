@@ -1801,3 +1801,25 @@ test('study row 5 (Y): the class-B top from a config folder root never reads the
     if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev;
   }
 });
+
+
+test('a CLAUDE.md above a nested session root keeps the project rule when home is the top folder of a disk: a file of the config folder it imports is not read', () => {
+  const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cb-toph-')));
+  const cfg = path.join(base, 'cfg'); const sub = path.join(base, 'repo', 'sub');
+  const prev = process.env.CLAUDE_CONFIG_DIR; const uid = Object.getOwnPropertyDescriptor(process, 'getuid');
+  try {
+    fs.mkdirSync(cfg); fs.mkdirSync(sub, { recursive: true }); fs.mkdirSync(path.join(base, 'repo', '.git'));
+    fs.writeFileSync(path.join(cfg, 'own.md'), 'own\n', 'utf8');
+    fs.writeFileSync(path.join(base, 'repo', 'CLAUDE.md'), '@../cfg/own.md\n', 'utf8');
+    process.env.CLAUDE_CONFIG_DIR = cfg;
+    const other = fs.lstatSync(base).uid + 1; // the .git above is another account's, on every system
+    Object.defineProperty(process, 'getuid', { value: () => other, configurable: true });
+    const d = discoverClassB({ projectRoot: sub, home: path.parse(base).root, platform: 'claude-code' });
+    const read = [...d.entries, ...(d.inherited ?? [])].filter((e) => e.path === path.join(cfg, 'own.md') && e.scope !== 'outside');
+    assert.deepStrictEqual(read, []);
+  } finally {
+    if (uid) Object.defineProperty(process, 'getuid', uid); else delete process.getuid;
+    if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev;
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
