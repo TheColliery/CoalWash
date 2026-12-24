@@ -2,6 +2,18 @@
 
 All notable changes to CoalWash are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/) (the version lives in `.claude-plugin/plugin.json`).
 
+## [1.23.5] - 2026-12-25
+
+A security fix: update now, on every system
+
+### Security
+
+- This release addresses one security fault that came in with 1.23.4. Update now, on every system. We know of no use of it. The fault that 1.23.4 did not fully resolve is still not fully resolved; a further update will follow.
+
+### Changed
+
+- When CoalWash refuses a wash or a keep because a repository tracks files in its folder, the message is worded anew: it names that repository and the folder in it to look at.
+
 ## [1.23.4] - 2026-12-25
 
 A security fix: update now, on every system

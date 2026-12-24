@@ -51,7 +51,7 @@
 // This is a user-invoked engine module (CLI discipline: fail LOUD via the
 // returned result object), NOT a Phoenix hook — but it still never throws
 // across the API boundary; every path returns { ok, ... }.
-import { escapeRawControls } from './receipt.mjs';
+import { escapeRawControls, escapeShownPath } from './receipt.mjs';
 import { offRefusal } from './off-gate.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -296,10 +296,10 @@ function gitTrackedRecoveryInputs(txDir, journalPath, snapDir) {
 export function trackedInOwnFolder(dir) {
   const t = trackedUnder(dir);
   if (t.absent) return null; // git is absent: the named cannot-tell residual, as in gitTrackedRecoveryInputs
-  if (t.failed) return `cannot tell whether git tracks files in ${dir} (${t.git ? `git ls-files: ${t.failed}` : t.failed}${t.top ? `, asked in the repository at ${t.top}` : ''}) — refusing, since a write over a tracked file would reach the next commit`;
+  if (t.failed) return `cannot tell whether git tracks files in ${escapeShownPath(dir)} (${t.git ? `git ls-files: ${t.failed}` : t.failed}${t.top ? `, asked in the repository at ${escapeShownPath(t.top)}` : ''}) — refusing, since a write over a tracked file would reach the next commit`;
   const n = t.hits.length;
   if (!n) return null;
-  return `git tracks ${n} file(s) in ${dir} — CoalWash writes nothing into its own folder while the repository tracks files there, since a write over a tracked file would reach the next commit (git -C "${t.hits[0].top}" ls-files lists every tracked file; look for the ones in ${path.relative(t.hits[0].top, physicalForCreate(path.resolve(dir)) || path.resolve(dir)).split(path.sep).join('/') || '.'})`;
+  return `git tracks ${n} file(s) in ${escapeShownPath(dir)} — CoalWash writes nothing into its own folder while the repository tracks files there, since a write over a tracked file would reach the next commit (in the repository at ${escapeShownPath(t.hits[0].top)}, look for the files it tracks under ${escapeShownPath(path.relative(t.hits[0].top, physicalForCreate(path.resolve(dir)) || path.resolve(dir)).split(path.sep).join('/') || '.')})`;
 }
 // onFence (fire 119): called with the fence's label just before applyPlan re-reads its locks, so a test can steal one there.
 export const __testHooks = { collectMdFiles, listedUnder, normPostTextsBuilds: 0, isGitSegment, inGitDir, isGitMarker, STAGED_BYTES_MAX, gitMaxBuffer: GIT_TRACKED_MAX_BYTES, gitMaxPaths: GIT_TRACKED_MAX_PATHS, gitMaxNames: GIT_TRACKED_MAX_NAMES, onFence: null, onReplayJudged: null };
@@ -2614,7 +2614,7 @@ function recoverDanglingHeld(projectRoot, opts, held) {
     const gitCheck = gitTrackedRecoveryInputs(txDir, journalPath, journal.snapDir);
     if (gitCheck.failed) {
       // fail CLOSED: in a repository, a query that could not finish is not "nothing tracked". The reason is a code (ENOBUFS, ETIMEDOUT, exit N), never repo text.
-      return { recovered: 'none', refusedTracked: 1, error: `git could not say whether the journal or its snapshot is tracked (${gitCheck.failed}${gitCheck.top ? `, in the repository at ${gitCheck.top}` : ''}) — refusing to replay, failing closed (left for inspection)` };
+      return { recovered: 'none', refusedTracked: 1, error: `git could not say whether the journal or its snapshot is tracked (${gitCheck.failed}${gitCheck.top ? `, in the repository at ${escapeShownPath(gitCheck.top)}` : ''}) — refusing to replay, failing closed (left for inspection)` };
     }
     if (gitCheck.tracked) {
       return { recovered: 'none', refusedTracked: gitCheck.tracked, error: `the journal or its snapshot is tracked by git (${gitCheck.tracked} tracked path(s) under the transaction directory) — refusing to replay: a real crash journal is never committed and a clone delivers only tracked files, so this one came from a repository, not from an interrupted run (left for inspection)` };
