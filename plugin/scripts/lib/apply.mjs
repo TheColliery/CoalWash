@@ -157,12 +157,13 @@ function inGitDir(p, roots) {
 // resolved path and the snapshot directory's. A case-variant name (JOURNAL.json, SNAP-1 beside the committed snap-1), a short name and a
 // link all land on the same physical path, so the volume decides what folds, not this code, and a miss can only come from a path the
 // filesystem cannot resolve (a tracked file absent from disk: nothing there to replay).
-// The command runs from the transaction directory itself, so git reads whichever repository holds the journal (a transaction directory
-// that is its own repository, a submodule, is read as that repository). It takes NO pathspec; `--no-optional-locks` and
+// Every repository above the folder is asked, nearest first: `git ls-files -z` runs from each repository's top and lists its paths (no
+// pathspec), and the listed paths are kept where the filesystem resolves their folder to ours. `--no-optional-locks` and
 // `core.fsmonitor=false` keep a repository's own config from running a program or taking a lock.
 const GIT_TRACKED_TIMEOUT_MS = 5000; // `git ls-files` on an index of any realistic project answers in tens of ms; past this the query FAILED (closed, where a repository is present)
-const GIT_TRACKED_MAX_BYTES = 16 << 20; // the listing buffer: ~100,000 paths. A listing over it is a failure of the query, refused, never read as empty
-const GIT_TRACKED_MAX_PATHS = 20000; // more tracked paths than this under one transaction directory is not a project's own state, and resolving each is the cost: refused
+const GIT_TRACKED_MAX_BYTES = 256 << 20; // the listing buffer for one repository's whole list. A listing over it is a failure of the query, refused, never read as empty
+const GIT_TRACKED_MAX_PATHS = 20000; // more listed paths under the folder than this is not a project's own state, and resolving each is the cost: refused
+const GIT_TRACKED_MAX_NAMES = 20000; // folder names resolved for one check: more than this is refused, never compared in part
 // Is the `.git` at `p` something git itself would accept: a directory holding HEAD, objects and refs, or a file naming a gitdir (a
 // worktree, a submodule)? A directory that is not one (an archive's stray `.git/config`) is no repository: git says "not a repository" and
 // walks on, so it is the same cannot-tell residual as no `.git` at all. An entry that cannot be read counts as present (fail closed).
@@ -193,43 +194,93 @@ function isGitMarker(p) {
     return buf.toString('utf8', 0, n).startsWith('gitdir:');
   } catch { return true; } finally { try { fs.closeSync(fd); } catch { /* already closed */ } }
 }
-// A git marker in `dir` or any ancestor: what git's own discovery looks for.
-function repoMarkerAbove(dir) {
-  for (let d = path.resolve(dir); ; d = path.dirname(d)) {
-    if (isGitMarker(path.join(d, '.git'))) return true;
-    if (path.dirname(d) === d) return false;
+// Every git marker from `dir` up to the filesystem root, nearest first. `dir` is the resolved folder, so the disk decides every link.
+function gitTopsAbove(dir) {
+  const tops = [];
+  for (let d = dir; ; d = path.dirname(d)) {
+    if (isGitMarker(path.join(d, '.git'))) tops.push(d);
+    if (path.dirname(d) === d) return tops;
   }
 }
 // The environment is the room's ONE helper (git-env.mjs, CWK-133): the whole GIT_* family deleted, case-insensitively, so an inherited
-// GIT_DIR / GIT_INDEX_FILE cannot point the check at a different repository. No ceiling is passed: the transaction directory sits
-// INSIDE the repository this must find, which may be an ancestor of the project root.
-// Returns { tracked, failed }: `tracked` = how many tracked paths are the journal or lie under its snapshot directory; `failed` = why the
-// query could not answer in a repository (null when it answered, or when it could not have: the cannot-tell residual).
-// The ONE git spawn in this lib, shared by both questions below (R14 D3's rail, pinned by apply.test.mjs: an explicit timeout, the
-// stripped environment, no shell, a bounded listing). `pre` are git's own options, `post` the ls-files pathspec part.
-function gitLsFiles(cwd, pre = [], post = []) {
+// GIT_DIR / GIT_INDEX_FILE cannot point the check at a different repository.
+// The ONE git spawn in this lib, shared by every question below (R14 D3's rail, pinned by apply.test.mjs: an explicit timeout, the
+// stripped environment, no shell, a bounded listing). It lists every path of the repository whose top it is run from.
+function gitListTop(top) {
   try {
-    return spawnSync('git', ['--no-optional-locks', ...pre, '-c', 'core.fsmonitor=false', 'ls-files', '-z', ...post],
-      { cwd, env: gitEnv(), encoding: 'utf8', timeout: GIT_TRACKED_TIMEOUT_MS, windowsHide: true, maxBuffer: __testHooks.gitMaxBuffer });
+    // `cwd` is fixed; `-C` names the repository
+    return spawnSync('git', ['-C', top, '--no-optional-locks', '-c', 'core.fsmonitor=false', 'ls-files', '-z'],
+      { cwd: path.dirname(process.execPath), env: gitEnv(), timeout: GIT_TRACKED_TIMEOUT_MS, windowsHide: true, maxBuffer: __testHooks.gitMaxBuffer });
   } catch (e) { return { error: e }; }
 }
-function gitTrackedRecoveryInputs(txDir, journalPath, snapDir) {
-  const r = gitLsFiles(txDir);
-  if (r.error && r.error.code === 'ENOENT') return { tracked: 0, failed: null }; // git is absent: the named cannot-tell residual
-  if (r.error || r.status !== 0) {
-    if (!repoMarkerAbove(txDir)) return { tracked: 0, failed: null }; // no repository at all (git said so): the same residual
-    return { tracked: 0, failed: r.error ? String(r.error.code || r.error.name || 'error') : r.signal ? `signal ${r.signal}` : `exit ${r.status}` };
+// The listed paths (relative to `top`) whose folder the FILESYSTEM resolves to `dir`. A listed path shallower
+// than the folder cannot lie inside it and is skipped first. Each folder name on the way is resolved once; more names than
+// __testHooks.gitMaxNames is a refusal, never a partial answer.
+function listedUnder(raw, top, dir) {
+  // The list is read as bytes; one that is cut short, or that does not read back byte for byte, is refused.
+  const bytes = Buffer.isBuffer(raw) ? raw : Buffer.from(String(raw), 'utf8');
+  if (bytes.length && bytes[bytes.length - 1] !== 0) return { failed: 'the list is cut short' };
+  const text = bytes.toString('utf8');
+  if (!Buffer.from(text, 'utf8').equals(bytes)) return { failed: 'the list holds a name that cannot be read' };
+  const own = physicalForCreate(dir), base = physicalForCreate(top);
+  if (!own || !base) return { failed: 'the folder or its repository top does not resolve' };
+  const rel = path.relative(base, own);
+  if (path.isAbsolute(rel) || rel === '..' || rel.startsWith(`..${path.sep}`)) return { failed: 'the folder is not inside its repository top' };
+  const want = rel ? rel.split(path.sep) : [];
+  const resolved = new Map();
+  const isSame = (key, i) => {
+    if (!resolved.has(key)) {
+      if (resolved.size >= __testHooks.gitMaxNames) throw Object.assign(new Error('too many folder names'), { code: 'TOO_MANY_NAMES' });
+      const listedPrefix = physicalForCreate(path.join(base, key)), ownPrefix = path.join(base, ...want.slice(0, i));
+      resolved.set(key, !!listedPrefix && (listedPrefix === ownPrefix || (containedIn(listedPrefix, [ownPrefix]) && containedIn(ownPrefix, [listedPrefix]))));
+    }
+    return resolved.get(key);
+  };
+  try {
+    const paths = text.split('\0').filter(Boolean).filter((f) => {
+      const parts = f.split('/');
+      if (parts.length < want.length) return false;
+      for (let i = 1; i <= want.length; i++) if (!isSame(parts.slice(0, i).join('/'), i)) return false;
+      return true;
+    });
+    return { paths };
+  } catch (e) {
+    if (e && e.code === 'TOO_MANY_NAMES') return { failed: 'too many folder names to examine' };
+    return { failed: String((e && (e.code || e.name)) || 'error') };
   }
-  const listed = String(r.stdout).split('\0').filter(Boolean);
-  if (listed.length > __testHooks.gitMaxPaths) return { tracked: 0, failed: 'listing too large to examine' };
-  if (!listed.length) return { tracked: 0, failed: null };
+}
+// Asks every repository above `dir`, nearest first. { absent: true } when git is not installed (the named residual); { failed, git }
+// when one of them could not answer (a refusal); otherwise { hits: [{ top, rel }] }, the tracked paths that lie in `dir`.
+function trackedUnder(dir) {
+  const phys = physicalForCreate(path.resolve(dir));
+  if (!phys) return { failed: 'the folder does not resolve' };
+  const hits = [];
+  for (const top of gitTopsAbove(phys)) {
+    const r = gitListTop(top);
+    if (r.error && r.error.code === 'ENOENT') return { absent: true };
+    if (r.error || r.status !== 0 || r.signal) {
+      const how = r.error ? String(r.error.code || r.error.name || 'error') : r.signal ? `signal ${r.signal}` : `exit ${r.status}`;
+      return { failed: how, git: true, top };
+    }
+    const under = listedUnder(r.stdout, top, phys);
+    if (under.failed) return { failed: under.failed, top };
+    if (under.paths.length > __testHooks.gitMaxPaths) return { failed: 'listing too large to examine', top };
+    for (const rel of under.paths) hits.push({ top, rel });
+  }
+  return { hits };
+}
+function gitTrackedRecoveryInputs(txDir, journalPath, snapDir) {
+  const t = trackedUnder(txDir);
+  if (t.absent) return { tracked: 0, failed: null }; // git is absent: the named cannot-tell residual
+  if (t.failed) return { tracked: 0, failed: t.failed, top: t.top };
+  if (!t.hits.length) return { tracked: 0, failed: null };
   const physJournal = physicalOrNull(journalPath);
   const txPhys = physicalOrNull(txDir);
   if (!physJournal || !txPhys) return { tracked: 0, failed: 'journal path not resolvable' };
   const physSnap = typeof snapDir === 'string' && snapDir !== '' ? physicalForCreate(snapDir) : null;
   let tracked = 0;
-  for (const rel of listed) {
-    const phys = physicalOrNull(path.join(txDir, rel));
+  for (const { top, rel } of t.hits) {
+    const phys = physicalOrNull(path.join(top, rel));
     if (phys && (phys === physJournal || (physSnap && containedIn(phys, [txPhys]) && containedIn(phys, [physSnap])))) tracked++; // physSnap is journal-derived: it only NARROWS the trusted tx dir
   }
   return { tracked, failed: null };
@@ -238,27 +289,20 @@ function gitTrackedRecoveryInputs(txDir, journalPath, snapDir) {
 // tracked path, so the catch-all `.gitignore` cannot keep a write there out of the next `git commit -a`: a repository that commits
 // `.claude/coalwash/keeps.json`, a bin index, the journal or the `.gitignore` itself would get CoalWash's write (a keep's anchor quotes
 // memory content) staged. Every writer of the folder asks this FIRST, before it creates or rewrites anything there, and refuses on a
-// reason. ONE query covers the whole folder (a repo has no business tracking any file in it). Returns null (nothing tracked, or no
-// repository / no git: the no-external-assumption fallback) or the reason. A query that errors where a repository IS present refuses:
-// the room's rule, an erroring check on a subject already on disk means refuse. Never on a hook path (Phoenix #5: hooks spawn
-// nothing); the airbag's writes sit under a session-id folder a repository cannot name in advance.
+// reason. Every repository above the folder is asked. Returns null (nothing tracked, or no repository / no git: the no-external-assumption
+// fallback) or the reason. A query that could not finish where a repository IS present refuses: the room's rule, an erroring check on a
+// subject already on disk means refuse. Never on a hook path (Phoenix #5: hooks spawn nothing); the airbag's writes sit under a
+// session-id folder a repository cannot name in advance.
 export function trackedInOwnFolder(dir) {
-  let cwd = path.resolve(dir);
-  while (!fs.existsSync(cwd) && path.dirname(cwd) !== cwd) cwd = path.dirname(cwd);
-  if (!repoMarkerAbove(cwd)) return null; // no repository above: nothing can be tracked (and no spawn on the common path)
-  const spec = path.relative(cwd, path.resolve(dir)) || '.';
-  const r = gitLsFiles(cwd, ['--literal-pathspecs'], ['--', spec]);
-  if (r.error && r.error.code === 'ENOENT') return null; // git is absent: the named cannot-tell residual, as in gitTrackedRecoveryInputs
-  if (r.error || r.status !== 0) {
-    const how = r.error ? String(r.error.code || r.error.name || 'error') : r.signal ? `signal ${r.signal}` : `exit ${r.status}`;
-    return `cannot tell whether git tracks files in ${dir} (git ls-files: ${how}) — refusing, since a write over a tracked file would reach the next commit`;
-  }
-  const n = String(r.stdout).split('\0').filter(Boolean).length;
+  const t = trackedUnder(dir);
+  if (t.absent) return null; // git is absent: the named cannot-tell residual, as in gitTrackedRecoveryInputs
+  if (t.failed) return `cannot tell whether git tracks files in ${dir} (${t.git ? `git ls-files: ${t.failed}` : t.failed}${t.top ? `, asked in the repository at ${t.top}` : ''}) — refusing, since a write over a tracked file would reach the next commit`;
+  const n = t.hits.length;
   if (!n) return null;
-  return `git tracks ${n} file(s) in ${dir} — CoalWash writes nothing into its own folder while the repository tracks files there, since a write over a tracked file would reach the next commit (see them with: git ls-files -- .claude/coalwash)`;
+  return `git tracks ${n} file(s) in ${dir} — CoalWash writes nothing into its own folder while the repository tracks files there, since a write over a tracked file would reach the next commit (git -C "${t.hits[0].top}" ls-files lists every tracked file; look for the ones in ${path.relative(t.hits[0].top, physicalForCreate(path.resolve(dir)) || path.resolve(dir)).split(path.sep).join('/') || '.'})`;
 }
 // onFence (fire 119): called with the fence's label just before applyPlan re-reads its locks, so a test can steal one there.
-export const __testHooks = { collectMdFiles, normPostTextsBuilds: 0, isGitSegment, inGitDir, isGitMarker, STAGED_BYTES_MAX, gitMaxBuffer: GIT_TRACKED_MAX_BYTES, gitMaxPaths: GIT_TRACKED_MAX_PATHS, onFence: null, onReplayJudged: null };
+export const __testHooks = { collectMdFiles, listedUnder, normPostTextsBuilds: 0, isGitSegment, inGitDir, isGitMarker, STAGED_BYTES_MAX, gitMaxBuffer: GIT_TRACKED_MAX_BYTES, gitMaxPaths: GIT_TRACKED_MAX_PATHS, gitMaxNames: GIT_TRACKED_MAX_NAMES, onFence: null, onReplayJudged: null };
 const JOURNAL_NAME = 'journal.json'; // CoalHearth-visible WAL location: <project>/.claude/coalwash/journal.json
 const LOCK_NAME = '.coalwash.lock';
 const GLOBAL_LOCK_NAME = '.coalwash-global.lock'; // the global-slice lock, at the ~/.claude root (an inert engine primitive; task #13 moved only the per-project state + update stamp, not this lock)
@@ -2561,16 +2605,16 @@ function recoverDanglingHeld(projectRoot, opts, held) {
     // refuse recovery AND refuse cleanup (we cannot know what either would
     // destroy). Checked BEFORE the terminal-status branch on purpose: an older
     // tool must not even delete a newer tool's "terminal-looking" journal.
-    const schemaBad = journal && typeof journal === 'object' ? journalSchemaProblem(journal) : null; // ORDER 1251, R4
+    const schemaBad = journalSchemaProblem(journal); // ORDER 1251, R4
     if (schemaBad) {
       return { recovered: 'none', error: `${schemaBad} — left untouched (for a newer version, or a human)` };
     }
     // R14 D3 (interim): a journal or snapshot that git TRACKS came from a repository, never from an interrupted run (see gitTrackedRecoveryInputs).
     // Before the terminal-status branch on purpose: a tracked file is not ours to delete either, and nothing below may touch it.
-    const gitCheck = gitTrackedRecoveryInputs(txDir, journalPath, journal && journal.snapDir);
+    const gitCheck = gitTrackedRecoveryInputs(txDir, journalPath, journal.snapDir);
     if (gitCheck.failed) {
       // fail CLOSED: in a repository, a query that could not finish is not "nothing tracked". The reason is a code (ENOBUFS, ETIMEDOUT, exit N), never repo text.
-      return { recovered: 'none', refusedTracked: 1, error: `git could not say whether the journal or its snapshot is tracked (${gitCheck.failed}) in a project that is a git repository — refusing to replay, failing closed (left for inspection)` };
+      return { recovered: 'none', refusedTracked: 1, error: `git could not say whether the journal or its snapshot is tracked (${gitCheck.failed}${gitCheck.top ? `, in the repository at ${gitCheck.top}` : ''}) — refusing to replay, failing closed (left for inspection)` };
     }
     if (gitCheck.tracked) {
       return { recovered: 'none', refusedTracked: gitCheck.tracked, error: `the journal or its snapshot is tracked by git (${gitCheck.tracked} tracked path(s) under the transaction directory) — refusing to replay: a real crash journal is never committed and a clone delivers only tracked files, so this one came from a repository, not from an interrupted run (left for inspection)` };

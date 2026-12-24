@@ -34,6 +34,7 @@ const TRUSTED_ROOTS = new Map([
   ['[held]', 'hand-joined (29pt fire 963, main\'s c209, the signed root table 962): class-b.mjs heldPath joins a trusted root its CALLER resolved once (the Claude base, the archive root from the global config, the project root, home for the AG state folder) with literal names, a listed name among them, each one segment (no separator, `.` or `..`); the joined folder is never resolved (node/runtime.md section 4). It only NARROWS: a candidate is accepted only when its realpath lies inside that folder, so it grants nothing the trusted root did not'],
   ['roots', 'caller-derived: [home, projectRoot] (+ the Claude base dir in writeguard), built from function parameters'],
   ['[physRoot]', 'caller-derived: physicalOrNull(projectRoot) — anchor-diff'],
+  ['[ownPrefix]', 'caller-derived: the folder the caller named, joined down to a prefix of its own real path (apply.mjs listedUnder); only ever ANDed with [listedPrefix] on the same line'],
   ['[anchorPhys]', 'caller-derived: the resolved project anchor (opts.projectRoot or findProjectRoot(cwd))'],
   ['trustedRoots', 'caller-derived: resolved projectRoot + ccMemoryDir — never plan/journal-supplied'],
   ['[txPhys]', 'caller-derived: opts.txDir or txDirFor(projectRoot)'],
@@ -52,6 +53,7 @@ const TRUSTED_ROOTS = new Map([
 // never the outer gate. The rule is "the OUTER gate must be trusted", NOT "data may
 // never appear in a root position"; refusing these would break a real control.
 const LEGAL_NARROWINGS = new Map([
+  ['[listedPrefix]', 'a listed path, resolved - only ever ANDed with [ownPrefix] on the same line (apply.mjs listedUnder): the two together say "the same folder"'],
   ['jroots', 'journal.roots — only ever ANDed with trustedRoots on the same call (apply.mjs recoverDangling)'],
   ['[physSnap]', 'the journal\'s snapDir (journal-derived) — only ever ANDed with [txPhys], the caller-derived tx dir, on the same line (apply.mjs gitTrackedRecoveryInputs, R14 D3): it narrows which tracked paths count as the snapshot, and the snapDir binding in recoverDangling still refuses one outside the tx dir'],
 ]);
