@@ -18,10 +18,12 @@ import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CONFIG_SCHEMA } from './lib/config-schema.mjs';
+import { quoteShownPath } from './lib/receipt.mjs';
 import { flattenSchema, setPath, parseValue, firstWriteTarget } from './configure.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CONFIGURE = path.join(HERE, 'configure.mjs');
+const SELF = `node ${quoteShownPath(fs.realpathSync.native(CONFIGURE))}`;
 const LEAVES = flattenSchema(CONFIG_SCHEMA).filter((r) => r.kind === 'leaf');
 
 const sha = (p) => crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
@@ -436,7 +438,7 @@ test('a value a shell would read is not printed in the --global hint', (t) => {
   const r = run(sb, ['--estate.archiveDir', dest]);
   assert.strictEqual(r.status, 0, r.stderr);
   const out = r.stdout + r.stderr;
-  const hint = out.split('\n').find((l) => l.includes('node scripts/configure.mjs --global --estate.archiveDir'));
+  const hint = out.split('\n').find((l) => l.includes(`${SELF} --global --estate.archiveDir`));
   assert.ok(hint, out);
   assert.ok(!hint.includes('$(touch'), 'the hint prints no value a shell would read: ' + hint);
   assert.ok(hint.includes('<the value above>'), 'the hint points at the value above instead: ' + hint);
@@ -905,3 +907,73 @@ test('INSPECT 1060 F2: a refused project retier value names the directions, neve
   assert.strictEqual(up.status, 0, up.stderr);
   assert.doesNotMatch(up.stdout + up.stderr, /will NOT be read/, 'a raise is honored: no warning');
 });
+
+// A project write in a folder of the user's own settings writes nothing and says why; --global still writes there.
+for (const [name, mk] of [
+  ['home', (home) => home],
+  ['an unmarked folder below a home that holds a .git', (home) => { fs.mkdirSync(path.join(home, '.git')); const d = path.join(home, 'plain'); fs.mkdirSync(d); return d; }],
+  ['an unmarked folder below a home that holds a CLAUDE.md', (home) => { fs.writeFileSync(path.join(home, 'CLAUDE.md'), '# home\n'); const d = path.join(home, 'plain'); fs.mkdirSync(d); return d; }],
+  ['the settings folder itself', (home) => path.join(home, '.claude')],
+  ['the settings folder itself, a git repository', (home) => { fs.mkdirSync(path.join(home, '.claude', '.git')); return path.join(home, '.claude'); }],
+  ['an unmarked folder in the settings folder', (home) => { const d = path.join(home, '.claude', 'projects', 'x'); fs.mkdirSync(d, { recursive: true }); return d; }],
+]) {
+  test(`configure without --global writes nothing in a folder of your own settings: ${name}`, (t) => {
+    const sb = sandbox(t);
+    const own = path.join(sb.home, '.claude', '.coalwash.json');
+    fs.writeFileSync(own, '{\n  // mine\n  "language": "th",\n  "coalwashMode": "manual"\n}\n');
+    const cwd = mk(sb.home);
+    const before = fs.readdirSync(sb.home, { recursive: true }).map(String).sort();
+    const bytes = sha(own);
+    const r = run({ ...sb, proj: cwd }, ['--coalwashMode', 'auto']);
+    assert.strictEqual(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stderr, /the project of this folder is your home folder or a settings folder, which holds your own settings; nothing was written. Use --global to change them for every project, or start in the project's own folder/);
+    assert.ok(!r.stderr.includes(sb.home), 'the sentence names no path');
+    assert.strictEqual(sha(own), bytes, 'the settings file is unchanged');
+    assert.deepStrictEqual(fs.readdirSync(sb.home, { recursive: true }).map(String).sort(), before, 'no file appeared');
+  });
+}
+test('configure --global at home still writes your own settings, and a project below home its own (control)', (t) => {
+  const sb = sandbox(t);
+  const g = run({ ...sb, proj: sb.home }, ['--global', '--language', 'en']);
+  assert.strictEqual(g.status, 0, g.stderr);
+  assert.match(fs.readFileSync(path.join(sb.home, '.claude', '.coalwash.json'), 'utf8'), /"language": "en"/);
+  const proj = path.join(sb.home, 'proj');
+  fs.mkdirSync(path.join(proj, '.git'), { recursive: true });
+  const p = run({ ...sb, proj }, ['--language', 'ja']);
+  assert.strictEqual(p.status, 0, p.stderr);
+  assert.match(fs.readFileSync(path.join(proj, '.claude', 'coal', 'coalwash.json'), 'utf8'), /"language": "ja"/);
+});
+
+test('every command line this script prints runs it by its own full path', (t) => {
+  const sb = sandbox(t);
+  const help = run(sb, ['--help']);
+  assert.strictEqual(help.status, 0, help.stderr);
+  const lines = help.stdout.split('\n');
+  assert.ok(lines.includes(`Usage: ${SELF} [options]`), help.stdout);
+  for (const args of ['--coalwashMode manual --language th', '--estate.digCrush.pileTok 60000', '--global --updateMode auto']) {
+    assert.ok(lines.includes(`  ${SELF} ${args}`), help.stdout);
+  }
+  assert.ok(!help.stdout.includes('node scripts/configure.mjs'), help.stdout);
+  const r = run(sb, ['--updateMode', 'auto']); // a project write that no read takes up: the hint names the global layer
+  const out = r.stdout + r.stderr;
+  assert.ok(out.split('\n').includes(`      ${SELF} --global --updateMode "auto"`), out);
+});
+
+// A repository of its own below a settings folder is a project: its config is written there.
+for (const [name, mk] of [
+  ['a repository below ~/.claude', (home) => ({ repo: path.join(home, '.claude', 'skills', 's'), settings: '' })],
+  ['a repository below a second settings folder', (home) => ({ repo: path.join(home, 'alt', 'repo'), settings: path.join(home, 'alt') })],
+]) {
+  test(`configure without --global writes the project's own config: ${name}`, (t) => {
+    const sb = sandbox(t);
+    const { repo, settings } = mk(sb.home);
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    const r = spawnSync(process.execPath, [CONFIGURE, '--language', 'en'], {
+      cwd: repo, encoding: 'utf8', timeout: 30000,
+      env: { ...process.env, HOME: sb.home, USERPROFILE: sb.home, TEMP: sb.root, TMP: sb.root, TMPDIR: sb.root, CLAUDE_CONFIG_DIR: settings },
+    });
+    assert.strictEqual(r.status, 0, r.stdout + r.stderr);
+    assert.match(fs.readFileSync(path.join(repo, '.claude', 'coal', 'coalwash.json'), 'utf8'), /"language": "en"/);
+    assert.ok(!fs.existsSync(path.join(sb.home, '.claude', '.coalwash.json')), 'your own settings are not written');
+  });
+}

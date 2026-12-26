@@ -432,7 +432,7 @@ test('combination: an over-arm store DEMOTES (lines + unreferenced topic files m
   } finally { clean(home, proj); }
 });
 
-test('combination: mid-pass failure (external writer during apply) -> WHOLE-RUN rollback, every mutated file restored byte-identical, stray archives cleaned', () => {
+test('combination: mid-pass failure (external writer during apply) -> WHOLE-RUN rollback, every mutated file restored byte-identical, stray archives cleaned, the copy of a changed topic kept', () => {
   const { home, proj } = sandbox();
   const now = Date.now();
   try {
@@ -459,7 +459,9 @@ test('combination: mid-pass failure (external writer during apply) -> WHOLE-RUN 
     assert.ok(fs.existsSync(zetaPath), 'the delete never landed');
     const slugDir = path.join(estate.archiveDir, ccProjectSlug(proj));
     const gzLeft = fs.existsSync(slugDir) ? fs.readdirSync(slugDir).filter((n) => n.endsWith('.gz')) : [];
-    assert.deepStrictEqual(gzLeft, [], 'this run\'s stray .gz cleaned on failure');
+    // The topic the other writer changed keeps its copy: its path no longer holds the copied bytes.
+    assert.strictEqual(gzLeft.length, 1, `only the copy of the changed topic stays: ${gzLeft}`);
+    assert.ok(zlib.gunzipSync(fs.readFileSync(path.join(slugDir, gzLeft[0]))).toString('utf8').startsWith('ZETA-ORIGINAL-BYTES'), 'it holds the topic as it was copied');
   } finally { clean(home, proj); }
 });
 
@@ -1542,7 +1544,7 @@ test('a topic that RE-TIER deleted and that does not stand in the store again ke
     const gz = gzOf(home);
     assert.strictEqual(gz.length, 1, 'its archive copy stays');
     assert.ok(zlib.gunzipSync(fs.readFileSync(gz[0])).toString('utf8').startsWith('ZETA-ORIGINAL-BYTES'), 'and holds the deleted topic');
-    assert.ok(res.error.includes('kept the archive copy of 1 topic(s) that do not stand in the store: ') && res.error.includes(gz[0]), res.error);
+    assert.ok(res.error.includes('kept the archive copy of 1 topic(s) that do not stand in the store as copied: ') && res.error.includes(gz[0]), res.error);
   } finally { fs.renameSync = real; clean(home, proj); }
 });
 
@@ -2597,4 +2599,71 @@ test('RE-TIER rollback after its commit: a copy it cannot put back is counted as
     assert.ok(failed >= 1, `a copy that could not be put back is counted as failed: ${failed}`);
     assert.strictEqual(fs.readFileSync(target, 'utf8'), 'the current text', 'the file is as it was');
   } finally { stand.restore(); fs.rmSync(proj, { recursive: true, force: true }); }
+});
+
+// An archive copy is removed only while the topic stands in the store with the copy's own bytes; a copy that cannot be removed
+// is named too.
+function atLastRecord(proj, at, fn) {
+  const real = fs.renameSync;
+  const tx = txDirFor(proj);
+  const journal = path.join(tx, 'journal.json');
+  fs.renameSync = (from, to) => {
+    if (to === journal && fs.readFileSync(from, 'utf8').includes('"status": "committed"')) {
+      at(tx);
+      throw Object.assign(new Error('simulated'), { code: 'EIO' });
+    }
+    return real.call(fs, from, to);
+  };
+  try { return fn(); } finally { fs.renameSync = real; }
+}
+
+test('a topic that stands with other bytes keeps its archive copy, and the answer says where', () => {
+  const { home, proj } = sandbox();
+  try {
+    const dir = seedMainStore(home, proj);
+    const zeta = path.join(dir, 'zeta-old.md');
+    const res = atLastRecord(proj, (tx) => {
+      const snap = path.join(tx, fs.readdirSync(tx).find((n) => n.startsWith('snap-')));
+      const row = JSON.parse(fs.readFileSync(path.join(snap, 'manifest.json'), 'utf8')).find((m) => m.original.endsWith('zeta-old.md'));
+      const other = fs.readFileSync(path.join(snap, row.snap), 'utf8').replace('ZETA', 'BETA'); // same length, one word other
+      fs.rmSync(path.join(snap, row.snap));
+      fs.writeFileSync(zeta, other);
+    }, () => runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home), now: Date.now() }));
+    const gz = gzOf(home);
+    assert.strictEqual(gz.length, 1, `the copy stays: ${runRetierReport(res)}`);
+    assert.ok(zlib.gunzipSync(fs.readFileSync(gz[0])).toString('utf8').startsWith('ZETA-ORIGINAL-BYTES'));
+    assert.ok(res.error.includes('kept the archive copy of 1 topic(s) that do not stand in the store as copied: ') && res.error.includes(gz[0]), res.error);
+  } finally { clean(home, proj); }
+});
+
+test('a copy that cannot be removed is named, although its topic stands', () => {
+  const { home, proj } = sandbox();
+  const realRm = fs.rmSync;
+  try {
+    seedMainStore(home, proj);
+    const res = atLastRecord(proj, () => {
+      fs.rmSync = (p, o) => { if (String(p).endsWith('.gz')) throw Object.assign(new Error('simulated'), { code: 'EPERM' }); return realRm.call(fs, p, o); };
+    }, () => runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home), now: Date.now() }));
+    fs.rmSync = realRm;
+    const gz = gzOf(home);
+    assert.strictEqual(gz.length, 1, runRetierReport(res));
+    assert.ok(res.error.includes('could not remove the archive copy of 1 topic(s), so it stays although the topic stands: ') && res.error.includes(gz[0]), res.error);
+  } finally { fs.rmSync = realRm; clean(home, proj); }
+});
+
+test('a run that stops at its move check after a copy was written says which archive copy it kept', () => {
+  const { home, proj } = sandbox();
+  try {
+    const dir = seedMainStore(home, proj);
+    const zeta = path.join(dir, 'zeta-old.md');
+    // a role store, read after the main store, whose index is one fenced block: the move check refuses to take lines out of it
+    const fenced = ['# Memory index', '', '```', ...bigIndex().split('\n').slice(2).filter(Boolean), '```', ''].join('\n');
+    write(path.join(proj, '.claude', 'agent-memory', 'role', 'MEMORY.md'), fenced);
+    const gzip = (buf) => { fs.writeFileSync(zeta, 'ANOTHER PROGRAM WROTE THIS\n'); return zlib.gzipSync(buf); };
+    const res = runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home), now: Date.now(), gzip });
+    assert.ok(res.error && res.error.startsWith('move-verify failed for '), runRetierReport(res));
+    const gz = gzOf(home);
+    assert.strictEqual(gz.length, 1, 'the copy stays');
+    assert.ok(res.error.includes('kept the archive copy of 1 topic(s) that do not stand in the store as copied: ') && res.error.includes(gz[0]), res.error);
+  } finally { clean(home, proj); }
 });

@@ -188,3 +188,8 @@ export function escapeShownPath(text) {
   for (const ch of String(text)) out += isRawControl(ch) || SHOWN_BY_CODE.test(ch) ? escapeText(ch.codePointAt(0)) : ch;
   return out;
 }
+// A path in double quotes, coded as escapeShownPath codes it, where a backslash that stands before what looks like a code, or
+// that ends the path, is itself shown by its code.
+export function quoteShownPath(text) {
+  return `"${escapeShownPath(String(text).replace(/\\(?=u[0-9a-fA-F]{4}|u\{|$)/g, '\\u005c'))}"`;
+}

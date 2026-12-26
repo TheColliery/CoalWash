@@ -28,7 +28,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { parseJsonc } from './jsonc.mjs';
 import { CONFIG_SCHEMA, validateValue, clampedRead } from './config-schema.mjs';
-import { escapeRawControls } from './receipt.mjs';
+import { escapeRawControls, quoteShownPath } from './receipt.mjs';
 import { oneLine } from './one-line.mjs';
 import { createRequire } from 'node:module';
 // The one walk that finds a project root, shared with the hooks' config loader and the class-B top walk (scripts/lib/project-root.cjs,
@@ -653,29 +653,31 @@ export function projectRootFor(startDir = process.cwd(), home = os.homedir(), { 
 // The NOT READ notice (SessionStart only, outside home only): when the walk before this one, which counted a config file above the
 // start folder with no owner check, picks a folder the walk now does not, say so once, in one line. Nothing when that walk picks no
 // folder, and nothing inside home, where the two walks agree.
-export function movedRootNotice({ cwd = process.cwd(), home = os.homedir() } = {}) {
+export function movedRootNotice({ cwd = process.cwd(), home = os.homedir(), platform } = {}) {
   const homeAbs = physical(home);
   if (isInside(physical(cwd), homeAbs)) return null;
   const bases = claudeBaseDirs(home).map(physicalDir);
   const isBase = (d) => bases.some((b) => pathWithin(d, b, true) && pathWithin(b, d, true));
-  const hasMarker = (dir) => !isBase(dir) && ROOT_MARKERS.some((m) => fs.existsSync(path.join(dir, m)));
-  const old = findMarkedRoot(cwd, home, hasMarker, true);
-  if (!old) return null; // hasMarker refuses a configuration folder, so the walk never returns one: nothing to say
-  const now = findProjectRoot(cwd, home);
+  const walkOld = (markers) => findMarkedRoot(cwd, home, (dir) => !isBase(dir) && markers.some((m) => fs.existsSync(path.join(dir, m))), true);
+  // Antigravity's project is the repository first (findAgProjectRoot), so the earlier folder is looked for the same way there.
+  const old = (platform === 'antigravity' && walkOld(['.git'])) || walkOld(ROOT_MARKERS);
+  if (!old) return null; // the walk never returns a configuration folder, so there is nothing to say
+  const now = projectRootFor(cwd, home, { platform });
+  const q = quoteShownPath; // every path below is shown as data, in quotes
   if (physical(old) === physical(now)) return null;
   const oneLineNotice = (s) => oneLine(s, Infinity); // the shared escape (one-line.mjs): never cut, a notice names the whole folder
   const oldGit = path.join(old, '.git');
   if (fs.existsSync(oldGit)) {
     // ownedByRunner is false where no owner can be read, so there the sentence below stays the one it always was.
     if (ownedByRunner(old, oldGit)) {
-      return oneLineNotice(`[CoalWash] NOT READ: ${old} is your git repository, but the project folder is now ${now}, which holds its own .git. If ${old} is your project, start the session in it.`);
+      return oneLineNotice(`[CoalWash] NOT READ: ${q(old)} is your git repository, but the project folder is now ${q(now)}, which holds its own .git. If ${q(old)} is your project, start the session in it.`);
     }
-    return oneLineNotice(`[CoalWash] NOT READ: ${old} has a .git but could not be confirmed as yours, so no config or state is read from it; the project folder is now ${now}. If ${old} is your project, start the session in it.`);
+    return oneLineNotice(`[CoalWash] NOT READ: ${q(old)} has a .git but could not be confirmed as yours, so no config or state is read from it; the project folder is now ${q(now)}. If ${q(old)} is your project, start the session in it.`);
   }
   const outside = path.dirname(homeAbs) === homeAbs
-    ? `${old} is not counted as inside your home folder, which is the top folder of the disk`
-    : `${old} is outside your home folder`;
-  return oneLineNotice(`[CoalWash] NOT READ: ${outside}, so a config file there no longer marks the project; the project folder is now ${now}. If ${old} is your project, run git init in it and start the session there: its config and state then count again. Otherwise put the config at ${path.join(now, '.claude', 'coal', 'coalwash.json')}.`);
+    ? `${q(old)} is not counted as inside your home folder, which is the top folder of the disk`
+    : `${q(old)} is outside your home folder`;
+  return oneLineNotice(`[CoalWash] NOT READ: ${outside}, so a config file there no longer marks the project; the project folder is now ${q(now)}. If ${q(old)} is your project, make that folder a git repository of your own, then start the session there: its config and state then count again. Otherwise put the config at ${q(path.join(now, '.claude', 'coal', 'coalwash.json'))}.`);
 }
 // Namespace campaign (#69+#39, owner-designated 2026-08-08). Per-project
 // config lives under an agent dir, never bare at the project root any more.
@@ -721,25 +723,29 @@ const AGENT_DIR_ORDER = ['.claude', '.agents', '.gemini'];
 // the candidate list without paying a second marker walk for it -- see
 // discoverIgnoredConfigs' own cost note below, which this split is what makes
 // TRUE rather than merely asserted.
-function candidatesForRoot(root) {
+function candidatePaths(root) {
   const candidates = AGENT_DIR_ORDER.map((d) => path.join(root, d, 'coal', 'coalwash.json'));
   candidates.push(path.join(root, '.claude', '.coalwash.json')); // LEGACY (nested)
   candidates.push(path.join(root, '.coalwash.json')); // LEGACY (root), always last
   return candidates;
 }
+// The candidates a project's config can be read from: a settings folder's global config file is not one of them.
+function candidatesForRoot(root, home) {
+  return candidatePaths(root).filter((c) => !(pathExists(c) && isSettingsConfig(c, home)));
+}
 // 29j (ruling 5): the platform picks the root the walk starts from (projectRootFor); without it, the Claude Code walk it was.
 export function projectConfigCandidates(cwd = process.cwd(), home = os.homedir(), opts = {}) {
-  return candidatesForRoot(projectRootFor(cwd, home, opts));
+  return candidatesForRoot(projectRootFor(cwd, home, opts), home);
 }
 // The walk's ONE selection rule: the first candidate that exists (lstat, so a directory or a link WINS),
 // else candidate 0 -- nothing found anywhere, so the own-dir is both the read and the write target. Shared by
 // projectConfigPath and loadMergedConfigReport (UMB-174 b), so the two can never select differently.
-function pickCandidate(candidates) {
-  for (const c of candidates) if (pathExists(c)) return c;
+function pickCandidate(candidates, home) {
+  for (const c of candidates) if (pathExists(c) && !isSettingsConfig(c, home)) return c;
   return candidates[0];
 }
 export function projectConfigPath(cwd = process.cwd(), home = os.homedir()) {
-  return pickCandidate(projectConfigCandidates(cwd, home));
+  return pickCandidate(projectConfigCandidates(cwd, home), home);
 }
 
 // UMB-133 hole (2), the migration-notice half: which candidate did the walk
@@ -752,7 +758,7 @@ export function projectConfigResolution(cwd = process.cwd(), home = os.homedir()
   const candidates = projectConfigCandidates(cwd, home, opts);
   const canonicalCount = AGENT_DIR_ORDER.length;
   for (let i = 0; i < candidates.length; i++) {
-    if (pathExists(candidates[i])) return { path: candidates[i], legacy: i >= canonicalCount };
+    if (pathExists(candidates[i]) && !isSettingsConfig(candidates[i], home)) return { path: candidates[i], legacy: i >= canonicalCount };
   }
   return null;
 }
@@ -788,12 +794,12 @@ export function projectConfigResolution(cwd = process.cwd(), home = os.homedir()
 // return -- a number published without its instrument is a property of one
 // harness, so it is not pinned here.
 export function discoverIgnoredConfigs(cwd = process.cwd(), home = os.homedir(), root = findProjectRoot(cwd, home)) {
-  const candidateSet = new Set(candidatesForRoot(root));
+  const candidateSet = new Set(candidatePaths(root)); // pure path arithmetic: this probe resolves a path only for a file that exists
   const ignored = [];
   for (const d of AGENT_DIR_ORDER) {
     const p = path.join(root, d, '.coalwash.json');
     if (candidateSet.has(p)) continue; // .claude's own nested-legacy IS a candidate
-    if (pathExists(p)) ignored.push(p);
+    if (pathExists(p) && !isSettingsConfig(p, home)) ignored.push(p); // a settings file is not a misplaced project config
   }
   return ignored;
 }
@@ -1384,7 +1390,7 @@ export function loadMergedConfigReport({ cwd = process.cwd(), home = os.homedir(
   // CWK-137: the project config is repo-derived -- contained in its project root.
   // 29h F422-1: the AG route reads the project config from the repository root it measures, never a subfolder that carries a CC marker.
   const root = projectRootFor(cwd, home, { platform });
-  const pPath = pickCandidate(candidatesForRoot(root));
+  const pPath = pickCandidate(candidatesForRoot(root, home), home);
   const p = readJsonc(pPath, root);
   const unreadable = [];
   if (g.unreadable) unreadable.push({ tier: 'global', path: gPath, reason: g.reason });
@@ -1462,4 +1468,33 @@ function offModeSource({ g, gPath, p, pPath, cfg }) {
 
 export function loadMergedConfig(opts = {}) {
   return loadMergedConfigReport(opts).cfg;
+}
+
+// The folders that hold the user's own settings: every configured Claude Code folder, and ~/.claude, which stays the user's own
+// when another folder is configured. Folders are compared by their physical path; when one of the two cannot be resolved, only an
+// identical plain spelling matches. ~/.claude/coal/coalwash.json stays readable: CoalWash itself writes it there as the config of
+// a session at home, so an "off" or a localOnly it holds goes on counting.
+function settingsFolders(home) {
+  return [...claudeBaseDirs(home), path.join(home, '.claude')];
+}
+function physicalPair(a, b) {
+  const x = canonicalOrNull(a);
+  const y = canonicalOrNull(b);
+  return x && y ? [x, y] : null;
+}
+function sameFolder(a, b) {
+  const pair = physicalPair(a, b);
+  return pair ? pathWithin(pair[0], pair[1], true) && pathWithin(pair[1], pair[0], true) : path.resolve(a) === path.resolve(b);
+}
+// The global config file of a settings folder: never a project's config, never a misplaced one.
+function isSettingsConfig(candidate, home) {
+  return path.basename(candidate) === '.coalwash.json' && settingsFolders(home).some((f) => sameFolder(path.dirname(candidate), f));
+}
+// Is this project folder one of the user's own: the home folder, or inside a settings folder?
+export function holdsOwnSettings(root, home = os.homedir()) {
+  return sameFolder(root, home) || settingsFolders(home).some((f) => {
+    if (!sameFolder(root, f) && pathExists(path.join(root, '.git'))) return false; // a repository of its own below one is a project
+    const pair = physicalPair(root, f);
+    return pair ? pathWithin(pair[0], pair[1], true) : path.resolve(root) === path.resolve(f);
+  });
 }

@@ -249,7 +249,7 @@ async function handleSessionStart(input, opts = {}) {
   // The project root moved: a config above the start folder that the walk no longer reads is named once (order 1320 notice).
   // Fail-silent (order 1328): the notice is optional; a failure in it costs the notice only, never the gauge that follows.
   let moved = null;
-  try { moved = movedRootNotice({ cwd: process.cwd(), home: os.homedir() }); } catch { /* fail-silent: the notice is optional */ }
+  try { moved = movedRootNotice({ cwd: process.cwd(), home: os.homedir(), platform: opts.platform }); } catch { /* fail-silent: the notice is optional */ }
   if (moved) notices.push(moved);
   const mode = clampedRead(cfg, 'coalwashMode');
   if (mode === 'off') {

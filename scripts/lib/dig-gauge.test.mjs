@@ -203,7 +203,7 @@ test('5. never-block: a CRUSHING verdict exits 0 (report-only) — declining pro
 
     const none = run(proj, home, ['dig-gauge']);
     assert.strictEqual(none.status, 1, 'a missing candidate list is a usage error (fail loud)');
-    assert.match(none.stderr, /usage: node scripts\/lib\/cli\.mjs gauge/);
+    assert.match(none.stderr, /usage: cli\.mjs <command>/);
   } finally { fs.rmSync(home, { recursive: true, force: true }); fs.rmSync(proj, { recursive: true, force: true }); }
 });
 

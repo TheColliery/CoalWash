@@ -1023,11 +1023,22 @@ export function runRetier({
   if (!lock.acquired) return { ok: false, deferred: true, error: lock.reason };
   const gzWritten = [];
   const topicOf = new Map(); // archive copy -> the topic it was made from
-  // A copy goes only while its topic stands in the store: a topic that is not there may have no other copy. Returns the sentence that names what stayed.
+  // A copy goes only while its topic's path holds a plain file with the copy's own bytes; anything else, or any doubt, keeps it.
+  // Returns the sentences that name what stayed.
+  const sameAsTopic = (gz) => {
+    try {
+      const z = fs.lstatSync(topicOf.get(gz));
+      if (!z.isFile() || z.size > MAX_DOC_BYTES || fs.lstatSync(gz).size > 2 * MAX_DOC_BYTES) return false;
+      const topic = fs.readFileSync(topicOf.get(gz));
+      return zlib.gunzipSync(fs.readFileSync(gz), { maxOutputLength: topic.length + 1 }).equals(topic);
+    } catch { return false; }
+  };
   const rmGz = () => {
     const stayed = [];
-    for (const g of gzWritten) { if (!fs.existsSync(topicOf.get(g))) { stayed.push(g); continue; } try { fs.rmSync(g, { force: true }); } catch {} }
-    return stayed.length ? ` RE-TIER kept the archive copy of ${stayed.length} topic(s) that do not stand in the store: ${stayed.join(', ')}.` : '';
+    const stuck = [];
+    for (const g of gzWritten) { if (!sameAsTopic(g)) { stayed.push(g); continue; } try { fs.rmSync(g, { force: true }); } catch { stuck.push(g); } }
+    return (stayed.length ? ` RE-TIER kept the archive copy of ${stayed.length} topic(s) that do not stand in the store as copied: ${stayed.join(', ')}.` : '')
+      + (stuck.length ? ` RE-TIER could not remove the archive copy of ${stuck.length} topic(s), so it stays although the topic stands: ${stuck.join(', ')}.` : '');
   };
   // THE FENCE (fire 119, 18a): this run's global lock can be taken over once it is LOCK_STALE_MS old. Before each write the
   // run re-reads it, and a robbed run stops with no clean-up and no rollback (either could undo or overwrite what the new
@@ -1107,9 +1118,9 @@ export function runRetier({
         const overflowNext = base + p.hop1.movedLines.join('\n') + '\n';
         const mv = moveVerify({ origIndex: st.indexText, indexNew: p.hop1.indexNew, overflowText: overflowNext, movedLines: p.hop1.movedLines });
         if (!mv.ok) {
-          rmGz();
+          const stayed = rmGz();
           const why = mv.missing.length ? `moved line(s) missing from overflow: ${mv.missing.length}` : `union gate drops: ${mv.unionDrops.map((d) => `${d.type}:${d.value}`).slice(0, 5).join(', ')}`;
-          return { ok: false, error: `move-verify failed for ${st.indexPath} — nothing applied (fail-closed): ${why}` };
+          return { ok: false, error: `move-verify failed for ${st.indexPath} — nothing applied (fail-closed): ${why}${stayed}` };
         }
         for (const d of checkFidelity(st.indexText, p.hop1.indexNew).drops) approvedDrops.push(`${d.type}:${d.value}`);
         actions.push({ type: 'rewrite', path: st.indexPath, content: p.hop1.indexNew, expectedOrig: st.indexText });
@@ -1179,8 +1190,8 @@ export function runRetier({
       }
     }
     if (!actions.length) {
-      rmGz();
-      return { ok: false, refused: true, reason: 'over-arm but nothing demotable — the gated wash (condense-via-gate, human-adjudicated) is the next lever; RE-TIER never auto-condenses', env, kept };
+      const stayed = rmGz();
+      return { ok: false, refused: true, reason: `over-arm but nothing demotable — the gated wash (condense-via-gate, human-adjudicated) is the next lever; RE-TIER never auto-condenses${stayed}`, env, kept };
     }
 
     // NAMED DIVERGENCE (one-flock: RE-TIER carries NO estate.runBudget, unlike
@@ -1366,7 +1377,7 @@ function retierReportBody(res) {
   for (const s of res.stores) {
     lines.push(`  ${escapeRawControls(String(s.label))}: index ~${s.indexTokensBefore} -> ~${s.indexTokensAfter} tok${s.shortfall ? ' (still over fill — the gated wash is the next lever)' : ''} · ${s.topicsArchived} topic(s) -> archive`);
   }
-  lines.push(`  undo: snapshot ${show(res.snapshotDir)} · archived topics restore via cli.mjs estate-restore <retier-id> (${res.indexRows} dig row(s) appended)`);
+  lines.push(`  undo: snapshot ${show(res.snapshotDir)} · archived topics restore via CoalWash's estate-restore command, <retier-id> (${res.indexRows} dig row(s) appended)`);
   for (const k of res.kept) lines.push(`  KEPT ${show(k.path)}: ${show(k.reason)}`);
   // WAVE-16 finding 2: render applyPlan's per-file refusals here too — the
   // same reason KEPT is rendered above (a per-file exclusion the operator

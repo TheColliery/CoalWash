@@ -2086,3 +2086,81 @@ test('study row 7 (Y): the first project config candidate for a start in a confi
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+// The global config file of a settings folder is the user's own: it is never read as a project's config. A home with the user's own
+// settings file, seen from several working folders; a project below home is the control.
+const OWN = '{\n  "language": "th",\n  "coalwashMode": "off",\n  "localOnly": true\n}\n';
+function ownLayout(o) {
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cw-own-')));
+  const put = (f, s) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, s); };
+  const dot = path.join(home, '.claude');
+  const global = path.join(dot, '.coalwash.json');
+  put(global, o.alt ? OWN.replace('"th"', '"de"') : OWN);
+  let cfg = dot;
+  if (o.alt) { cfg = path.join(home, 'alt'); put(path.join(cfg, '.coalwash.json'), OWN); }
+  let cwd = home;
+  if (o.git) fs.mkdirSync(path.join(home, '.git'));
+  if (o.md) put(path.join(home, 'CLAUDE.md'), '# home\n');
+  if (o.sub) { cwd = path.join(home, o.sub); fs.mkdirSync(cwd); }
+  if (o.dot) cwd = dot;
+  return { home, cfg, cwd, global };
+}
+function withSettings(cfg, fn) {
+  const prev = process.env.CLAUDE_CONFIG_DIR;
+  try { process.env.CLAUDE_CONFIG_DIR = cfg; return fn(); }
+  finally { if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev; }
+}
+for (const [name, o] of [
+  ['home', {}],
+  ['an unmarked folder below a home that holds a .git', { git: true, sub: 'plain' }],
+  ['an unmarked folder below a home that holds a CLAUDE.md', { md: true, sub: 'plain' }],
+  ['~/.claude as the working folder', { dot: true }],
+  ['home, with another settings folder in force', { alt: true }],
+]) {
+  test(`your own settings file is never a project config: ${name}`, () => {
+    const s = ownLayout(o);
+    try {
+      withSettings(s.cfg, () => {
+        const found = projectConfigResolution(s.cwd, s.home);
+        assert.strictEqual(found, null, `no project config here, found ${found && found.path}`);
+        assert.ok(!projectConfigCandidates(s.cwd, s.home).includes(s.global), 'the file is not a candidate');
+        assert.deepStrictEqual(discoverIgnoredConfigs(s.cwd, s.home, ConfigLoad.projectRootFor(s.cwd, s.home)), [], 'nor called misplaced');
+        const merged = loadMergedConfig({ cwd: s.cwd, home: s.home });
+        assert.strictEqual(merged.coalwashMode, 'off', 'the user\'s own mode holds');
+        assert.strictEqual(merged.language, 'th', 'only the folder in force speaks');
+      });
+    } finally { clean(s.home); }
+  });
+}
+test('your own settings file is never a project config: a project below home keeps its own (control)', () => {
+  const s = ownLayout({});
+  try {
+    const proj = path.join(s.home, 'proj');
+    fs.mkdirSync(path.join(proj, '.git'), { recursive: true });
+    fs.writeFileSync(path.join(proj, '.coalwash.json'), '{ "language": "zz" }\n');
+    withSettings(s.cfg, () => {
+      const found = projectConfigResolution(proj, s.home);
+      assert.deepStrictEqual(found, { path: path.join(proj, '.coalwash.json'), legacy: true });
+      assert.strictEqual(loadMergedConfig({ cwd: proj, home: s.home }).language, 'zz');
+    });
+  } finally { clean(s.home); }
+});
+test('at home, config-status offers no move of your own settings file', () => {
+  const s = ownLayout({});
+  try {
+    const proj = path.join(s.home, 'proj');
+    fs.mkdirSync(path.join(proj, '.git'), { recursive: true });
+    const env = { ...process.env, HOME: s.home, USERPROFILE: s.home, CLAUDE_CONFIG_DIR: s.cfg, TEMP: s.home, TMP: s.home, TMPDIR: s.home };
+    delete env.CLAUDE_PROJECT_DIR;
+    const cli = path.join(path.dirname(fileURLToPath(import.meta.url)), 'cli.mjs');
+    const out = execSync(`"${process.execPath}" "${cli}" config-status`, { cwd: s.home, env, encoding: 'utf8', timeout: 30000 });
+    const named = /LEGACY path \((.*?)\); canonical/.exec(out);
+    if (named) {
+      const to = path.join(s.home, '.claude', 'coal', 'coalwash.json');
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      fs.renameSync(named[1], to);
+    }
+    withSettings(s.cfg, () => assert.strictEqual(loadMergedConfig({ cwd: proj, home: s.home }).coalwashMode, 'off'));
+    assert.strictEqual(named, null, 'no move is offered for your own settings file');
+  } finally { clean(s.home); }
+});
