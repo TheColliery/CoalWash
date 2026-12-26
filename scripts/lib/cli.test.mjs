@@ -480,7 +480,7 @@ test('an unknown/missing subcommand fails LOUD: usage on stderr, exit 1', () => 
     for (const args of [[], ['wash']]) {
       const r = run(proj, home, args);
       assert.strictEqual(r.status, 1);
-      assert.match(r.stderr, /usage: node scripts\/lib\/cli\.mjs gauge/);
+      assert.match(r.stderr, /usage: cli\.mjs <command>/);
     }
   } finally { clean(home, proj); }
 });
@@ -536,7 +536,7 @@ test('restore: a missing id argument is a usage error — exit 1, usage on stder
   try {
     const r = run(proj, home, ['restore']);
     assert.strictEqual(r.status, 1);
-    assert.match(r.stderr, /usage: node scripts\/lib\/cli\.mjs gauge \[--json\] \| restore <id>/);
+    assert.match(r.stderr, /usage: cli\.mjs <command>, run by its full path from the project's folder\. Commands: gauge \[--json\] \| restore <id>/);
   } finally { clean(home, proj); }
 });
 
@@ -824,7 +824,7 @@ test('r34c: invoked through a directory junction, the CLI still runs (no subcomm
     timeout: 20000,
   });
   assert.strictEqual(r.status, 1, `through the junction: exit ${r.status}, output ${JSON.stringify(r.stdout + r.stderr)}`);
-  assert.match(r.stderr, /^usage: node scripts\/lib\/cli\.mjs/);
+  assert.match(r.stderr, /^usage: cli\.mjs <command>/);
 });
 
 // ---------------------------------------------------------------------------

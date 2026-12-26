@@ -25,6 +25,7 @@ const ALLOW = new Map([
   ['[FAT_TOKENS_OR_NULL]', 'a token estimate the engine itself computed and printed as a number, or null; no outsider text reaches it'],
   ['<path>', 'a folder the user names in the request for configure.mjs (the archive folder), never a file name a repository wrote'],
   ['<flags>', 'configure flags the user asks for; keys and values come from the config schema'],
+  ['<clone>', 'the user\'s own clone of this repository, a folder the user made and named; for configure.mjs only'],
 ]);
 
 // A slot is an angle-bracket name, a bracketed name (hyphens and spaces included), a shell variable, or a brace name.
@@ -62,8 +63,8 @@ function scanText(text, file) {
   const findings = [];
   for (const span of commandSpans(text)) {
     for (const m of span.text.matchAll(PLACEHOLDER)) {
-      // <path> is allowed only where configure.mjs is the command: the archive folder it names is the user's own choice.
-      const allowed = ALLOW.has(m[0]) && (m[0] !== '<path>' || /configure\.mjs/.test(span.text));
+      // <path> and <clone> are allowed only where configure.mjs is the command: the folders they name are the user's own choice.
+      const allowed = ALLOW.has(m[0]) && (!['<path>', '<clone>'].includes(m[0]) || /configure\.mjs/.test(span.text));
       if (!allowed) findings.push({ file, line: span.line, token: m[0] });
     }
   }
@@ -125,7 +126,8 @@ test('the slot scan flags a restore value written as a shell variable, a brace, 
   }
 });
 
-test('a <path> slot is allowed only in a span that runs configure.mjs (dirty fixture)', () => {
+test('a <path> or <clone> slot is allowed only in a span that runs configure.mjs (dirty fixture)', () => {
+  assert.deepStrictEqual(scanText('```bash\nnode "<clone>/scripts/lib/cli.mjs" gauge\n```', 'fixture').map((x) => x.token), ['<clone>']);
   assert.deepStrictEqual(scanText('```bash\nnode [LIB]/cli.mjs anchor-diff <path>\n```', 'fixture').map((x) => x.token), ['<path>']);
   assert.deepStrictEqual(scanText('```bash\nnode [LIB]/cli.mjs dig-gauge <path>\n```', 'fixture').map((x) => x.token), ['<path>']);
   assert.deepStrictEqual(scanText('```bash\nnode [LIB]/configure.mjs <path>\n```', 'fixture'), []);
@@ -134,4 +136,44 @@ test('a <path> slot is allowed only in a span that runs configure.mjs (dirty fix
 test('the slot scan passes a restore line that takes its value from a file (clean fixture)', () => {
   const clean = ['```bash', 'node [LIB]/cli.mjs restore --from [FILE] > recovered.md', 'node "[LIB]/cli.mjs" writeguard-restore --from [FILE] --out [FILE].restored', '```'].join('\n');
   assert.deepStrictEqual(scanText(clean, 'fixture'), []);
+});
+
+// T-START: every command line the plugin ships or prints starts a script by its full path (or a placeholder that stands for one),
+// and a printed line names a CoalWash command by its verb, with no file name for the reader to complete.
+const PROGRAM_START = /(?<![\w.\/\\-])(?:node|npm|npx|sh|bash|pwsh|powershell|python3?)(?:\.exe)?[ \t]+(?:-{1,2}[\w-]+(?:=\S+)?[ \t]+)*["'`]?([^\s`'",;)|]+\.(?:mjs|cjs|js|sh|ps1|cmd|bat|py))(?![\w])/g;
+const FULL_OR_PLACEHOLDER = /^(?:[A-Za-z]:[\\\/]|[\/%~<\[]|\$)/;
+const VERBS = 'gauge|restore|return-leave|writeguard-list|writeguard-restore|anchor-diff|estate|estate-scan|estate-run|estate-search|estate-restore|retier-scan|retier-run|dig-gauge|estate-evidence|config-status';
+const BARE_CLI = new RegExp(`(?<![\\w.\\/\\\\-])cli\\.mjs["']?[ \\t]+(?:${VERBS})(?![\\w-])`, 'g');
+// Exempt by name, with the reason.
+const EXEMPT = [
+  ['hooks.json', /node hooks\/ag-conductor\.js/, 'Antigravity starts these from the folder that holds hooks.json'],
+  ['skills/coalwash/references/method.md', /node cli\.mjs neutralScan/, 'the sentence says that no such command exists'],
+];
+
+function startFindings(rel, text, code, lex) {
+  const units = code
+    ? lex(text).filter((t) => t.k === 'str' || t.k === 'tpl').map((t) => ({ line: t.ln, text: t.v }))
+    : text.split(/\r?\n/).map((l, i) => ({ line: i + 1, text: l }));
+  const out = [];
+  for (const u of units) {
+    const found = [...u.text.matchAll(PROGRAM_START)].filter((m) => !FULL_OR_PLACEHOLDER.test(m[1]));
+    if (code) found.push(...u.text.matchAll(BARE_CLI));
+    for (const m of found) {
+      if (!EXEMPT.some(([file, re]) => file === rel && re.test(u.text))) out.push(`${rel}:${u.line} ${m[0]}`);
+    }
+  }
+  return out;
+}
+
+test('every command line the plugin ships or prints starts a script by its full path', async () => {
+  const { lex } = await import('./git-env-census.mjs');
+  for (const [planted, code] of [['run `node scripts/a.mjs x`', false], ['const a = `use: cli.mjs restore --from <file>`;', true]]) {
+    assert.strictEqual(startFindings('planted', planted, code, lex).length, 1, `the scan sees ${planted}`);
+  }
+  const root = path.join(REPO, 'plugin');
+  const all = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? all(path.join(dir, e.name)) : [path.join(dir, e.name)]));
+  const files = all(root).filter((f) => !/\.(png|ico|jpe?g|gif)$/i.test(f)).sort();
+  assert.ok(files.length >= 40, `the scan reached ${files.length} shipped file(s)`);
+  const findings = files.flatMap((f) => startFindings(path.relative(root, f).split(path.sep).join('/'), fs.readFileSync(f, 'utf8'), /\.[cm]?js$/.test(f), lex));
+  assert.deepStrictEqual(findings, []);
 });

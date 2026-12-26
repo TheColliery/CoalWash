@@ -2,6 +2,23 @@
 
 All notable changes to CoalWash are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/) (the version lives in `.claude-plugin/plugin.json`).
 
+## [1.23.6] - 2026-12-26
+
+A security fix: update now, on every system
+
+### Security
+
+- This release addresses further security faults. Update now, on every system. We know of no use of them. The fault that 1.23.4 did not fully resolve is still not fully resolved; a further update will follow.
+
+### Changed
+
+- The README and the skill give commands with the full path of the script. Type them in your project's folder.
+- The project config script writes nothing when the project of the folder you start it in is your home folder or a settings folder, and says what to do: use `--global` to change your own settings, or start the script in the project's folder.
+- In a session that starts in your home folder, CoalWash reads the settings in force and no global settings file of another settings folder. Where it was silent there before, it can be at work now: an archive run you start there moves that folder's old sessions into the archive, and they can be restored from it. `coalwashMode` set to `off` in your settings keeps it off there.
+- The line at session start about a moved project folder is worded anew and shows each folder name in double quotes.
+- The project config script prints its usage and examples with the full path of the script.
+- When a RE-TIER run is undone, it keeps more archive copies than before and names each copy it keeps.
+
 ## [1.23.5] - 2026-12-25
 
 A security fix: update now, on every system

@@ -18,6 +18,7 @@ import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { sweepWriteguard } from './writeguard.mjs';
+import { quoteShownPath } from './receipt.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(here, '..', '..');
@@ -537,4 +538,34 @@ test('F415-2 the AG airbag snapshots project rule files and never a file under ~
     await routeIn(home, toolPayload(repo, 'edit_file', { Path: path.join(repo, 'GEMINI.md') }), 'PreToolUse', { agDiscovery: true });
     assert.ok(snapshotNames(wgRoot(repo)).some((n) => n.startsWith('GEMINI.md--')), 'control: the project GEMINI.md is snapshotted');
   } finally { clean(home, repo); }
+});
+
+test('the start notice on Antigravity, through the real hook, speaks of the repository and not of a marked folder inside it', () => {
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwag-home-')));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwag-line-')));
+  try {
+    const repo = path.join(root, 'R');
+    const room = path.join(repo, 'room');
+    const start = path.join(room, 'src');
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    fs.mkdirSync(start, { recursive: true });
+    fs.writeFileSync(path.join(room, 'CLAUDE.md'), '# room');
+    // the repository reads as another owner's to the child, on every platform
+    const stand = path.join(home, 'owner-stand-in.cjs');
+    fs.writeFileSync(stand, [
+      "const fs = require('node:fs'); const path = require('node:path');",
+      'const other = path.resolve(process.env.CW_OTHER_OWNER);',
+      'process.getuid = () => 1000;',
+      'const realLstat = fs.lstatSync;',
+      'fs.lstatSync = function (p, o) { const st = realLstat.call(this, p, o); if (st) st.uid = path.resolve(String(p)) === other ? 2000 : 1000; return st; };',
+    ].join(String.fromCharCode(10)));
+    const r = spawnSync(process.execPath, [...PIN, '--require', stand, AG_HOOK, 'SessionStart'], {
+      cwd: start, encoding: 'utf8', timeout: 20000, input: JSON.stringify(commonPayload(start)),
+      env: { ...sandboxEnv(home), CLAUDE_PROJECT_DIR: '', CW_OTHER_OWNER: path.join(repo, '.git') },
+    });
+    assert.strictEqual(r.status, 0, r.stderr);
+    const said = r.stdout.split(String.fromCharCode(10)).filter(Boolean).flatMap((l) => JSON.parse(l).injectSteps.map((s) => s.ephemeralMessage)).join(' ');
+    assert.ok(said.includes('NOT READ') && said.includes(quoteShownPath(repo)), `the notice names the repository: ${r.stdout}`);
+    assert.ok(!said.includes(quoteShownPath(room)), said);
+  } finally { clean(home, root); }
 });

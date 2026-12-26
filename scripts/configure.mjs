@@ -80,10 +80,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CONFIG_SCHEMA, RETIRED_KEYS, validateValue, validateConfig } from './lib/config-schema.mjs';
 import { parseJsonc } from './lib/jsonc.mjs';
-import { projectConfigPath, projectConfigCandidates, globalConfigPath, loadMergedConfig, findProjectRoot, repoReadOutcome, MAX_CONFIG_BYTES, GLOBAL_ONLY_KEYS, PROJECT_BOUNDED_KEYS } from './lib/config-load.mjs';
+import { projectConfigPath, projectConfigCandidates, globalConfigPath, loadMergedConfig, findProjectRoot, holdsOwnSettings, repoReadOutcome, MAX_CONFIG_BYTES, GLOBAL_ONLY_KEYS, PROJECT_BOUNDED_KEYS } from './lib/config-load.mjs';
 import { plainShellArg } from './lib/ask.mjs';
 import { writeRepoFile, RepoWriteRefused, readOnlyRefusal, replaceFile, fileModeOr600 } from './lib/repo-fs.mjs';
-import { escapeRawControls } from './lib/receipt.mjs';
+import { escapeRawControls, quoteShownPath } from './lib/receipt.mjs';
 
 // Prototype-pollution guard. `parseJsonc` already drops these at PARSE (so a
 // poisoned file on disk cannot reach us), and the flag map is built from the
@@ -127,11 +127,13 @@ const ROWS = flattenSchema(CONFIG_SCHEMA);
 const LEAVES = ROWS.filter((r) => r.kind === 'leaf');
 // The widest flag today is --estate.runBudget.maxSessionsPerRun (35 chars).
 const PAD = 2 + Math.max(...LEAVES.map((r) => r.flagKey.length + 2), 10);
+// How a printed command line starts this script: by its own full path, shown as data.
+const SELF = `node ${quoteShownPath(fileURLToPath(import.meta.url))}`;
 
 function printHelp() {
   const lines = [
     'CoalWash Configurator Utility',
-    'Usage: node scripts/configure.mjs [options]',
+    `Usage: ${SELF} [options]`,
     '',
     'Options:',
   ];
@@ -157,9 +159,9 @@ function printHelp() {
   lines.push('  bandmap      comma-separated band=value pairs, e.g. obese=quick,full=full (unnamed bands keep their current value)');
   lines.push('');
   lines.push('Examples:');
-  lines.push('  node scripts/configure.mjs --coalwashMode manual --language th');
-  lines.push('  node scripts/configure.mjs --estate.digCrush.pileTok 60000');
-  lines.push('  node scripts/configure.mjs --global --updateMode auto');
+  lines.push(`  ${SELF} --coalwashMode manual --language th`);
+  lines.push(`  ${SELF} --estate.digCrush.pileTok 60000`);
+  lines.push(`  ${SELF} --global --updateMode auto`);
   console.log(lines.join('\n'));
 }
 
@@ -345,7 +347,7 @@ function main() {
   const globalIdx = args.indexOf('--global');
   const isGlobal = globalIdx !== -1;
   if (isGlobal) args.splice(globalIdx, 1);
-
+  if (!isGlobal && holdsOwnSettings(findProjectRoot(process.cwd()))) { console.error("the project of this folder is your home folder or a settings folder, which holds your own settings; nothing was written. Use --global to change them for every project, or start in the project's own folder."); process.exitCode = 1; return; }
   const found = isGlobal ? globalConfigPath() : projectConfigPath(process.cwd());
   // The READ path is where the loader looks. The WRITE path is the same file
   // when one exists, else the first-write home above. `projectConfigPath`
@@ -696,7 +698,7 @@ export function clampWarningLines(c) {
   // The hint is meant to be copied into a shell, so the value prints only when a shell reads it as one plain word (ask.mjs plainShellArg).
   const rawValue = typeof c.wrote === 'string' ? c.wrote : JSON.stringify(c.wrote);
   const hintValue = plainShellArg(String(rawValue)) ? `"${rawValue}"` : '<the value above>';
-  lines.push(`      node scripts/configure.mjs --global --${escapeRawControls(String(c.key))} ${hintValue}`);
+  lines.push(`      ${SELF} --global --${escapeRawControls(String(c.key))} ${hintValue}`);
   return lines;
 }
 

@@ -155,7 +155,7 @@ test('(c) the CLI restore line says which copy it returned and how to reach the 
   const a = cli(s, ['estate-restore', SID, '--to', path.join(s.root, 'r1')]);
   assert.strictEqual(a.status, 0, a.stderr);
   assert.match(a.stdout, /restored the newest archived copy of session /);
-  assert.match(a.stdout, /other copies kept: generation 1 — restore one with: cli\.mjs estate-restore \S+ --generation <N>/);
+  assert.match(a.stdout, /other copies kept: generation 1 — restore one with: CoalWash's estate-restore command, \S+ --generation <N>/);
   const b = cli(s, ['estate-restore', SID, '--generation', '1', '--to', path.join(s.root, 'r2')]);
   assert.strictEqual(b.status, 0, b.stderr);
   assert.match(b.stdout, /restored generation 1 \(an earlier copy, kept when a later archive of this session was not a superset of it\)/);
