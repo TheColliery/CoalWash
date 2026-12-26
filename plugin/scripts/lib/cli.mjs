@@ -349,7 +349,7 @@ export function linesFromFile(file) {
   return out;
 }
 
-const USAGE = 'usage: node scripts/lib/cli.mjs gauge [--json] | restore <id> | restore --from <file> | return-leave | writeguard-list [--platform antigravity] | writeguard-restore <snapName> | writeguard-restore --from <file> [--platform antigravity] [--out <file>] | anchor-diff <path> | anchor-diff --from <file> [--json] | estate [--json] | estate-scan [--session <id>] | estate-run [--session <id>] | estate-search <query> | estate-restore <sessionId> [--generation <N>] [--to <dir> | --to-file <file>] | retier-scan [--json] | retier-run | dig-gauge <path...> | dig-gauge --from <file> [--json] [--session <id>] | estate-evidence --flags <file> | estate-evidence --bill | config-status [--json]';
+const USAGE = 'usage: cli.mjs <command>, run by its full path from the project\'s folder. Commands: gauge [--json] | restore <id> | restore --from <file> | return-leave | writeguard-list [--platform antigravity] | writeguard-restore <snapName> | writeguard-restore --from <file> [--platform antigravity] [--out <file>] | anchor-diff <path> | anchor-diff --from <file> [--json] | estate [--json] | estate-scan [--session <id>] | estate-run [--session <id>] | estate-search <query> | estate-restore <sessionId> [--generation <N>] [--to <dir> | --to-file <file>] | retier-scan [--json] | retier-run | dig-gauge <path...> | dig-gauge --from <file> [--json] [--session <id>] | estate-evidence --flags <file> | estate-evidence --bill | config-status [--json]';
 
 // UMB-133 — the READ-ONLY report for BOTH holes: was the config actually read
 // from a LEGACY path, and is there a `.coalwash.json` sitting somewhere this
@@ -730,7 +730,7 @@ function main() {
       // 29gx fire 756: the generation-bound refusals this project's estate runs recorded (for /coalwash:stats STATE).
       const archiveDir = resolveArchiveDir(clampedRead(loadMergedConfig({ cwd: process.cwd(), home }), 'estate'), home);
       r.generationRefusals = readGenerationRefusals(archiveDir, ccProjectSlug(projectRoot));
-      if (r.generationRefusals.count) r.text += `\n  generation-bound refusals (this project): ${r.generationRefusals.count} since ${r.generationRefusals.since} — times an estate run refused a session (one per session per run) because estate.maxGenerations was reached (cli.mjs estate-run names each)`;
+      if (r.generationRefusals.count) r.text += `\n  generation-bound refusals (this project): ${r.generationRefusals.count} since ${r.generationRefusals.since} — times an estate run refused a session (one per session per run) because estate.maxGenerations was reached (CoalWash's estate-run command names each)`;
       if (r.generationRefusals.unreadable) r.text += `\n  generation-bound refusals: the record in ${oneLine(archiveDir)} could not be read (${r.generationRefusals.unreadable})`;
       // T-36C-N4 sweep (order 1089): /coalwash:stats reads this --json too, and it carries paths and names from disk (the archive folder,
       // session ids), so its text is escaped as gauge --json and config-status --json are.
@@ -867,7 +867,7 @@ function main() {
       const which = r.generation ? `generation ${r.generation} (an earlier copy, kept when a later archive of this session was not a superset of it)` : 'the newest archived copy';
       console.log(`[CoalWash] restored ${which} of session ${escapeRawControls(String(sessionId))}: ${r.files.length} file(s) to ${escapeRawControls(String(r.dir))} — byte-exact copies of what was archived; nothing written into the live CC tree${toValue ? ' beyond your --to choice' : ''}`);
       const others = (r.generations || []).filter((n) => n !== r.generation);
-      if (others.length) console.log(`  other copies kept: ${r.generation ? 'the newest (no --generation), ' : ''}generation ${others.join(', ')} — restore one with: cli.mjs estate-restore ${escapeRawControls(String(sessionId))} --generation <N>`);
+      if (others.length) console.log(`  other copies kept: ${r.generation ? 'the newest (no --generation), ' : ''}generation ${others.join(', ')} — restore one with: CoalWash's estate-restore command, ${escapeRawControls(String(sessionId))} --generation <N>`);
       else if (r.generation) console.log(`  other copies kept: the newest (restore it without --generation)`);
       for (const f of r.files) console.log(`  ${escapeRawControls(String(f.rel))} (${f.bytes} bytes)`); // 29n F472-1: the archive manifest's path is data
       // #58 deletion-unaware time-travel restore: label recovered content that

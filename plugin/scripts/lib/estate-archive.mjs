@@ -1389,7 +1389,7 @@ export function runEstateReport(res) {
   lines.push(`[CoalWash] ULTRA estate — ${res.archived.length} session(s) archived (${mb(res.bytesFreed)} freed from the live tree), ${res.activeSkipped} active skipped`);
   if (res.robbed) lines.push(`  STOPPED: ${res.error}`);
   if (res.lockLeft) lines.push(`  LOCK LEFT: ${res.lockLeft}`);
-  lines.push(`  archive: ${res.archiveDir} (${res.indexRows} index row(s) appended · restore: cli.mjs estate-restore <sessionId>)`);
+  lines.push(`  archive: ${res.archiveDir} (${res.indexRows} index row(s) appended · restore: CoalWash's estate-restore command, <sessionId>)`);
   if (res.asideFiles && res.asideFiles.length) lines.push(`  ASIDE: ${res.asideFiles.length} file(s) in this project's archive were moved aside by a refused run and kept, never deleted (they hold bytes that run could not verify; restore and search never read them): ${res.asideFiles.map((p) => escapeRawControls(String(p))).join('; ')}`); // 788 (INSPECT 787 C1): names from the archive folder, escaped as the KEPT lines
   if (res.reconciledRows) lines.push(`  INDEXED: ${res.reconciledRows} archived session(s) had no index row (an earlier run stopped before writing it, its append failed, or indexing was off), so this run added one for each`);
   if (res.budgetReached) {
@@ -1410,7 +1410,7 @@ export function runEstateReport(res) {
   for (const a of res.archived) {
     // 29gt fire 750: a re-archive that found an earlier copy it could not replace without dropping bytes kept that copy.
     if (Number.isInteger(a.generation) && a.damagedGeneration === a.generation) lines.push(`  KEPT-EARLIER ${escapeRawControls(String(a.id))}: the earlier archived transcript does not decompress (it is damaged); it was kept as generation ${a.generation} so its bytes are not lost, and a restore of that generation names it as damaged and does not return it`);
-    else if (Number.isInteger(a.generation)) lines.push(`  KEPT-EARLIER ${escapeRawControls(String(a.id))}: the earlier archived copy was not a prefix of this one, so it was kept as generation ${a.generation} (restore it with: cli.mjs estate-restore ${escapeRawControls(String(a.id))} --generation ${a.generation})`);
+    else if (Number.isInteger(a.generation)) lines.push(`  KEPT-EARLIER ${escapeRawControls(String(a.id))}: the earlier archived copy was not a prefix of this one, so it was kept as generation ${a.generation} (restore it with: CoalWash's estate-restore command, ${escapeRawControls(String(a.id))} --generation ${a.generation})`);
     for (const d of Array.isArray(a.damagedFiles) ? a.damagedFiles : []) lines.push(`  KEPT-EARLIER ${escapeRawControls(String(a.id))}: the earlier archived copy of ${escapeRawControls(String(d.rel))} does not decompress (it is damaged); it was kept as generation ${d.generation} at ${escapeRawControls(String(d.gzPath))} so its bytes are not lost, and a restore of that generation names it as damaged and does not return it`);
     if (a.unpruned && a.unpruned.length) lines.push(`  KEPT-IN-PLACE ${escapeRawControls(String(a.id))}: ${a.unpruned.length} un-enumerated file(s) under <sid>/ left intact (not archived — appeared post-listing / walk-capped): ${a.unpruned.slice(0, 5).map((n) => escapeRawControls(String(n))).join(', ')}${a.unpruned.length > 5 ? ', …' : ''}`);
   }

@@ -570,7 +570,7 @@ function deadLinkScan(actionable, physRoots, txDir) {
 export function deadLinkLine(deadLinks) {
   if (!Array.isArray(deadLinks) || !deadLinks.length) return null;
   const head = deadLinks.slice(0, 5).map((n) => escapeRawControls(String(n))).join(', ');
-  return `advisory: ${deadLinks.length} deleted topic(s) still referenced by surviving files (possible dead [[link]]s): ${head}${deadLinks.length > 5 ? ', …' : ''} — a deliberate delete is fine; recovery door: cli.mjs restore --from <a file holding the id>`;
+  return `advisory: ${deadLinks.length} deleted topic(s) still referenced by surviving files (possible dead [[link]]s): ${head}${deadLinks.length > 5 ? ', …' : ''} — a deliberate delete is fine; recovery door: CoalWash's restore command, --from <a file holding the id>`;
 }
 
 // Routes through THE canonicalization primitive (config-load canonicalOrNull):
@@ -2285,7 +2285,7 @@ export function applyPlan(plan, opts = {}) {
         if (binId === null) {
           flagged.push({
             path: a.phys,
-            reason: 'bin-stash failed (the file mutation already succeeded — only the RECOVERY COPY is missing): recordBinItem could not record it (its per-bin lock was busy, or the catch-all .gitignore of the bin, the bin folder, or the item or index write failed), so this cut has no entry in the bin and cannot be pulled back via cli.mjs restore',
+            reason: 'bin-stash failed (the file mutation already succeeded — only the RECOVERY COPY is missing): recordBinItem could not record it (its per-bin lock was busy, or the catch-all .gitignore of the bin, the bin folder, or the item or index write failed), so this cut has no entry in the bin and cannot be pulled back via CoalWash\'s restore command',
           });
         }
       }

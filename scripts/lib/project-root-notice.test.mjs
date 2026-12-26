@@ -90,7 +90,7 @@ test('NOT READ, form without a .git: a config marker above the start folder, out
     const lines = r.stdout.split('\n').filter((l) => l.includes('NOT READ'));
     assert.strictEqual(lines.length, 1, 'the notice is printed exactly once');
     assert.match(lines[0], /^\[CoalWash\] NOT READ: .* is outside your home folder, so a config file there no longer marks the project/, 'the outside-home form');
-    assert.match(lines[0], /run git init in it/, 'the line names the action that makes the folder count again');
+    assert.match(lines[0], /make that folder a git repository of your own, then start the session there/, 'the line names the action that makes the folder count again');
   } finally { cleanup(root); }
 });
 
@@ -108,7 +108,7 @@ test('NOT READ, top-of-disk form: when the home is the top folder of the disk, t
   } finally { cleanup(root); }
 });
 
-test('NOT READ, a right-to-left override in a folder name reaches the line flattened: no format or control character survives', (t) => {
+test('NOT READ, a right-to-left override in a folder name reaches the line by its code: no format or control character survives', (t) => {
   const root = tmpRoot('rlo');
   try {
     const outside = path.join(root, 'outside'); fs.mkdirSync(outside);
@@ -118,7 +118,7 @@ test('NOT READ, a right-to-left override in a folder name reaches the line flatt
     const line = movedRootNotice({ cwd: start, home: path.parse(root).root });
     assert.ok(line, 'a notice is produced');
     assert.ok(!/[\p{Cf}\p{Zl}\p{Zp}\p{Cc}]/u.test(line), `no format, separator or control character reaches the line: ${JSON.stringify(line)}`);
-    assert.ok(line.includes('proj x'), 'the override is a space, the name still reads in its own order');
+    assert.ok(line.includes('proj\\u202ex'), 'the override is shown by its code, the name still reads in its own order');
   } finally { cleanup(root); }
 });
 
@@ -245,7 +245,7 @@ test('N1: the moved-root notice never names a Claude config folder as the folder
   try {
     process.env.CLAUDE_CONFIG_DIR = cfg;
     const line = withForeignOwner([], () => movedRootNotice({ cwd: path.join(cfg, 'projects'), home }));
-    assert.ok(line === null || !line.includes(`NOT READ: ${cfg} `), `no notice names the config folder as the old root: ${line}`);
+    assert.ok(line === null || !line.includes(`NOT READ: "${cfg}" `), `no notice names the config folder as the old root: ${line}`);
   } finally {
     if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev;
     cleanup(root);
@@ -291,7 +291,7 @@ test('order 1332 row 4: the moved-root notice for that start names the foreign f
   try {
     const line = withConfigDir(cfg, () => withForeignOwner([path.join(theirs, '.git')], () => movedRootNotice({ cwd: projects, home })));
     assert.ok(line, 'the session moved off the foreign folder, so the notice is not null');
-    assert.ok(line.includes(`the project folder is now ${cfg}`), `the notice names the folder now in use: ${line}`);
+    assert.ok(line.includes(`the project folder is now "${cfg}"`), `the notice names the folder now in use: ${line}`);
     assert.ok(line.includes(theirs), `the notice names the foreign folder it moved from: ${line}`);
   } finally { cleanup(root); }
 });
@@ -334,4 +334,53 @@ test('order 1340 F2: the notice for a move to a configuration folder that holds 
     if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev;
     cleanup(root);
   }
+});
+
+// A path in the notice stands in double quotes, with the characters a shell or a reader could take for something else shown by
+// their code. The folder name below holds several of them.
+const ODD_NAME = "p$(echo M) `echo M` 'q' & 50% !x!";
+const byCode = (s) => `"${s.replace(/[$`'"%!]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`)}"`;
+
+test('the session-start notice shows each path in quotes and by code, and names no command', () => {
+  const root = tmpRoot('odd');
+  try {
+    const home = path.join(root, 'home'); fs.mkdirSync(home);
+    const odd = path.join(root, ODD_NAME); fs.mkdirSync(odd);
+    fs.writeFileSync(path.join(odd, 'CLAUDE.md'), '# x\n');
+    const start = path.join(odd, 'src'); fs.mkdirSync(start);
+    const r = runSessionStart(start, home);
+    assert.strictEqual(r.status, 0, r.stderr);
+    const line = r.stdout.split('\n').find((l) => l.includes('NOT READ'));
+    assert.ok(line, r.stdout);
+    assert.ok(line.includes(`${byCode(odd)} is outside your home folder`), line);
+    assert.ok(line.includes(`the project folder is now ${byCode(start)}.`), line);
+    assert.ok(line.includes(`If ${byCode(odd)} is your project, make that folder a git repository of your own, then start the session there`), line);
+    assert.ok(line.includes(`Otherwise put the config at ${byCode(path.join(start, '.claude', 'coal', 'coalwash.json'))}.`), line);
+    assert.ok(!line.includes('$(echo') && !line.includes('git init'), line);
+  } finally { cleanup(root); }
+});
+
+test('a backslash that would read as part of a code, or that ends a path, is shown by its own code', async () => {
+  const { quoteShownPath } = await import('./receipt.mjs');
+  assert.strictEqual(quoteShownPath('a\\u0041b\\c'), '"a\\u005cu0041b\\c"');
+  assert.strictEqual(quoteShownPath('C:\\'), '"C:\\u005c"');
+  // a folder named like a long code, against the character that code stands for
+  assert.notStrictEqual(quoteShownPath('C:\\a\\u{e0001}'), quoteShownPath(`C:\\a${String.fromCodePoint(0xe0001)}`));
+});
+
+test('on Antigravity the notice speaks of the repository, not of a marked folder inside it', () => {
+  const root = tmpRoot('agline');
+  try {
+    const home = path.join(root, 'home'); fs.mkdirSync(home);
+    const repo = path.join(root, 'R'); fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    const room = path.join(repo, 'room'); const start = path.join(room, 'src'); fs.mkdirSync(start, { recursive: true });
+    fs.writeFileSync(path.join(room, 'CLAUDE.md'), '# room\n');
+    withForeignOwner([path.join(repo, '.git')], () => {
+      const ag = movedRootNotice({ cwd: start, home, platform: 'antigravity' });
+      assert.ok(ag && ag.includes(`If ${byCode(repo)} is your project`), `${ag}`);
+      assert.ok(!ag.includes(`${byCode(room)}`), ag);
+      const cc = movedRootNotice({ cwd: start, home });
+      assert.ok(cc && cc.includes(`If ${byCode(room)} is your project`), `${cc}`);
+    });
+  } finally { cleanup(root); }
 });
