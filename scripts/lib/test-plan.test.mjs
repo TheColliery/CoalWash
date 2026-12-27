@@ -186,3 +186,15 @@ test('733: removeTree refuses a path outside the temp root, and leaves it untouc
   assert.ok(fs.existsSync(bait), 'the refused folder still exists');
   assert.equal(fs.readFileSync(marker, 'utf8'), 'bait', 'its marker is untouched');
 });
+
+test('shortfallResults holds every part of the secret scan and the gate to its floor, and judges every other file by its count', () => {
+  const two = "test('a', () => {});\ntest('b', () => {});\n";
+  const read = () => two;
+  const part = { file: 'scripts/secret-gate-3.test.mjs', status: 'PASS', counts: { tests: 1 } };
+  const first = { file: 'scripts/secret-scan.test.mjs', status: 'PASS', counts: { tests: 1 } };
+  const other = { file: 'scripts/verify.test.mjs', status: 'PASS', counts: { tests: 1 } };
+  const [kept, judged, firstKept] = shortfallResults([part, other, first], read);
+  assert.equal(firstKept, first, 'a first part is left to its floor');
+  assert.equal(kept, part, 'a numbered part is left to its floor');
+  assert.equal(judged.status, 'FAIL', 'any other file still fails when it reports fewer than it declares');
+});

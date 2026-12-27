@@ -11,14 +11,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { FAT_BIN_NAME } from './tailings.mjs';
+import { FAT_BIN_NAME, recordBinItem } from './tailings.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.join(here, 'cli.mjs');
 const REPO = path.resolve(here, '..', '..');
 // The shipped docs that carry a restore command. plugin/ is built from these; the class test (shipped-command-slots) covers the copies.
 const DOCS = ['skills/coalwash/SKILL.md', 'skills/coalwash/references/method.md', 'plugin-src/README.md', 'README.md'];
-const DOC_RESTORE_CMD = /node\b[^`\n]*cli\.mjs\s+(?:writeguard-restore|estate-restore|restore)\b[^`\n]*/g;
+const DOC_RESTORE_CMD = /node\b[^`\n]*cli\.mjs["']?\s+(?:writeguard-restore|estate-restore|restore)\b[^`\n]*/g;
 
 const posix = (p) => p.split(path.sep).join('/');
 const BIN_MARK = 'cwc-mark-bin';
@@ -132,7 +132,7 @@ function exerciseDoors(t, shell) {
   }
 
   const cmds = docRestoreCommands();
-  assert.ok(cmds.length >= 4, `the docs carry ${cmds.length} restore command(s); expected the restore, writeguard-restore and estate-restore lines`);
+  assert.ok(cmds.length >= 7, `the docs carry ${cmds.length} restore command(s); expected the restore, writeguard-restore and estate-restore lines`);
   const values = printed.length ? printed : [''];
   for (const cmd of cmds) {
     for (const value of values) {
@@ -155,4 +155,93 @@ test('restore door, bash: a planted bin id or snapshot name never runs as a shel
 
 test('restore door, PowerShell: a planted bin id or snapshot name never runs as a shell substitution from the shipped doc lines', { skip: HAVE_PWSH ? false : 'powershell.exe is not on this box' }, (t) => {
   exerciseDoors(t, 'powershell');
+});
+
+// Every restore line in the shipped documents, run as printed in a project of its own with one binned item. Only [LIB],
+// <plugin> and [FILE] are filled (the item's id sits in a one-line file). Every project file must stay as it was, and the one
+// stdout line must name a file that holds the item's bytes.
+const DOC_ITEM = Buffer.concat([Buffer.from('printed item\r\n'), Buffer.from([0xff, 0x00, 0x0a])]);
+const SHELL_PATH = `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH || ''}`;
+
+function treeOf(dir) {
+  const out = [];
+  const walk = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else out.push(`${path.relative(dir, p)}=${fs.readFileSync(p).toString('base64')}`);
+    }
+  };
+  walk(dir);
+  return out.sort().join('\n');
+}
+
+function docFixture(t) {
+  const real = fs.realpathSync.native(os.tmpdir());
+  const T = fs.realpathSync.native(fs.mkdtempSync(path.join(real, 'cwc-restore-doc-')));
+  t.after(() => {
+    if (!T.startsWith(real + path.sep)) throw new Error(`refusing to delete ${T}: not under ${real}`);
+    fs.rmSync(T, { recursive: true, force: true });
+  });
+  const home = path.join(T, 'home');
+  const proj = path.join(T, 'proj');
+  const tmp = path.join(T, 'tmp');
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  fs.mkdirSync(path.join(proj, '.git'), { recursive: true });
+  fs.mkdirSync(tmp);
+  fs.writeFileSync(path.join(proj, 'CLAUDE.md'), `# gov\n${'a'.repeat(400)}\n`, 'utf8');
+  fs.writeFileSync(path.join(proj, 'keep.md'), 'MINE\n');
+  const id = recordBinItem(proj, FAT_BIN_NAME, { content: DOC_ITEM, original: path.join(proj, 'a.md'), origin: 'program-cut' });
+  const idFile = path.join(T, 'id.txt');
+  fs.writeFileSync(idFile, `${id}\n`);
+  const env = {
+    ...process.env, HOME: home, USERPROFILE: home, TEMP: tmp, TMP: tmp, TMPDIR: tmp, CLAUDE_CONFIG_DIR: '', PATH: SHELL_PATH,
+  };
+  return { T, proj, env, idFile };
+}
+
+function docRestoreLines() {
+  return docRestoreCommands().filter((c) => /cli\.mjs["']?\s+restore\b/.test(c));
+}
+
+function fillDocLine(cmd, { lib, idFile }) {
+  return cmd
+    .replace(/\[LIB\]/g, () => posix(lib))
+    .replace(/<plugin>/g, () => posix(path.resolve(lib, '..', '..')))
+    .replace(/\[FILE\]/g, () => posix(idFile));
+}
+
+function runDocLines(t, shell) {
+  const { proj, env, idFile } = docFixture(t);
+  const before = treeOf(proj);
+  const failures = [];
+  const lines = docRestoreLines();
+  for (const rel of DOCS) {
+    const held = [...fs.readFileSync(path.join(REPO, rel), 'utf8').matchAll(DOC_RESTORE_CMD)].filter((m) => /cli\.mjs["']?\s+restore\b/.test(m[0]));
+    assert.ok(held.length >= 1, `${rel} holds no restore line`);
+  }
+  assert.ok(lines.length >= 2, `the docs print ${lines.length} restore line(s); expected the skill, the method and the README`);
+  for (const cmd of lines) {
+    const line = fillDocLine(cmd, { lib: here, idFile });
+    if (/\[[A-Z_]+\]|<[a-zA-Z]+>/.test(line)) { failures.push(`${cmd}: a slot is left unfilled: ${line}`); continue; }
+    const r = runLine(shell, line, proj, env);
+    const out = (r.stdout || '').split(/\r?\n/).filter(Boolean);
+    if (r.status !== 0) failures.push(`${line}: exit ${r.status}`);
+    if (out.length !== 1) { failures.push(`${line}: stdout has ${out.length} line(s), expected one path`); }
+    else {
+      let held = false;
+      try { held = Buffer.compare(fs.readFileSync(out[0].trim()), DOC_ITEM) === 0; } catch { /* not a file */ }
+      if (!held) failures.push(`${line}: the stdout line does not name a file that holds the item`);
+    }
+    if (treeOf(proj) !== before) failures.push(`${line}: a file of the project changed`);
+  }
+  assert.deepStrictEqual(failures, []);
+}
+
+test('bash: every restore line in the shipped documents runs as printed, prints one path, and changes no project file', { skip: HAVE_BASH ? false : 'bash is not on this box' }, (t) => {
+  runDocLines(t, 'bash');
+});
+
+test('PowerShell: every restore line in the shipped documents runs as printed, prints one path, and changes no project file', { skip: HAVE_PWSH ? false : 'powershell.exe is not on this box' }, (t) => {
+  runDocLines(t, 'powershell');
 });

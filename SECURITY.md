@@ -12,13 +12,17 @@ Published advisories: <https://github.com/TheColliery/CoalWash/security/advisori
 
 ## Commit & Tag Signatures
 
-Release tags and maintainer commits are SSH-signed (`gpg.format=ssh`); GitHub shows the Verified badge on them. Automated Dependabot / CI commits are unsigned by design (they carry no maintainer key), so verify a signed release tag, the artifact a release consumer trusts:
+Release tags are SSH-signed (`gpg.format=ssh`) with the key below, and a release tag is what to check before you trust a release:
 
 ```bash
 echo "* ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEtqTWGKhX1Dk9nZP8ns13Wl5zsO1Cz3VlTS6m1p2fP9" > coalwash_signers
 git config gpg.ssh.allowedSignersFile ./coalwash_signers
 git tag -v "$(git describe --tags --abbrev=0)"
 ```
+
+It passes only when the line reads `Good "git" signature for *` and nothing after it says `No principal matched`: git prints `Good "git" signature` for a tag that any other key signed, too. A pass covers the tag, the commit it names and every file in that commit, and not what came after it: check that tag out (`git checkout --detach refs/tags/<tag>`) before you use the files, because a fresh clone stands on the newest commit. It does not cover a file attached to the release, such as a ZIP, which is built from that commit afterwards. A single commit needs no check of its own, and many do not verify with this key: a commit merged on GitHub carries GitHub's own signature, which shows that GitHub made the commit and that nobody has changed it since, and does not show that the maintainer looked at it.
+
+When the signing key changes, the older key stays listed here beside the new one, as a second `echo` line that ends in `>> coalwash_signers`: a tag signed before the change verifies only against the key that signed it. A key that was replaced because somebody else may hold it is taken out instead, and this section says from which date. The check above then refuses every tag that key signed; go by it and not by GitHub's badge, which may still read Verified.
 
 ## Dist Integrity
 
@@ -81,7 +85,7 @@ During a Full run, lines from this project's archived transcript sessions can en
 - When RE-TIER's rollback is refused a restore or could not write one, it counts that file as failed and names it nowhere. The route through a path alias was reproduced by the cell's earlier form (at `abeb516`) under an aliased temp root, on CI Windows and in the lane's run, where an instrumented run counted the row and named nothing; the shipped cell now builds from the resolved path, so no shipped test pins it. A real RE-TIER run reaching it is not measured. It fails in the safe direction: nothing is written, and the file stays as RE-TIER wrote it. A second check of the same copy in that loop is unreachable as written. Both are booked as T-53W4-RT-CATCH.
 - When the replay's restore of a giver fails, the replay still removes a file the run created that held the line. Its bytes are kept in the fat bin, under its retention, and the line is named (T-51W2-RR).
 - The locked-giver case is not tested. A giver that another program holds open so that the restore cannot write it needs a share-mode open, which Node does not give, so the cell for it (a variant of C3) was not built. C3 tests the failed-restore path with a snapshot copy moved aside instead.
-- A repository can ship a bin item or index row that names a memory file. The bin list shows it as a CoalWash cut, and `restore` prints its bytes. Nothing is written.
+- A repository can ship a bin item or index row that names a memory file. The bin list shows it as a CoalWash cut, and `restore` prints its bytes, or with `--to-temp` writes them to a new file and prints that path. Nothing is written to the store.
 - A bin item with no index row is weighed by its size on disk. A doubt item's bytes are not reported in the cap-conflict line.
 - A held recovery row stays on disk and counts against no budget. Only a human reclaims it.
 - On filesystems without hard links (FAT, exFAT, some network mounts) a bin copy is written under its final name. A killed writer there can leave a listed, truncated copy.
