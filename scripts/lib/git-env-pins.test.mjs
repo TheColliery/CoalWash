@@ -38,7 +38,7 @@ test('the real tree passes with exactly the pinned files exempt, and each pin hi
 });
 
 test('no pin names a file the canon already passes: the rewritten secret-gate test, the release scripts and the room gates carry none', () => {
-  for (const rel of ['scripts/secret-gate.test.mjs', 'scripts/release-notes.mjs', 'scripts/release-notes.test.mjs', 'scripts/verify.mjs', 'scripts/link-check.mjs']) {
+  for (const rel of ['scripts/secret-gate.test.mjs', 'scripts/release-notes.mjs', 'scripts/release-notes.test.mjs', 'scripts/verify.mjs']) {
     assert.ok(!CENSUS_PINS.some((row) => row.rel === rel), rel + ': no pin');
   }
 });

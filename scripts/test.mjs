@@ -11,7 +11,7 @@
 // it), the clock per test, the wall clock per file and the whole-run deadline that kills the child TREE, with stdout-sync.mjs
 // preloaded so a force-exited file keeps its tail. The numbers and the room's checks are scripts/lib/test-plan.mjs. The suite is
 // judged by what the TAP says (testing.md, the TAP-names MUST): a file that exits 0 before its tests register is VACUOUS (the
-// canon), and a file that reports fewer tests than it declares at top level is FAIL (the room's floor), so either turns the run RED.
+// canon), and a file that reports fewer tests than it declares at top level is FAIL (the declared count), so either turns the run RED.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -87,19 +87,27 @@ const TESTS = [
   'scripts/config-keys.test.mjs',
   'scripts/configure.test.mjs',
   'scripts/pointer-check.test.mjs',
-  'scripts/link-check.test.mjs',
   'scripts/front-door-links.test.mjs', // 16f: the canon front-door link check, adopted by blob
   'scripts/git-env.test.mjs',
   'scripts/lib/git-env-census.test.mjs',
   'scripts/lib/git-env-pins.test.mjs',
   'scripts/lib/wave-run.test.mjs',
+  'scripts/lib/test-teardown.test.mjs',
   'scripts/lib/test-plan.test.mjs',
+  'scripts/lib/link-check.test.mjs',
+  'scripts/test-runner.test.mjs', // the runner's own: the missing-lib FAIL line, and the floors file
   'scripts/lib/project-root-owner.test.js', // the hand-over's owner rule for the project walk (copied by blob from CoalHearth)
   'scripts/lib/project-root-walk.test.mjs', // the room's walks through findProjectRoot and findAgProjectRoot, outside and inside home
   'scripts/lib/project-root-notice.test.mjs', // the NOT READ notice through the real conductor, and the class-B cell for a foreign .git above a project
   'scripts/workflow-hygiene.test.mjs',
   'scripts/secret-scan.test.mjs',
+  'scripts/secret-scan-2.test.mjs',
+  'scripts/secret-scan-3.test.mjs',
   'scripts/secret-gate.test.mjs',
+  'scripts/secret-gate-2.test.mjs',
+  'scripts/secret-gate-3.test.mjs',
+  'scripts/secret-gate-4.test.mjs',
+  'scripts/secret-gate-5.test.mjs',
   'scripts/release-notes.test.mjs',
   'scripts/verify-release-shape.test.mjs',
   'scripts/lib/release-shape.test.mjs',
@@ -122,7 +130,23 @@ const TESTS = [
 //
 // 09a: main() is async (the wave runner is), and the entry catches its rejection (node/runtime.md §7: an async entrypoint's
 // rejection escapes a sync try/catch and would crash with a stack, not a named FAIL line).
+const FLOORS = path.join(repo, 'scripts', 'test-expect.json');
 async function main() {
+  // node/runtime.md §1: the room's own libs are imported inside main, so a missing one is a named FAIL line and a red exit, never a link-time stack.
+  let wave;
+  let plan;
+  try {
+    wave = await import(pathToFileURL(path.join(repo, 'scripts', 'lib', 'wave-run.mjs')).href);
+    plan = await import(pathToFileURL(path.join(repo, 'scripts', 'lib', 'test-plan.mjs')).href);
+  } catch (e) {
+    console.log(`FAIL test runner: cannot load the wave runner or scripts/lib/test-plan.mjs (${e && e.code ? e.code : e.message}) -- restore it from git; the suite is not run without it`);
+    process.exitCode = 1;
+    return;
+  }
+  // The outer clock (testing.md, every test run has a finite clock): this entry runs itself once more as a child and ends its tree at the deadline.
+  const outer = wave.underOuterClock(import.meta.url, plan.runDeadlineMs(process.env) + wave.OUTER_MARGIN_MS);
+  if (outer) { process.exitCode = await outer; return; }
+  const writing = process.argv.includes('--write-floors'); // the floors are written from a green run, by this flag alone
   const missing = TESTS.filter((t) => !fs.existsSync(path.join(repo, t)));
   if (missing.length) {
     console.error(`test runner: ${missing.length} listed test file(s) MISSING — ${missing.join(', ')}`);
@@ -143,29 +167,18 @@ async function main() {
     return;
   }
 
-  // node/runtime.md §1: the room's own libs are imported inside main, so a missing one is a named FAIL line and a red exit, never a link-time stack.
-  let wave;
-  let plan;
-  try {
-    wave = await import(pathToFileURL(path.join(repo, 'scripts', 'lib', 'wave-run.mjs')).href);
-    plan = await import(pathToFileURL(path.join(repo, 'scripts', 'lib', 'test-plan.mjs')).href);
-  } catch (e) {
-    console.log(`FAIL test runner: cannot load the wave runner or scripts/lib/test-plan.mjs (${e && e.code ? e.code : e.message}) -- restore it from git; the suite is not run without it`);
-    process.exitCode = 1;
-    return;
-  }
   // COALWASH_TEST_CONCURRENCY=1 (opt-in): one file at a time with no machine reading (the canon runner's --serial). Any other value is
   // ignored: since 09a the width is the live reading's, never a count of ours (AGENTS.md THE MACHINE BOUND).
   const serial = process.env.COALWASH_TEST_CONCURRENCY === '1';
   let run;
   try {
-    run = await wave.runWaves({ files: TESTS, cwd: repo, env: process.env, heapMb: plan.HEAP_MB, fileTimeoutMs: plan.TEST_TIMEOUT_MS, fileClockMs: plan.FILE_CLOCK_MS, deadlineMs: plan.runDeadlineMs(process.env), serial });
+    run = await wave.runWaves({ files: TESTS, cwd: repo, env: process.env, heapMb: plan.HEAP_MB, fileTimeoutMs: plan.TEST_TIMEOUT_MS, fileClockMs: plan.FILE_CLOCK_MS, deadlineMs: plan.runDeadlineMs(process.env), serial, floors: writing ? undefined : wave.readFloors(FLOORS) });
   } catch (e) {
     console.log(`FAIL test runner: the run did not start (${e && e.message ? e.message : 'error'})`);
     process.exitCode = 1;
     return;
   }
-  // Every file is put back in roster order, the declared-test floor is applied, and ONE summary line reconciles the whole roster. Since 09b
+  // Every file is put back in roster order, the declared count is applied, and ONE summary line reconciles the whole roster. Since 09b
   // every file runs under the wave runner, wave-run.test.mjs included (the canon's recorder child sets its own NODE_OPTIONS, K3).
   const byFile = new Map(run.results.map((r) => [r.file, r]));
   const results = plan.shortfallResults(TESTS.map((f) => byFile.get(f)), (f) => { try { return fs.readFileSync(path.join(repo, f), 'utf8'); } catch { return null; } });
@@ -180,9 +193,14 @@ async function main() {
   const { timeLines } = wave;
   for (const line of skippedLines(run.results)) console.log(line);
   for (const line of timeLines(run.results)) console.log(line);
-  const summary = wave.summarize(results, TESTS.length);
+  // --write-floors writes the floors from a run that is green and from no other run (wave-run.mjs writeFloors); a file under its old floor is a FAIL in the last line too.
+  const green = wave.summarize(results, TESTS.length);
+  let written = { ok: true, lines: [], low: [] };
+  if (writing) written = green.red ? { ok: false, lines: [`FLOORS ${FLOORS}: nothing written, the run is not green`], low: [] } : wave.writeFloors(FLOORS, run);
+  for (const line of written.lines) console.log(line);
+  const summary = written.low?.length ? wave.summarize(results.map((r) => (written.low.includes(r.name) ? { ...r, status: 'FAIL' } : r)), TESTS.length) : green;
   console.log(summary.line);
-  process.exitCode = summary.red ? 1 : 0;
+  process.exitCode = summary.red ? 1 : 0; // a refused write is red in the summary too: a file under its floor, or a run that is not green
 }
 main().catch((e) => {
   console.log(`FAIL test runner: crashed (${e && e.message ? e.message : 'error'})`);

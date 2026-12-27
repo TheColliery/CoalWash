@@ -155,3 +155,10 @@ test('CWK-154 (2): the suite runner has a finite clock -- a per-test bound, a pe
   assert.ok(Number(run[1]) < gateMin * 60000, `the run bound ${run[1]} ms stays under the CI gate's ${gateMin}-minute clock`);
   assert.ok(Number(per[1]) < Number(run[1]), 'a test bound under the run bound');
 });
+
+test('scripts/test.mjs runs itself under the outer clock before it reads its roster, and ends with its child\'s result', () => {
+  const src = read(path.join(repo, 'scripts', 'test.mjs'));
+  assert.ok(src.includes('const outer = wave.underOuterClock(import.meta.url, plan.runDeadlineMs(process.env) + wave.OUTER_MARGIN_MS);'), 'the outer clock call');
+  assert.ok(src.includes('if (outer) { process.exitCode = await outer; return; }'), 'the return on the child');
+  assert.ok(src.indexOf('underOuterClock(') < src.indexOf('TESTS.filter('), 'the clock comes before the roster is read');
+});
