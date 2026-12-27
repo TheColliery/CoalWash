@@ -438,7 +438,7 @@ async function handleSessionStart(input, opts = {}) {
   }
 
   if (opts.updateNudge !== false && updateDue(cfg, clampedRead, caliper)) {
-    out.push('[CoalWash] [self-update due] Offer the /coalwash:update check: web-check the latest CoalWash tag vs the installed plugin.json version; if newer, OFFER `claude plugin update coalwash@coalwash`; if current, say "up to date"; if git/network is unavailable, say so and suggest updating manually later (never assume). Consent-gated; the hook only scheduled it.');
+    out.push('[CoalWash] [self-update due] Offer the update check; on a yes, do steps 1 and 2 of the /coalwash:update command (`commands/update.md` in the plugin\'s folder) as they are written there, and check in no other way. With no network, or no answer from step 1, say so and name the update of step 2 for later (the command, or on a file-copy install the copy), without asking for it now. The hook only scheduled this.');
   }
 
   // The language line belongs to the handler's own lines: the notice alone never brings one (order 1346).

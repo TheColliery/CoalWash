@@ -86,6 +86,7 @@ const TESTS = [
   'scripts/ag-hooks.test.mjs', // 1037 item 4 (R6): no tracked hooks.json carries a bare interpreter; each root AG entry spawned as AG starts it
   'scripts/config-keys.test.mjs',
   'scripts/configure.test.mjs',
+  'scripts/update-command.test.mjs', // the self-update wording: the command's opening and step 1, and the hook's one line in each mode
   'scripts/pointer-check.test.mjs',
   'scripts/front-door-links.test.mjs', // 16f: the canon front-door link check, adopted by blob
   'scripts/git-env.test.mjs',

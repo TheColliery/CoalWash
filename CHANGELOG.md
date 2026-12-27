@@ -2,6 +2,20 @@
 
 All notable changes to CoalWash are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/) (the version lives in `.claude-plugin/plugin.json`).
 
+## [1.23.7] - 2026-12-27
+
+A security fix: update now, on every system
+
+### Security
+
+- This release addresses a further security fault. Update now, on every system. We know of no use of it. The fault that 1.23.4 did not fully resolve is still not fully resolved; a further update will follow.
+
+### Changed
+
+- `restore` takes a new option, `--to-temp`: it writes the item to a new file in a new folder under your temp folder and prints that file's path. Move the file if you want to keep it: the system may clear a temp folder. Without the option the item goes to stdout, as before.
+- `restore` prints its usage, and none of the item, when it gets an option it does not know, or more than one id.
+- The update command is worded more exactly.
+
 ## [1.23.6] - 2026-12-26
 
 A security fix: update now, on every system

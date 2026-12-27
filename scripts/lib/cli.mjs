@@ -10,7 +10,7 @@
 // ride this instead of hand-assembled inline snippets.
 //
 //   node scripts/lib/cli.mjs gauge [--json]
-//   node scripts/lib/cli.mjs restore <id> | restore --from <file>
+//   node scripts/lib/cli.mjs restore --from <file> --to-temp | restore <id> | restore --from <file>
 //   node scripts/lib/cli.mjs writeguard-list
 //   node scripts/lib/cli.mjs writeguard-restore <snapName> | writeguard-restore --from <file> [--out <file>]
 //   node scripts/lib/cli.mjs anchor-diff <path> | anchor-diff --from <file> [--json]
@@ -45,14 +45,10 @@
 // breakEven. Output: the terse one-line gauge (default) or the full JSON
 // (--json).
 //
-// restore <id> or restore --from <file> (0h — the 0-token human recovery door, pull-only): looks the
-// id up in BOTH bins (fat first, then the wizard bin store.old), prints the
-// item's CONTENT to stdout (pipeable: `... restore --from <file> > recovered.md`, the id in the one-line file)
-// and ONE summary line (id · bin · bytes · source file) to stderr — the
-// classic data/diagnostics split, so redirection captures pure content. It
-// NEVER writes to the store: re-inserting recovered content is the human's
-// (or a gated plan's) decision, never this command's — a write here would
-// be a mutation outside applyPlan's gates.
+// restore --from <file> --to-temp (the form the docs give): the item goes to a new file in a new folder under the temp folder,
+// and stdout is that file's real path, one line. A reader that pipes uses restore <id> or restore --from <file>, which print the
+// item's bytes on stdout, byte-exact; the summary line goes to stderr, so a pipe receives only the content. Nothing is
+// written to the store by any form: re-inserting recovered content is the human's (or a gated plan's) decision.
 //
 // writeguard-list / writeguard-restore <snapName> or writeguard-restore --from <file> (0p — the airbag undo door,
 // same restore-by-reference law as the bins): list = metadata only (name ·
@@ -75,7 +71,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { recoverDangling } from './apply.mjs';
+import { recoverDangling, writeDurable } from './apply.mjs';
 import { discoverClassB, ccProjectSlug } from './class-b.mjs';
 import {
   measureEntries, readBudgetFor, gaugeVerdict,
@@ -283,6 +279,24 @@ export function gaugeLine(g) {
   return `[CoalWash] ${g.verdict.band} — always-loaded ~${Math.round(g.measure.alwaysLoaded.tokensEst)} tok/session (~est) · ${bmi}${capBit}${recovered}${leftLock}`;
 }
 
+// restore --to-temp: the item goes to a new file, with a fixed name, in a new folder the tool makes under the temp folder; the
+// caller prints that path. A failure names its step and the system's error code, and leaves no file.
+function writeRestoredTemp(buf) {
+  const codeOf = (e) => (e && e.code ? String(e.code) : 'error');
+  const refuse = (msg) => Object.assign(new Error(msg), { cwRefusal: true });
+  let dir;
+  try { dir = fs.mkdtempSync(path.join(path.resolve(os.tmpdir()), 'coalwash-restore-')); }
+  catch (e) { throw refuse(`restore: no new folder could be made under the temp folder (${codeOf(e)}); nothing was written`); }
+  const file = path.join(dir, 'restored.md');
+  try { writeDurable(file, buf); }
+  catch (e) {
+    try { fs.rmdirSync(dir); } catch { /* not empty: left in place */ }
+    throw refuse(`restore: the item could not be written (${codeOf(e)}); no file was left`);
+  }
+  // The real path: where a packaged app keeps a private copy of a folder, only this one opens for a program outside the app.
+  try { return fs.realpathSync.native(file); } catch { return file; }
+}
+
 // The 0-token human recovery lookup (importable; reads the bins, and on a find
 // acknowledges the restored bytes in the state file, 29fd): searches BOTH
 // bins — fat first (the high-churn producer), then the wizard bin
@@ -293,7 +307,7 @@ export function gaugeLine(g) {
 // `process.stdout.write(r.content)` below pipes the ORIGINAL file, not a UTF-8
 // re-encoding of a lossy decode of it. `bytes` is the real byte count for the
 // same reason, not a re-measured string length.
-export function restore({ id, cwd = process.cwd(), home = os.homedir() } = {}) {
+export function restore({ id, cwd = process.cwd(), home = os.homedir(), deliver = null } = {}) {
   const projectRoot = findProjectRoot(cwd, home);
   let refused = null;
   for (const bin of [FAT_BIN_NAME, STORE_OLD_NAME]) {
@@ -304,6 +318,7 @@ export function restore({ id, cwd = process.cwd(), home = os.homedir() } = {}) {
       // so the OBESE watermark rises by them (caliper acknowledgeRestore). This
       // makes the lookup write the state file: its "pure read" wording is gone.
       const rep = {}; // lab F1 (b): whether the watermark rise was applied, and which fields another writer kept
+      if (deliver) deliver(r.buf); // a delivery that throws raises no watermark
       const acknowledged = acknowledgeRestore(home, projectRoot, r.buf.length, item.original || null, rep);
       return { found: true, bin, id, original: item.original || null, bytes: r.buf.length, content: r.buf, acknowledged, notApplied: rep.notApplied || [], saved: rep.saved, reconciled: rep.reconciled !== false };
     }
@@ -349,7 +364,7 @@ export function linesFromFile(file) {
   return out;
 }
 
-const USAGE = 'usage: cli.mjs <command>, run by its full path from the project\'s folder. Commands: gauge [--json] | restore <id> | restore --from <file> | return-leave | writeguard-list [--platform antigravity] | writeguard-restore <snapName> | writeguard-restore --from <file> [--platform antigravity] [--out <file>] | anchor-diff <path> | anchor-diff --from <file> [--json] | estate [--json] | estate-scan [--session <id>] | estate-run [--session <id>] | estate-search <query> | estate-restore <sessionId> [--generation <N>] [--to <dir> | --to-file <file>] | retier-scan [--json] | retier-run | dig-gauge <path...> | dig-gauge --from <file> [--json] [--session <id>] | estate-evidence --flags <file> | estate-evidence --bill | config-status [--json]';
+const USAGE = 'usage: cli.mjs <command>, run by its full path from the project\'s folder. Commands: gauge [--json] | restore --from <file> --to-temp | restore <id> | restore --from <file> | return-leave | writeguard-list [--platform antigravity] | writeguard-restore <snapName> | writeguard-restore --from <file> [--platform antigravity] [--out <file>] | anchor-diff <path> | anchor-diff --from <file> [--json] | estate [--json] | estate-scan [--session <id>] | estate-run [--session <id>] | estate-search <query> | estate-restore <sessionId> [--generation <N>] [--to <dir> | --to-file <file>] | retier-scan [--json] | retier-run | dig-gauge <path...> | dig-gauge --from <file> [--json] [--session <id>] | estate-evidence --flags <file> | estate-evidence --bill | config-status [--json]';
 
 // UMB-133 — the READ-ONLY report for BOTH holes: was the config actually read
 // from a LEGACY path, and is there a `.coalwash.json` sitting somewhere this
@@ -564,7 +579,17 @@ function main() {
     else if (rep.notApplied && rep.notApplied.length) { console.error(`return-leave: not fully applied: another writer changed ${rep.notApplied.join(', ')} while it ran, and their values were kept (the rest was applied); re-run it`); process.exitCode = 1; } // lab F1 (b), N880-6
     else { console.error('return-leave: not answered (the current fat reading is not finite), so nothing was changed'); process.exitCode = 1; }
   } else if (cmd === 'restore') {
-    let id = args[1];
+    // Known: --from <file>, --to-temp. Any other flag is a usage error with nothing on stdout.
+    const isFromValue = (a, i, all) => i > 0 && all[i - 1] === '--from';
+    if (args.slice(1).some((a, i, all) => a.startsWith('-') && a !== '--from' && a !== '--to-temp' && !isFromValue(a, i, all))) {
+      console.error(USAGE);
+      process.exitCode = 1;
+      return;
+    }
+    const valueCount = args.slice(1).filter((a, i, all) => !a.startsWith('-') && !isFromValue(a, i, all)).length + args.filter((a) => a === '--from').length;
+    if (valueCount > 1) { console.error(USAGE); process.exitCode = 1; return; }
+    const toTemp = args.includes('--to-temp');
+    let id = args.slice(1).find((a, i, all) => !a.startsWith('-') && !isFromValue(a, i, all));
     if (args.includes('--from')) { // 653: the id comes from a file the agent wrote, never from the shell line
       try { id = lineFromFile(argAfter(args, '--from'), BIN_ID_SHAPE); } catch (e) { console.error(`restore: ${escapeRawControls(String(e.message))}`); process.exitCode = 1; return; }
     }
@@ -573,8 +598,10 @@ function main() {
       process.exitCode = 1;
       return;
     }
+    let tempFile = null;
+    const deliver = toTemp ? (buf) => { tempFile = writeRestoredTemp(buf); } : null;
     try {
-      const r = restore({ id });
+      const r = restore({ id, deliver });
       if (!r.found) {
         // E2-4: an item that resolves outside the bin is a link CoalWash never made (a cloned repo can plant one): it is
         // refused, and the line never suggests copying it, since that would copy whatever file the link names.
@@ -585,15 +612,16 @@ function main() {
         process.exitCode = 1;
         return;
       }
-      process.stdout.write(r.content); // the payload — pipeable, verbatim
-      console.error(`[CoalWash] restored ${r.id} from ${r.bin} (${r.bytes} bytes${r.original ? `, cut from ${escapeRawControls(String(r.original))}` : ''}) — content on stdout; nothing was written to the store`);
+      if (toTemp) console.log(escapeRawControls(String(tempFile))); // the path, the one line on stdout
+      else process.stdout.write(r.content); // the payload — pipeable, verbatim
+      console.error(`[CoalWash] restored ${r.id} from ${r.bin} (${r.bytes} bytes${r.original ? `, cut from ${escapeRawControls(String(r.original))}` : ''}) — ${toTemp ? 'written to the new file named above, in a temp folder that the system may clear, so move the file to keep it' : 'content on stdout'}; nothing was written to the store`);
       // L887-1: the restored bytes are on stdout whatever the state save did, so restore exits 0; a re-run would raise the
       // watermark a second time. A failed save is named, and "(the rest was applied)" is said only when the save landed.
-      if (r.saved === false) console.error("[CoalWash] the restore's state record was NOT updated (the state file could not be saved); the restored bytes above are complete");
+      if (r.saved === false) console.error("[CoalWash] the restore's state record was NOT updated (the state file could not be saved); the restored item is complete");
       else if (r.notApplied && r.notApplied.length) console.error(`[CoalWash] the restore's state record was not fully updated: another writer changed ${r.notApplied.join(', ')} while it ran, and their values were kept (the rest was applied)`);
       else if (r.reconciled === false) console.error("[CoalWash] the restore's state record was saved; a state record beside it changed during the save and was kept unread; the next load keeps the record with the higher save counter (this save's on a tie) and drops the other record's changes"); // M3a, E1 t401 #2
     } catch (e) {
-      console.error(`restore failed: ${escapeRawControls(String(e.message))}`);
+      console.error(e && e.cwRefusal ? e.message : `restore failed: ${escapeRawControls(String(e.message))}`);
       process.exitCode = 1;
     }
   } else if (cmd === 'writeguard-list') {

@@ -536,7 +536,7 @@ test('restore: a missing id argument is a usage error — exit 1, usage on stder
   try {
     const r = run(proj, home, ['restore']);
     assert.strictEqual(r.status, 1);
-    assert.match(r.stderr, /usage: cli\.mjs <command>, run by its full path from the project's folder\. Commands: gauge \[--json\] \| restore <id>/);
+    assert.match(r.stderr, /usage: cli\.mjs <command>, run by its full path from the project's folder\. Commands: gauge \[--json\] \| restore --from <file> --to-temp \| restore <id>/);
   } finally { clean(home, proj); }
 });
 
@@ -1350,3 +1350,125 @@ for (const [arm, fbRev, kept] of [['tie', 6, true], ['higher', 7, false]]) {
     } finally { clean(home, proj); }
   });
 }
+
+// restore --to-temp: the item lands byte for byte in a new file of its own under a new folder in the temp folder; the project is not touched.
+function restoreFixture(t) {
+  const B = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-restore-')));
+  t.after(() => fs.rmSync(B, { recursive: true, force: true }));
+  const home = path.join(B, 'home');
+  const proj = path.join(B, 'proj');
+  const tmp = path.join(B, 'tmp');
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  fs.mkdirSync(path.join(proj, '.git'), { recursive: true });
+  fs.mkdirSync(tmp);
+  fs.writeFileSync(path.join(proj, 'CLAUDE.md'), '# r\n');
+  fs.writeFileSync(path.join(proj, 'keep.md'), 'MINE\n');
+  const body = Buffer.concat([Buffer.from('cut line\r\n'), Buffer.from([0xff, 0x00, 0x0a])]);
+  const id = recordBinItem(proj, FAT_BIN_NAME, { content: body, original: path.join(proj, 'a.md'), origin: 'program-cut' });
+  const idFile = path.join(B, 'id.txt');
+  fs.writeFileSync(idFile, id + '\n');
+  const eio = path.join(B, 'eio-preload.mjs');
+  fs.writeFileSync(eio, "import fs from 'node:fs'; fs.writeSync = () => { throw Object.assign(new Error('EIO'), { code: 'EIO' }); };\n");
+  return { B, home, proj, tmp, body, idFile, eio };
+}
+function runRestore(f, args, temp = f.tmp, preload = null) {
+  const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: f.home, USERPROFILE: f.home, CLAUDE_CONFIG_DIR: path.join(f.home, '.claude'), GIT_CEILING_DIRECTORIES: f.B, TEMP: temp, TMP: temp, TMPDIR: temp };
+  const flags = preload ? ['--import', pathToFileURL(preload).href] : [];
+  return spawnSync(process.execPath, [...flags, CLI, ...args], { cwd: f.proj, env, encoding: 'buffer', timeout: 60000, windowsHide: true });
+}
+
+test('restore --to-temp puts the item byte for byte in a new file of its own, prints only its path, and leaves the project as it was', (t) => {
+  const f = restoreFixture(t);
+  const r = runRestore(f, ['restore', '--from', f.idFile, '--to-temp']);
+  assert.strictEqual(r.status, 0, r.stderr.toString());
+  const lines = r.stdout.toString().split(/\r?\n/).filter(Boolean);
+  assert.strictEqual(lines.length, 1, 'stdout is one line: the path');
+  assert.match(r.stderr.toString(), /in a temp folder that the system may clear, so move the file to keep it; nothing was written to the store/);
+  assert.ok(lines[0].endsWith('restored.md'), lines[0]);
+  assert.ok(Buffer.compare(fs.readFileSync(lines[0]), f.body) === 0, 'the item, byte for byte');
+  assert.strictEqual(fs.readFileSync(path.join(f.proj, 'keep.md'), 'utf8'), 'MINE\n', 'a file of the project stands');
+});
+
+test('restore --to-temp twice makes two files, and the first keeps its bytes', (t) => {
+  const f = restoreFixture(t);
+  const a = runRestore(f, ['restore', '--from', f.idFile, '--to-temp']).stdout.toString().trim();
+  const b = runRestore(f, ['restore', '--from', f.idFile, '--to-temp']).stdout.toString().trim();
+  assert.notStrictEqual(a, b);
+  assert.ok(Buffer.compare(fs.readFileSync(a), f.body) === 0, 'the first file keeps its bytes');
+  assert.ok(Buffer.compare(fs.readFileSync(b), f.body) === 0);
+});
+
+test('restore --to-temp that cannot make its folder exits 1, prints no path, and writes no state record', (t) => {
+  const f = restoreFixture(t);
+  const notAFolder = path.join(f.B, 'afile');
+  fs.writeFileSync(notAFolder, 'x');
+  const r = runRestore(f, ['restore', '--from', f.idFile, '--to-temp'], notAFolder);
+  assert.strictEqual(r.status, 1);
+  assert.strictEqual(r.stdout.toString(), '');
+  assert.match(r.stderr.toString(), /^restore: no new folder could be made under the temp folder \(\w+\); nothing was written/m);
+  assert.strictEqual(fs.existsSync(path.join(f.home, '.claude', 'coal')), false, 'no state record was written');
+});
+
+test('restore --to-temp that cannot finish its file exits 1, prints no path, and leaves no file', (t) => {
+  const f = restoreFixture(t);
+  const r = runRestore(f, ['restore', '--from', f.idFile, '--to-temp'], f.tmp, f.eio);
+  assert.strictEqual(r.status, 1);
+  assert.strictEqual(r.stdout.toString(), '');
+  assert.match(r.stderr.toString(), /^restore: the item could not be written \(EIO\); no file was left/m);
+  const dirs = fs.readdirSync(f.tmp).filter((n) => n.startsWith('coalwash-restore-'));
+  assert.deepStrictEqual(dirs, [], 'the folder made for the file is removed too');
+  assert.strictEqual(fs.existsSync(path.join(f.home, '.claude', 'coal')), false, 'no state record was written');
+});
+
+test('restore with a flag it does not know is a usage error, and prints none of the item', (t) => {
+  const f = restoreFixture(t);
+  const out = path.join(f.B, 'o.md');
+  const r = runRestore(f, ['restore', '--from', f.idFile, '--out', out]);
+  assert.strictEqual(r.status, 1);
+  assert.strictEqual(r.stdout.toString(), '');
+  assert.strictEqual(fs.existsSync(out), false);
+  const two = runRestore(f, ['restore', '--from', f.idFile, fs.readFileSync(f.idFile, 'utf8').trim()]);
+  assert.strictEqual(two.status, 1, 'two values are a usage error');
+  assert.strictEqual(two.stdout.toString(), '');
+  const twoFrom = runRestore(f, ['restore', '--from', f.idFile, '--from', f.idFile]);
+  assert.strictEqual(twoFrom.status, 1, 'two --from are a usage error');
+  assert.strictEqual(twoFrom.stdout.toString(), '');
+});
+
+test('the new folder is 0700 and the file 0600', (t) => {
+  const f = restoreFixture(t);
+  const probe = path.join(f.proj, 'mode-probe');
+  fs.writeFileSync(probe, 'p');
+  fs.chmodSync(probe, 0o600);
+  if ((fs.statSync(probe).mode & 0o777) !== 0o600) { t.skip('POSIX modes are not kept on this volume, so the 0700 and 0600 modes cannot be read here'); return; }
+  const p = runRestore(f, ['restore', '--from', f.idFile, '--to-temp']).stdout.toString().trim();
+  assert.strictEqual(fs.statSync(path.dirname(p)).mode & 0o777, 0o700);
+  assert.strictEqual(fs.statSync(p).mode & 0o777, 0o600);
+});
+
+test('restore --to-temp with a relative temp variable still prints a full path to a file that holds the item', (t) => {
+  const f = restoreFixture(t);
+  const rel = 'rel-tmp';
+  fs.mkdirSync(path.join(f.proj, rel));
+  const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: f.home, USERPROFILE: f.home, CLAUDE_CONFIG_DIR: path.join(f.home, '.claude'), GIT_CEILING_DIRECTORIES: f.B, TEMP: rel, TMP: rel, TMPDIR: rel };
+  const r = spawnSync(process.execPath, [CLI, 'restore', '--from', f.idFile, '--to-temp'], { cwd: f.proj, env, encoding: 'buffer', timeout: 60000, windowsHide: true });
+  assert.strictEqual(r.status, 0, r.stderr.toString());
+  const p = r.stdout.toString().trim();
+  assert.ok(path.isAbsolute(p), `the printed path is full: ${p}`);
+  assert.ok(Buffer.compare(fs.readFileSync(p), f.body) === 0, 'the item, byte for byte');
+});
+
+test('restore --to-temp prints the real path of the file when the temp folder is reached through a link', (t) => {
+  const f = restoreFixture(t);
+  const real = path.join(f.B, 'real');
+  const link = path.join(f.B, 'link');
+  fs.mkdirSync(real);
+  fs.symlinkSync(real, link, 'junction');
+  const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: f.home, USERPROFILE: f.home, CLAUDE_CONFIG_DIR: path.join(f.home, '.claude'), GIT_CEILING_DIRECTORIES: f.B, TEMP: link, TMP: link, TMPDIR: link };
+  const r = spawnSync(process.execPath, [CLI, 'restore', '--from', f.idFile, '--to-temp'], { cwd: f.proj, env, encoding: 'buffer', timeout: 60000, windowsHide: true });
+  assert.strictEqual(r.status, 0, r.stderr.toString());
+  const p = r.stdout.toString().trim();
+  assert.strictEqual(p, fs.realpathSync.native(p), 'the printed path is already the real path');
+  assert.ok(p.startsWith(fs.realpathSync.native(real) + path.sep), `the printed path is inside the real folder: ${p}`);
+  assert.ok(Buffer.compare(fs.readFileSync(p), f.body) === 0, 'the item, byte for byte');
+});
