@@ -101,10 +101,10 @@ test('shipped command spans carry no placeholder slot except the allowlisted one
   const findings = [];
   for (const f of files) {
     const text = fs.readFileSync(f, 'utf8');
-    restoreSpans += commandSpans(text).filter((s) => /cli\.mjs\s+(?:writeguard-restore|estate-restore|restore)\b/.test(s.text)).length;
+    restoreSpans += commandSpans(text).filter((s) => /cli\.mjs["']?\s+(?:writeguard-restore|estate-restore|restore)\b/.test(s.text)).length;
     findings.push(...scanText(text, path.relative(REPO, f)));
   }
-  assert.ok(restoreSpans >= 4, `the scan saw ${restoreSpans} restore command span(s); the restore doors must be among what it checks`);
+  assert.ok(restoreSpans >= 17, `the scan saw ${restoreSpans} restore command span(s); the restore doors must be among what it checks`);
   assert.deepStrictEqual(findings.map((x) => `${x.file}:${x.line} ${x.token}`), []);
 });
 
@@ -134,7 +134,7 @@ test('a <path> or <clone> slot is allowed only in a span that runs configure.mjs
 });
 
 test('the slot scan passes a restore line that takes its value from a file (clean fixture)', () => {
-  const clean = ['```bash', 'node [LIB]/cli.mjs restore --from [FILE] > recovered.md', 'node "[LIB]/cli.mjs" writeguard-restore --from [FILE] --out [FILE].restored', '```'].join('\n');
+  const clean = ['```bash', 'node [LIB]/cli.mjs restore --from [FILE] --to-temp', 'node "[LIB]/cli.mjs" writeguard-restore --from [FILE] --out [FILE].restored', '```'].join('\n');
   assert.deepStrictEqual(scanText(clean, 'fixture'), []);
 });
 
@@ -176,4 +176,18 @@ test('every command line the plugin ships or prints starts a script by its full 
   assert.ok(files.length >= 40, `the scan reached ${files.length} shipped file(s)`);
   const findings = files.flatMap((f) => startFindings(path.relative(root, f).split(path.sep).join('/'), fs.readFileSync(f, 'utf8'), /\.[cm]?js$/.test(f), lex));
   assert.deepStrictEqual(findings, []);
+});
+
+test('every restore line in the shipped documents uses the one documented form', () => {
+  const offenders = [];
+  let lines = 0;
+  for (const f of shippedFiles()) {
+    const text = fs.readFileSync(f, 'utf8');
+    for (const m of text.matchAll(/cli\.mjs["']?\s+restore\b([^`\n]*)/g)) {
+      lines++;
+      if (m[1].trim() !== '--from [FILE] --to-temp') offenders.push(`${path.relative(REPO, f)}: ${m[0]}`);
+    }
+  }
+  assert.ok(lines >= 2, `the scan saw ${lines} restore line(s)`);
+  assert.deepStrictEqual(offenders, []);
 });

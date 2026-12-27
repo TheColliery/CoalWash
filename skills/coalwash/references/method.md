@@ -201,10 +201,10 @@ console.log(JSON.stringify(listBin(ROOT, FAT_BIN_NAME), null, 1));
 Each entry is `{id, at, bytes, original, origin}` — render one line per item (id · date · original path · origin) for the human/agent to pick from; an entry reconciled from a copy whose row was lost has `original` and `origin` `null`, so show its original path as unknown. Then restore exactly ONE id with the dedicated CLI (searches both bins, fat first, and reports which held it):
 
 ```bash
-node [LIB]/cli.mjs restore --from [FILE] > recovered.md
+node "[LIB]/cli.mjs" restore --from [FILE] --to-temp
 ```
 
-(Run it from the project's folder. The id goes into [FILE] first: a one-line file you write with your own file tool, copied from the printed list. Never put an id from the list on the command line: a name the listing prints can carry shell text, and the shell runs it before node starts.) The item's CONTENT lands on **stdout** — redirect it to a file as above and the recovered bytes never enter the model's context at all; the ONE summary line (id · bin · bytes · source file) rides **stderr**, so the metadata list plus that line are the only things that ever cost tokens. An id outside the shape CoalWash writes is refused with its own line, and an unknown id is a clean not-found; both exit 1. The restore never writes to the store — re-inserting recovered content is a deliberate, gated decision.
+(Run it from the project's folder. The id goes into [FILE] first: a one-line file you write with your own file tool, copied from the printed list. Never put an id from the list on the command line: a name the listing prints can carry shell text, and the shell runs it before node starts.) The item lands byte for byte in a new file, in a new folder under the temp folder, and the command prints that file's path as its one line on **stdout**, the real one, which a program outside the agent's app can open too; the ONE summary line (id · bin · bytes · source file) rides **stderr**. The system may clear a temp folder: the user moves the file to keep it. The item also stays in its bin, as long as the bin's own rules keep it. The recovered bytes never enter the model's context, so the metadata list plus those two lines are the only things that ever cost tokens. An id outside the shape CoalWash writes is refused with its own line, and an unknown id is a clean not-found; both exit 1. The restore never writes to the store — re-inserting recovered content is a deliberate, gated decision.
 
 ## 8b. The write-path guard — seatbelt + airbag (0p, `scripts/lib/writeguard.mjs`)
 

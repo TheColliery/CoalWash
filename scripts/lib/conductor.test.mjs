@@ -1688,7 +1688,7 @@ test('self-update: due on first boot (default ask), stamped, then silent inside 
     const r1 = run(proj, home, { hook_event_name: 'SessionStart' });
     assertGraceful(r1);
     assert.ok(r1.stdout.includes('[CoalWash] [self-update due]'));
-    assert.ok(r1.stdout.includes('never assume'), 'gold no-external-assumption wording');
+    assert.ok(r1.stdout.includes('steps 1 and 2 of the /coalwash:update command'), 'the line sends the agent to the command, which holds the no-assumption wording');
     assert.ok(fs.existsSync(path.join(home, '.claude', 'coal', 'coalwash', 'update-check')), 'crash-safe stamp written to the coal/ namespace (task #13)');
     const r2 = run(proj, home, { hook_event_name: 'SessionStart' });
     assertGraceful(r2);
