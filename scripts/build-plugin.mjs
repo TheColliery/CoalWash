@@ -102,9 +102,13 @@ export const DEV_ONLY_LIBS = [ // exported (PR #18, build-plugin.test.mjs:65) so
   path.join('scripts', 'lib', 'wave-run.mjs'),
   path.join('scripts', 'lib', 'machine-reading.mjs'),
   path.join('scripts', 'lib', 'stdout-sync.mjs'),
-  path.join('scripts', 'lib', 'test-plan.mjs'), // the room's numbers for the wave runner and its declared-test floor
+  path.join('scripts', 'lib', 'test-plan.mjs'), // the room's numbers for the wave runner and its declared count
   path.join('scripts', 'lib', 'front-door-links.mjs'), // 16f: the canon front-door link check's engine (its CLI and workflow run it in CI, shipped code never does)
   path.join('scripts', 'lib', 'agy-probe.mjs'), // 29e: the agy CLI probe the AG validate test uses (scripts/agy-validate.test.mjs), never shipped code
+  path.join('scripts', 'lib', 'link-check.mjs'),
+  path.join('scripts', 'lib', 'link-hosts.mjs'),
+  path.join('scripts', 'lib', 'read-text.cjs'),
+  path.join('scripts', 'lib', 'test-teardown.mjs'),
 ];
 const isDevOnlyLib = (rel) => DEV_ONLY_LIBS.includes(rel);
 const isNotShipped = (rel) => isUnwiredEngine(rel) || isDevOnlyLib(rel);

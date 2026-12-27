@@ -101,9 +101,12 @@ export function declaredTopLevelTests(text) {
 
 // results: the `results` array of runWaves (file, status, counts); read(file) returns the file's text or null. A PASS or SKIP file that reported fewer tests
 // than it declares comes back as a FAIL result naming both numbers; every other result comes back unchanged. Returns a new array.
+// Every part of the secret scan's and the gate's tests (the first part and the numbered ones) runs a share of one list by design, so each is held by its floor (test-expect.json), not by this count.
+const SHARED_LIST_PART = /^scripts\/secret-(?:scan|gate)(?:-\d+)?\.test\.mjs$/;
 export function shortfallResults(results, read) {
   return results.map((r) => {
     if (r.status !== 'PASS' && r.status !== 'SKIP') return r; // a red file is already red
+    if (SHARED_LIST_PART.test(r.file)) return r;
     const text = read(r.file);
     if (typeof text !== 'string') return r;
     const declared = declaredTopLevelTests(text);
