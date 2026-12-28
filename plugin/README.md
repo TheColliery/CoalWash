@@ -31,7 +31,7 @@ Nothing. The hooks make no network call and send nothing anywhere. CoalWash coll
 
 The hook starts no child process. The engine starts one: `git ls-files`, from `apply.mjs`, which checks whether a folder holds tracked files before a write. It has a five-second limit and runs with a stripped environment and no shell.
 
-The `/coalwash:update` check is the agent's own procedure, not the hook's. The hook's SessionStart may print a nudge that a check is due; the check looks up the latest published tag of this repository, by whatever means the agent has, and offers the update. It applies nothing by itself. `commands/update.md` lists the steps.
+The `/coalwash:update` check is the agent's own procedure, not the hook's. The hook's SessionStart may print a nudge that a check is due; the check reads this repository's newest published release on GitHub, and offers the update. It applies nothing by itself. `commands/update.md` lists the steps.
 
 Memory content is read only by your own session's model, the same as any memory file your agent loads. Setting `localOnly: true` makes the agent run the mechanical Quick pass alone, so no subagent sees memory content. The agent honors that setting; no code blocks a tool call. In code, a project config cannot weaken a global `true`, and the Stop hook does not offer the Full tier under it. The full policy is in the repository's [PRIVACY.md](https://github.com/TheColliery/CoalWash/blob/main/PRIVACY.md).
 
