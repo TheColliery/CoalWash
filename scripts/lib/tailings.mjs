@@ -11,9 +11,8 @@
 // POPULATION WIRING", which supersedes the earlier wizard-fat-tag-in-fat-bin
 // reasoning — Windows keeps these mechanisms separate, so this copies the
 // separation, not a merged bin):
-//   FAT BIN   (30d horizon) — per-cut records from the PROGRAM tier
-//             (Quick/Force structural cuts; the free, high-churn producer;
-//             Recycle-Bin economics). origin 'program-cut'.
+//   FAT BIN   (30d horizon) — the undo of a file a wash had created, and the
+//             rows an older version banked. origin 'program-cut'.
 //   STORE.OLD (60d horizon) — the WIZARD bin: wizard deletes, the wizard
 //             shrink's dropped wording, and whole-store pre-surgery images
 //             (judgment-tier material, surgery-grade caution; Windows.old
@@ -344,7 +343,8 @@ function binLockNote(dir, lock) {
 }
 // `onLockLeft` (29k F452-B): receives that note when the release could not remove the bin lock. The item is already saved, so the
 // return value stays the item id; the note is the caller's to report.
-export function recordBinItem(projectRoot, name, { content, original, origin = 'program-cut', now = Date.now(), trackedChecked = false, onLockLeft = null } = {}) {
+const BIN_LINES_MAX = 1000;
+export function recordBinItem(projectRoot, name, { content, original, origin = 'program-cut', lines = null, now = Date.now(), trackedChecked = false, onLockLeft = null } = {}) {
   let dir;
   let lock;
   try {
@@ -372,6 +372,10 @@ export function recordBinItem(projectRoot, name, { content, original, origin = '
     // bytes (0i): the size-cap layer's weight — recorded at birth so the
     // sweep never has to re-stat the common case.
     const row = { id, at: now, bytes: body.length, original: typeof original === 'string' ? original : null, origin: origin === 'wizard-cut' || origin === 'clobber-bank' ? origin : 'program-cut' };
+    if (Array.isArray(lines) && lines.length) {
+      row.lines = lines.slice(0, BIN_LINES_MAX);
+      if (lines.length > BIN_LINES_MAX) row.more = lines.length - BIN_LINES_MAX;
+    }
     // loadIndex lists this item's own blob (written above) as a bare reconciled row; the full row replaces it.
     const read = loadIndexRead(dir);
     if (read.unreadable) { try { fs.rmSync(path.join(dir, id), { force: true }); } catch {} return null; } // became unreadable since the check above

@@ -29,7 +29,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { applyPlan } from './apply.mjs';
+import { applyPlan as rawApplyPlan } from './apply.mjs';
+// Every plan of these tests is one of the paid pass (a plan with no origin is the free pass, which writes nothing).
+const applyPlan = (plan, opts) => rawApplyPlan(plan && typeof plan === 'object' && plan.origin === undefined ? { ...plan, origin: 'wizard-cut' } : plan, opts);
 import { ccProjectSlug } from './class-b.mjs';
 import { classifySessions, archiveSession, runEstate, resolveArchiveDir } from './estate-archive.mjs';
 import { moveVerify } from './retier.mjs';

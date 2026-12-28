@@ -24,7 +24,9 @@ import {
 import { ownSandboxDir, RepoWriteRefused, writeRepoFile, escapesRoot } from './repo-fs.mjs';
 import { sweepWriteguard, snapshotOnFirstWrite } from './writeguard.mjs';
 import { recordBinItem, restoreFromBin, sweepFatBin, readDeathLog, FAT_BIN_NAME, __testHooks as tailHooks } from './tailings.mjs';
-import { acquireLock, applyPlan, sweepSnapshots, verifySnapshot, LOCK_STALE_MS } from './apply.mjs';
+import { acquireLock, applyPlan as rawApplyPlan, sweepSnapshots, verifySnapshot, LOCK_STALE_MS } from './apply.mjs';
+// Every plan of these tests is one of the paid pass (a plan with no origin is the free pass, which writes nothing).
+const applyPlan = (plan, opts) => rawApplyPlan(plan && typeof plan === 'object' && plan.origin === undefined ? { ...plan, origin: 'wizard-cut' } : plan, opts);
 import { chJournalGuard, readRosterSids } from './estate-archive.mjs';
 import { HORIZON_MS } from './retention.mjs';
 import { restore } from './cli.mjs';

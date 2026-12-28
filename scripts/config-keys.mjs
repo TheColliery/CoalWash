@@ -31,7 +31,7 @@
 // ONE. `console.log(out.join(...))` (the SessionStart context injection) is
 // L4's. `process.stdout.write(JSON.stringify({decision:'block', reason}))` (the
 // Stop blocking feedback) is not: its `reason` is built entirely in ask.mjs, by
-// forceAuto / wizardEscalation / obeseAutoQuick / externalizeAdvisory. That file
+// wizardEscalation / externalizeAdvisory. That file
 // is a pure notice BUILDER -- every export returns user-facing prose -- so the
 // whole file is the notice surface and the locator is every string literal in
 // it, not a call-shaped region.
@@ -90,10 +90,6 @@ export const PENDING_KEYS = Object.freeze({});
  * a config locator at all -- a bare string here would be a bypass with no author.
  */
 export const NOT_CONFIG = Object.freeze({
-  oneLineResult:
-    "receipt.mjs's exported one-line receipt builder. ask.mjs's forceAuto names it inside the "
-    + 'directive text so the agent knows which function produces the line it must push, which is '
-    + 'why L5 reaches it: it is a function name deliberately printed in user-facing prose.',
   projectConfigCandidates:
     'a function in config-load.mjs that BUILDS the full per-project candidate list (canonical + '
     + "both legacy shapes). Named in references/platform-cc.md's config-location prose (UMB-133), "

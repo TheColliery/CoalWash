@@ -26,7 +26,7 @@ Every rewrite is diffed. Some shapes are not listed, or are listed only in part:
 
 wikilinks (keyed by target) · dates (ISO + DD-Mon-YYYY, canonicalized so a reformat of the same day is not a drop) · versions · links (md-link destination / autolink / bare URL) · **top-level frontmatter KEYS** (values may be reworded) · fenced code-block content lines · code-spans (backtick, keyed verbatim) · double quotes (curly + straight, keyed by the quoted text) · numbers (ratio / percent / ~Nk-N.N forms / comma-grouped counts, keyed comma-less / bare integers ≥2 digits).
 
-**MULTISET, not set, semantics:** losing a value entirely is a drop, and a value surviving with **fewer mentions, counted over distinct lines**, is a drop too — an exact-duplicate line is free to remove (it is the mechanical broom's own charter), but three distinct occurrences collapsing to one is caught.
+**MULTISET, not set, semantics:** losing a value entirely is a drop, and a value surviving with **fewer mentions, counted over distinct lines**, is a drop too — an exact-duplicate line costs no mention, so the token check lets it go (the paid pass must still name that cut, and the free pass removes nothing), but three distinct occurrences collapsing to one is caught.
 
 Two named sub-classes ride the same gate: **number-precision** — an exact numeric token (≥2 significant digits) whose quantity survives only as a strictly coarser rounded/approximated form is reported named (`44,192` surviving only as `~44k`), not treated as a silent match. **evidence-anchor** — an evidence token (issue ref, hex id, filename) sitting near a proof-marker ("proven"/"verified"/"measured"/"confirmed"/"100%") in the original must not vanish while the marker still stands in the new text.
 
@@ -41,7 +41,7 @@ snapshot (verified-at-creation) → external-writer re-read (any foreign change 
 - **MARKER** — `pinned: true` is actually present and read (matched directly in the block, or as a parsed top-level key — either is enough). This refuses the file **and aborts the whole plan** (a plan containing an action against an explicit pin is malformed; nothing else in it runs either).
 - **INCAPACITY** — the file's bytes cannot be certified safe to read or rewrite: a NUL byte or a byte that fails the whole-file UTF-8 round trip past the first 64 characters (REWRITE-DOOR ONLY — a delete is not refused by either), an unclean 64-character head, an unclosed or malformed opening fence line, the frontmatter block failing one of §6's six block-readability classes, or the read itself failing. This refuses **that file only**; the rest of the plan proceeds unaffected. **No pin needs to be present for this to fire** — an ordinary file can be incapacity-refused purely on the shape of its bytes.
 
-Either way the refused file is left untouched and safe; nothing is silently degraded. Recovery is by REFERENCE (a bin id / snapshot restores byte-exact; content is never re-authored from memory). Per-project, session-exclusive (`.coalwash.lock`).
+Either way the refused file is left untouched and safe; nothing is silently degraded. Recovery is by REFERENCE (a bin id restores byte-exact by command, a snapshot copy is copied back by hand; content is never re-authored from memory). Per-project, session-exclusive (`.coalwash.lock`).
 
 ## 5. Never-do
 CoalWash rewrites no program, reads no `.jsonl`/config/state as wash input, makes no network call, and never reaches into your schema. Store-neutral by construction — it reads THIS pinout, it does not read your internals.

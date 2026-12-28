@@ -27,17 +27,11 @@
 //                   turn, which is exactly the observed "สวัสดี-flow hole"
 //                   (prompt -> announce+ask -> user picks -> the original
 //                   prompt died unanswered). SessionStart now only measures,
-//                   caches the verdict + the ceiling's hysteresis bit, and
+//                   caches the verdict, and
 //                   arms/clears the once-per-crossing edge state; the Stop
 //                   hook is the ONLY delivery surface.
 //   Stop         -> the ENFORCEMENT/delivery channel: an unconsumed
-//                   edge-crossing surfaces as ONE of (per 0d/0f/0g/0m,
-//                   MEMORY.md): the wizard-escalation ask (FULL after a
-//                   force-run's Quick proved insufficient — one of two ask sites (the return ask is the other)
-//                   site, 0f), the UNCONDITIONAL FULL force directive (0m —
-//                   economic AND absolute-cap, no proof gate, no off
-//                   switch), the OBESE auto-Quick directive (0d — standing
-//                   config, never an ask), or ONE OF THE TWO capacity
+//                   edge-crossing on the capacity line surfaces as ONE OF THE TWO capacity
 //                   outcomes (CWK-081): after a Full-tier pass REMOVED
 //                   something this episode, the FULL(externalize)
 //                   pure-information advisory — never an ask, since washing
@@ -54,61 +48,10 @@
 //                   passive context injection it was always free to ignore
 //                   (beta.10 "ROUND 4 POSTMORTEM").
 //
-// BANDS (task #4, superseding the beta.12 BMI-floor Schmitt AND 0r's
-// floor-multiple wall — see caliper.mjs's top block for the ruling): purely
-// economic, nested LEAN < OBESE < FULL, driven by MEASURED CERTAIN FAT
-// (mechFatFromText at every gauge), never a stamped floor. OBESE = the
-// fat-Schmitt armed but carry < wash (auto-Quick-silent); FULL/economic =
-// armed AND BOTH break-evens hold (2a certain fat + 2b the RE-TIER envelope's
-// demotable muscle — the wizard tier is "Fat + reorganize muscle", both
-// halves must pay), LATCHED per episode (Q2 — cleared by the LEAN reset,
-// which is now CONTINUOUS: whatever actually cuts the fat — a hand edit,
-// the wizard, never Quick itself, which has no cutter — drops the next
-// gauge's re-measured fat under the disarm mark); the
-// WALL is the REAL capacity line only (capacityTokens -- DISCOVERED per machine
-// where the platform exposes a window, else the derived conservative default,
-// CWK-081 -- plus the CC index caps): wash-first when armed; when ~all-muscle,
-// the externalize advice only AFTER a Full-tier pass removed something this
-// episode, otherwise the Full-tier consent first. FORCE AT FULL IS NON-OPTIONAL (0m "FORCE IS
-// A DICTATOR"): every FULL crossing force-runs the FREE Quick pass under
-// the same standing consent as OBESE's auto-Quick — no economic proof
-// needed for the free tier (the break-even proof governs the PAID wizard;
-// it also still DEFINES the economic band + backs the wizard ask's shown
-// numbers), and no forceMode knob exists (the Windows critical-space-
-// maintenance model — the only stop is coalwashMode:off, the whole-skill
-// power switch). DELETE/MERGE authorization is plan-sourced (the
-// adjudicated plan IS the authorization) — safety is UNDO: every cut is
-// snapshot-backed and revertible (whole-run rollback), never a human
-// pre-approval; the receipt is the surfacing.
-//
-// TEMPLATE ASKS (beta.12 item 3, ../scripts/lib/ask.mjs): every ask/directive/
-// advisory string is built by CODE from numbers alone — the hook never
-// composes prose (the RESIDENT-ASK CONTAMINATION incident: an agent-composed
-// ask once quoted the store's own design backlog as its rationale, a closed
-// loop). Every template embeds the ANSWER-FIRST reminder clause.
-//
-// CHEAP caliper only on the SessionStart path: file sizes + stamps; content is
-// read only for the small always-loaded set; gzip only when informational
-// work is already in budget. (This clause used to end "(~100ms total wall
-// budget)" — the RETIRED cap board #24 says never to restore; the sibling
-// citation at the Stop re-gauge was removed by CWK-082 F5 and this one was
-// left standing in the same batch, which is the class-vs-instance failure this
-// room bans by name. The author-controllable gate is Phoenix #3's <=5ms of
-// ADDED work; a total wall-clock figure is an ENVIRONMENT property.) The Stop path stays
-// cheaper still on the COMMON case (Phoenix #3) — one state read, no
-// discovery, no measureEntries, no gzip. beta.13 item 3 (WARP-HOLE) adds ONE
-// more cheap step when nothing is pending: a stat-only re-check of the
-// already-known always-loaded paths (~0.2ms, measured) that GATES a rare,
-// conditional full discovery+measure pass — see handleStop below.
-//
-// NAMED divergence from hooks-safety.md §10 (whose read exception names project
-// CONFIG only): this hook also READS project class-B memory/governance CONTENT
-// — measuring that content IS the product; reads stay read-only + size-budgeted,
-// writes still touch only the two sandbox roots.
-//
-// The engine lives in ../scripts/lib/*.mjs (ESM) — dynamically imported so this
-// CJS hook and the agent-invoked scripts share ONE implementation (a hook that
-// reimplements config-load silently diverged once in a sibling; never again).
+// THE ONE BAND is the platform's own line: the working capacity (discovered per machine where the platform exposes a
+// window, else a derived conservative default) and the memory index's caps. Over it, the hook asks for the paid Full pass
+// once, or after such a pass removed something this episode, says what can be moved out. It asks for no free pass: the
+// free pass writes nothing, and nothing it names arms anything.
 const path = require('node:path');
 const os = require('node:os');
 const { pathToFileURL } = require('node:url');
@@ -233,7 +176,7 @@ async function handleSessionStart(input, opts = {}) {
   // CVE-2026-143945 (order 1346): on an affected Node runtime the notice is the FIRST line of this handler's one emit. A load that fails costs the notice only.
   let nodeLine = null;
   try { nodeLine = require(path.join(__dirname, '..', 'scripts', 'lib', 'node-notice.cjs')).nodeNotice('CoalWash'); } catch { /* fail-silent: the notice is optional */ }
-  const [{ loadMergedConfigReport, unreadableNotice, rejectedNotice, ignoredNotice, projectRootFor, discoverIgnoredConfigs, movedRootNotice }, { clampedRead, envelopeForConfig }, classB, caliper] = await Promise.all([
+  const [{ loadMergedConfigReport, unreadableNotice, rejectedNotice, ignoredNotice, projectRootFor, discoverIgnoredConfigs, movedRootNotice }, { clampedRead }, classB, caliper] = await Promise.all([
     import(lib('config-load.mjs')),
     import(lib('config-schema.mjs')),
     import(lib('class-b.mjs')),
@@ -260,13 +203,6 @@ async function handleSessionStart(input, opts = {}) {
     return;
   }
   const language = clampedRead(cfg, 'language');
-  // task #4: fullPercent/fatMultiple are no longer read — both walls they fed
-  // are retired (read-tolerated in config, ignored). The reorg break-even
-  // (condition 2b) reads the RE-TIER ENVELOPE instead, resolved by
-  // config-schema's envelope resolver — moved there from the RE-TIER module so no
-  // hook ever references that module (the "RE-TIER is wizard-only" grep-rail
-  // stays strict; the demotion machinery stays unreachable from hooks).
-  const envelope = envelopeForConfig(cfg);
 
   const home = os.homedir();
   const projectRoot = projectRootFor(process.cwd(), home, opts);
@@ -340,39 +276,13 @@ async function handleSessionStart(input, opts = {}) {
     // looks covered" failure hooks-safety §9 exists to stop.
     const m = caliper.measureEntries(disc.entries, { readBudgetBytes: caliper.readBudgetFor(scanEverything, READ_BUDGET_BYTES), withGzip: false });
     const proj = caliper.recordStamp(home, projectRoot, m.alwaysLoaded.tokensEst) || {};
-    // Read BEFORE recordVerdict below overwrites it — the band + hysteresis
-    // ("overCeiling") this project was in as of the LAST recorded verdict. No
-    // prior verdict (a brand-new project) -> LEAN/un-armed defaults, so a
-    // first-ever scan that already lands above the ceiling fires immediately
-    // (the "qualifying past" case, the Modloader-shaped scenario).
+    // Read BEFORE recordVerdict below overwrites it: the band as of the last verdict (none = LEAN, so a store first
+    // seen over the line is told at once).
     const prevBand = (proj.lastVerdict && proj.lastVerdict.band) || 'LEAN';
-    const wasOver = !!(proj.lastVerdict && proj.lastVerdict.overCeiling);
-    // 0g Q2: the per-episode economic latch, cached/read exactly like the
-    // ceiling's own hysteresis bit above.
-    const wasEconLatched = !!(proj.lastVerdict && proj.lastVerdict.econLatched);
-    // 0d/0f (supersedes 0e "THE OBESE LOOP"): read BEFORE this session's own
-    // state changes — whether a mechanical Quick pass was already
-    // auto-triggered this episode (see caliper.recordCrossing's
-    // escalation-arm branch below).
-    const quickTried = !!proj.quickTried;
-
     const now = Date.now();
-    // task #4: no floor stamp of any kind — fat and muscle are MEASURED at
-    // this very gauge (measureEntries' certain-fat scan), so the numbers are
-    // current by construction; nothing has to have happened first (the 0j
-    // provisional-floor install stamp this block used to write is retired
-    // with the floor-driven band).
-    // gaugeVerdict (shared with the Stop hook's gated re-gauge, beta.13 item
-    // 3) does the economics -> bandVerdict glue in ONE place (0g Q4:
-    // economics run BEFORE the band, because the band IS the break-even) —
-    // see caliper.mjs for why this is factored out rather than re-derived by
-    // hand at a second call site.
-    // CWK-081: the capacity ADAPTER runs HERE and only here on this path —
-    // SessionStart already pays for a full discovery+measure, so one small
-    // in-sandbox JSON read rides along free; the Stop hot path never calls it
-    // (Phoenix #3), it renders the cached number instead.
-    const gv = caliper.gaugeVerdict({ measure: m, wasOver, wasEconLatched, stamps: proj.stamps, envelope, capacity: caliper.discoverCapacity({ home, platform: opts.platform }) });
-    const { verdict, fatTokens, economical, perDay, breakEvenDays } = gv;
+    // CWK-081: the capacity ADAPTER runs here and at the gated re-gauge only; the Stop hot path renders the cached number.
+    const gv = caliper.gaugeVerdict({ measure: m, capacity: caliper.discoverCapacity({ home, platform: opts.platform }) });
+    const { verdict } = gv;
 
     // WARP-HOLE (beta.13 item 3): the always-loaded path list + byte total —
     // the Stop hook's cheap re-stat baseline for catching a within-session
@@ -385,35 +295,14 @@ async function handleSessionStart(input, opts = {}) {
     // would let the OTHER one blank the list it is about to render.
     const externalizable = caliper.externalizableResidue(disc.entries);
 
-    // Cache everything the Stop hook needs to act WITHOUT re-measuring
-    // (Phoenix #3): the verdict itself, the ceiling's hysteresis bit
-    // (`overCeiling`, read back next time as `wasOver`), the payback
-    // numbers (now available to ANY ask, not just FULL's — queue 0c), and
-    // the WARP-HOLE re-stat baseline.
+    // Cache what the Stop hook needs to act without re-measuring (Phoenix #3).
     caliper.recordVerdict(home, projectRoot, {
-      band: verdict.band, reason: verdict.reason, economical, fatTokens,
-      overCeiling: verdict.over, econLatched: verdict.econLatched,
-      perDay, breakEvenDays,
-      // task #4 — the new measured pair + the reorg proof's numbers, cached
-      // for the Stop hook's ask rendering (additive fields, no schema bump:
-      // lastVerdict is a per-gauge cache overwritten fresh at every gauge).
-      muscleTokens: gv.muscleTokens, demotableTokens: gv.demotableTokens,
-      reorgPerDay: gv.reorgPerDay, reorgBreakEvenDays: gv.reorgBreakEvenDays,
-      hardCeilingTokens: verdict.hardCeilingTokens, capacitySource: gv.capacitySource,
+      band: verdict.band, reason: verdict.reason,
+      hardCeilingTokens: verdict.hardCeilingTokens, capacitySource: gv.capacitySource, cap: verdict.cap,
       alwaysLoadedPaths, alwaysLoadedBytes: m.alwaysLoaded.bytes, externalizable,
       storeTotalBytes: m.totalBytes, // the WHOLE measured store — the bin-retention budget base (P5/P8)
     }, now, { scanEverything }); // CWK-057: ON lifts the 200-path cap on the Stop re-stat baseline
-    // Uniform once-per-crossing arming on the band itself — no more
-    // reason-based carve for externalize (beta.10's old F1 rule): Stop now
-    // dispatches on the CACHED reason within the FULL band (see handleStop),
-    // so a rise into FULL/externalize is delivered exactly once, the same
-    // guarantee every other crossing already gets, instead of being silently
-    // un-trackable. quickTried/fatTokens (0f, supersedes 0e) additionally
-    // arm a same-band FULL "escalation" crossing (the wizard ask) once a
-    // force-run already tried Quick this episode and fat has genuinely
-    // grown since — see recordCrossing. OBESE never arms this any more (0d:
-    // auto-Quick-silent only).
-    caliper.recordCrossing(home, projectRoot, verdict.band, prevBand, now, { quickTried, fatTokens, session: input && input.session_id });
+    caliper.recordCrossing(home, projectRoot, verdict.band, prevBand, now, { session: input && input.session_id });
   }
 
   // CWK-057 rot-canary MEDIUM (self-found, shipped in 2c6cad0, fixed here):
@@ -434,7 +323,7 @@ async function handleSessionStart(input, opts = {}) {
     // fat, the same fail-toward-silence path the budget takes. What the bypass
     // actually guarantees is that nothing is skipped FOR BUDGET, so that is
     // what it now claims.
-    out.push('[CoalWash] Scan scope: scanEverything is ON — both SCAN-scope cuts were bypassed for the gauge that just ran: (1) the always-loaded READ BUDGET (262144 B) is lifted, so no always-loaded entry is skipped for budget and its certain fat is measured instead of counting as muscle by default (an entry whose read FAILS still contributes nothing — that path is unchanged); (2) the 200-path cap on the Stop hook\'s cheap re-stat baseline is not applied. It widens only what is SEEN: keeps.json, the KEEPS-GATE, every other delete gate, localOnly and every consent gate are untouched — nothing is deleted, merged or mutated that would not have been. Still narrower than "everything": recall-tier entries are sized from stat bytes and never read, and a file the platform never surfaced as class-B is not here. Costs more than a normal gauge by design. Set scanEverything to false to restore the normal scan scope.');
+    out.push('[CoalWash] Scan scope: scanEverything is ON — both SCAN-scope cuts were bypassed for the gauge that just ran: (1) the always-loaded READ BUDGET (262144 B) is lifted, so no always-loaded entry is skipped for budget and its repeats and blank runs are named (an entry whose read FAILS still contributes nothing — that path is unchanged); (2) the 200-path cap on the Stop hook\'s cheap re-stat baseline is not applied. It widens only what is SEEN: keeps.json, the KEEPS-GATE, every other delete gate, localOnly and every consent gate are untouched — nothing is deleted, merged or mutated that would not have been. Still narrower than "everything": recall-tier entries are sized from stat bytes and never read, and a file the platform never surfaced as class-B is not here. Costs more than a normal gauge by design. Set scanEverything to false to restore the normal scan scope.');
   }
 
   if (opts.updateNudge !== false && updateDue(cfg, clampedRead, caliper)) {
@@ -470,18 +359,15 @@ async function handleSessionStart(input, opts = {}) {
 // consumeCrossing): the crossing is marked consumed the instant this function
 // surfaces it — never on a later "the user picked X" signal, since no CLI
 // exists for the agent to report that back. Every pending crossing SURFACES
-// (ask, force, or the externalize advisory) — there is no silent branch: a
-// silent FULL would be the forbidden third "dismiss and keep growing" path
-// (the saving-guarantee floor). Post-0m the FULL surfacing is the forced
-// run's own receipt numbers (oneLineResult) — the user always sees what
-// happened; the wizard-escalation ask remains the only question ever asked.
+// (the ask, the Full-tier-off line, or the externalize advisory) — there is no
+// silent branch at the wall.
 async function handleStop(input, opts = {}) {
   // opts.emit receives the block reason. Default writes CC's structured block object, byte-for-byte as before.
   const emit = opts.emit || ((reason) => process.stdout.write(JSON.stringify({ decision: 'block', reason })));
   // 707: the user-facing channel for a return nobody can answer (hooks-safety §4). Default writes the systemMessage object.
   const emitSystem = opts.emitSystem || ((message) => process.stdout.write(JSON.stringify({ systemMessage: message })));
   if (input && input.stop_hook_active) return; // avoid the block-decision retrigger loop
-  const [{ loadMergedConfig, projectRootFor }, { clampedRead, envelopeForConfig }, caliper, ask, classB] = await Promise.all([
+  const [{ loadMergedConfig, projectRootFor }, { clampedRead }, caliper, ask, classB] = await Promise.all([
     import(lib('config-load.mjs')),
     import(lib('config-schema.mjs')),
     import(lib('caliper.mjs')),
@@ -490,10 +376,6 @@ async function handleStop(input, opts = {}) {
   ]);
   const cfg = loadMergedConfig({ platform: opts.platform });
   // coalwashMode:off = the skill's whole power switch — and the ONLY stop
-  // (0m: force itself has no off switch; a legacy forceMode key in a config
-  // is read-tolerated and ignored, see config-schema.mjs RETIRED_KEYS).
-  // T-31A-CR1: Stop acts only under "auto". "manual" means /coalwash only, so no automatic-Quick directive reaches Stop: not a
-  // crossing armed earlier under "auto", and not a fresh one the re-gauge below would arm (SessionStart gauges only under "auto").
   if (clampedRead(cfg, 'coalwashMode') !== 'auto') return; // fully silent
   const managedPaths = clampedRead(cfg, 'managedPaths');
 
@@ -506,99 +388,61 @@ async function handleStop(input, opts = {}) {
 
   // 733 (T8): the stat-gated re-gauge runs whether or not a crossing is pending, so a pending crossing is delivered with the
   // store's fat as it is now. A fresh LEAN reading clears the crossing (recordCrossing), so a store that went lean gets no directive.
-  {
-    // WARP-HOLE (beta.13 item 3, MEMORY.md "WARP-HOLE + WARM COST"): a
-    // within-session spike (e.g. a MEMORY.md crystallize write) sits
-    // uncaught under the pure-cache read above until the NEXT SessionStart.
-    // CWK-082 findings-back F5 — this paragraph and the SessionStart one above
-    // used to read hooks-safety Phoenix #3 two OPPOSITE ways in one file: there
-    // as PostToolUse-only, here as binding this Stop path. Settled, and the
-    // reading is the conservative one rather than a licence: the LETTER of #3
-    // is PostToolUse (§6 row 3). Stop is not PostToolUse, so #3 does not bind
-    // it — this path holds the SAME <=5ms discipline BY CHOICE, because Stop
-    // fires every turn and is the same hot class §2 says to grade by what a
-    // hook ADDS. Never cite #3 as if it compelled this budget.
-    // MEASURED ad-hoc before shipping (not a flaky in-suite ms-assertion — the
-    // WARP-HOLE BEHAVIOR itself is pinned in conductor.test.mjs): an
-    // UNCONDITIONAL full re-gauge (discoverClassB+measureEntries) costs
-    // ~7-18ms on real repos, which is why it is not paid on EVERY Stop call.
-    // ⚠ THAT FIGURE IS RETIRED AS A LIVE CLAIM (CWK-082 F4): re-measured on
-    // the real call at this box, discoverClassB alone runs far slower than
-    // 7-18ms on a real store — the numbers and their n live in the findings-
-    // back record, never pinned here where they rot. The DESIGN is unchanged
-    // and the re-measurement only strengthens it: the full re-gauge is even
-    // more worth gating than the old figure suggested. The cheap half: an
-    // ALWAYS-ON stat-only gate (re-stat the paths already discovered at the
-    // last gauge — no directory walk, no content read; measured ~0.15-0.3ms on
-    // the SAME repos) decides whether the expensive full re-gauge is worth
-    // paying for THIS turn.
-    // The old text closed by calling the re-gauge "well under the <=100ms
-    // including-a-scan cap". That cap is RETIRED (board #24: a total wall-clock
-    // figure is an ENVIRONMENT property, not one the author controls — never
-    // restore one), so citing it as live was a second defect in the same
-    // paragraph. Removed rather than re-worded.
-    const cachedPaths = Array.isArray(lastVerdict.alwaysLoadedPaths) ? lastVerdict.alwaysLoadedPaths : null;
-    const cachedBytes = Number(lastVerdict.alwaysLoadedBytes);
-    if (cachedPaths && cachedPaths.length && Number.isFinite(cachedBytes)) {
-      const freshBytes = caliper.statOnlyFootprintBytes(cachedPaths);
-      const deltaTokens = caliper.tokensEstFromBytes(Math.abs(freshBytes - cachedBytes));
-      if (deltaTokens > caliper.REGAUGE_DELTA_TOKENS) {
-        const disc = classB.discoverClassB({ projectRoot, home, managedPaths, platform: opts.platform, cwd: process.cwd() });
-        const scanEverything = clampedRead(cfg, 'scanEverything') === true; // CWK-057, same clamped cascade
-        const m = caliper.measureEntries(disc.entries, { readBudgetBytes: caliper.readBudgetFor(scanEverything, READ_BUDGET_BYTES), withGzip: false });
-        // task #4: same measured-not-stamped gauge as SessionStart — fat and
-        // muscle come from THIS measure's certain-fat scan; the 0j
-        // provisional-floor door this block used to share is retired with
-        // the floor-driven band. The reorg envelope resolves via
-        // config-schema's envelope resolver (see the SessionStart site's
-        // comment for why it does NOT live in the RE-TIER module).
-        const gv = caliper.gaugeVerdict({ measure: m, wasOver: !!lastVerdict.overCeiling, wasEconLatched: !!lastVerdict.econLatched, stamps: proj.stamps, envelope: envelopeForConfig(cfg), capacity: caliper.discoverCapacity({ home, platform: opts.platform }) }); // CWK-081: the gated re-gauge is the OTHER full-measure site, so the adapter rides it too
-        const alwaysLoadedPaths = disc.entries.filter((e) => e.alwaysLoaded).map((e) => e.path);
-        const externalizable = caliper.externalizableResidue(disc.entries); // CWK-082 L2, same as the SessionStart gauge
-        caliper.recordVerdict(home, projectRoot, {
-          band: gv.verdict.band, reason: gv.verdict.reason, economical: gv.economical, fatTokens: gv.fatTokens,
-          overCeiling: gv.verdict.over, econLatched: gv.verdict.econLatched,
-          perDay: gv.perDay, breakEvenDays: gv.breakEvenDays,
-          muscleTokens: gv.muscleTokens, demotableTokens: gv.demotableTokens,
-          reorgPerDay: gv.reorgPerDay, reorgBreakEvenDays: gv.reorgBreakEvenDays,
-          hardCeilingTokens: gv.verdict.hardCeilingTokens, capacitySource: gv.capacitySource, alwaysLoadedPaths, alwaysLoadedBytes: m.alwaysLoaded.bytes, externalizable,
-          storeTotalBytes: m.totalBytes, // same base as SessionStart (P5/P8)
-        }, now, { scanEverything }); // CWK-057, same clamped flag as the gauge above
-        caliper.recordCrossing(home, projectRoot, gv.verdict.band, lastVerdict.band || 'LEAN', now, { quickTried: !!proj.quickTried, fatTokens: gv.fatTokens, session: input && input.session_id });
-        proj = caliper.loadState(projectRoot, home); // re-read what we just (maybe) armed
-        lastVerdict = (proj.lastVerdict && typeof proj.lastVerdict === 'object') ? proj.lastVerdict : {};
-        crossing = caliper.sanitizeCrossing(proj.lastCrossing);
-      }
-    }
-  }
-  // 711 (F708-1): THE ONE RETURN CHECK, read-only, before any delivery that could run a pass. A washed file back at its
-  // pre-wash bytes is a return, whichever branch armed the crossing and whenever the bytes came back. A return with no
-  // crossing pending arms one here, so it reaches the same delivery below. Growth leaves postWash standing.
-  let returned = false;
-  // 719 row 9: no `returnAsk` gate here. An asked-but-unanswered return is paced by the session stamp at the delivery, never closed.
-  if (proj.postWash && caliper.returnMatches(proj)) {
-    if (!crossing) {
-      caliper.armReturn(home, projectRoot, now, input && input.session_id);
-      proj = caliper.loadState(projectRoot, home);
+  // WARP-HOLE (beta.13 item 3, MEMORY.md "WARP-HOLE + WARM COST"): a
+  // within-session spike (e.g. a MEMORY.md crystallize write) sits
+  // uncaught under the pure-cache read above until the NEXT SessionStart.
+  // CWK-082 findings-back F5 — this paragraph and the SessionStart one above
+  // used to read hooks-safety Phoenix #3 two OPPOSITE ways in one file: there
+  // as PostToolUse-only, here as binding this Stop path. Settled, and the
+  // reading is the conservative one rather than a licence: the LETTER of #3
+  // is PostToolUse (§6 row 3). Stop is not PostToolUse, so #3 does not bind
+  // it — this path holds the SAME <=5ms discipline BY CHOICE, because Stop
+  // fires every turn and is the same hot class §2 says to grade by what a
+  // hook ADDS. Never cite #3 as if it compelled this budget.
+  // MEASURED ad-hoc before shipping (not a flaky in-suite ms-assertion — the
+  // WARP-HOLE BEHAVIOR itself is pinned in conductor.test.mjs): an
+  // UNCONDITIONAL full re-gauge (discoverClassB+measureEntries) costs
+  // ~7-18ms on real repos, which is why it is not paid on EVERY Stop call.
+  // ⚠ THAT FIGURE IS RETIRED AS A LIVE CLAIM (CWK-082 F4): re-measured on
+  // the real call at this box, discoverClassB alone runs far slower than
+  // 7-18ms on a real store — the numbers and their n live in the findings-
+  // back record, never pinned here where they rot. The DESIGN is unchanged
+  // and the re-measurement only strengthens it: the full re-gauge is even
+  // more worth gating than the old figure suggested. The cheap half: an
+  // ALWAYS-ON stat-only gate (re-stat the paths already discovered at the
+  // last gauge — no directory walk, no content read; measured ~0.15-0.3ms on
+  // the SAME repos) decides whether the expensive full re-gauge is worth
+  // paying for THIS turn.
+  // The old text closed by calling the re-gauge "well under the <=100ms
+  // including-a-scan cap". That cap is RETIRED (board #24: a total wall-clock
+  // figure is an ENVIRONMENT property, not one the author controls — never
+  // restore one), so citing it as live was a second defect in the same
+  // paragraph. Removed rather than re-worded.
+  const cachedPaths = Array.isArray(lastVerdict.alwaysLoadedPaths) ? lastVerdict.alwaysLoadedPaths : null;
+  const cachedBytes = Number(lastVerdict.alwaysLoadedBytes);
+  if (cachedPaths && cachedPaths.length && Number.isFinite(cachedBytes)) {
+    const freshBytes = caliper.statOnlyFootprintBytes(cachedPaths);
+    const deltaTokens = caliper.tokensEstFromBytes(Math.abs(freshBytes - cachedBytes));
+    if (deltaTokens > caliper.REGAUGE_DELTA_TOKENS) {
+      const disc = classB.discoverClassB({ projectRoot, home, managedPaths, platform: opts.platform, cwd: process.cwd() });
+      const scanEverything = clampedRead(cfg, 'scanEverything') === true; // CWK-057, same clamped cascade
+      const m = caliper.measureEntries(disc.entries, { readBudgetBytes: caliper.readBudgetFor(scanEverything, READ_BUDGET_BYTES), withGzip: false });
+      const gv = caliper.gaugeVerdict({ measure: m, capacity: caliper.discoverCapacity({ home, platform: opts.platform }) }); // CWK-081: the other full-measure site
+      const alwaysLoadedPaths = disc.entries.filter((e) => e.alwaysLoaded).map((e) => e.path);
+      const externalizable = caliper.externalizableResidue(disc.entries); // CWK-082 L2, same as the SessionStart gauge
+      caliper.recordVerdict(home, projectRoot, {
+        band: gv.verdict.band, reason: gv.verdict.reason,
+        hardCeilingTokens: gv.verdict.hardCeilingTokens, capacitySource: gv.capacitySource, cap: gv.verdict.cap, alwaysLoadedPaths, alwaysLoadedBytes: m.alwaysLoaded.bytes, externalizable,
+        storeTotalBytes: m.totalBytes, // same base as SessionStart (P5/P8)
+      }, now, { scanEverything }); // CWK-057, same clamped flag as the gauge above
+      caliper.recordCrossing(home, projectRoot, gv.verdict.band, lastVerdict.band || 'LEAN', now, { session: input && input.session_id });
+      proj = caliper.loadState(projectRoot, home); // re-read what we just (maybe) armed
+      lastVerdict = (proj.lastVerdict && typeof proj.lastVerdict === 'object') ? proj.lastVerdict : {};
       crossing = caliper.sanitizeCrossing(proj.lastCrossing);
     }
-    returned = !!crossing;
   }
   if (!crossing) return; // still nothing pending -> silent (Phoenix #13)
 
-  const fatTokens = Number.isFinite(lastVerdict.fatTokens) ? Math.round(lastVerdict.fatTokens) : 0;
-  const breakEven = {
-    perDay: Number.isFinite(lastVerdict.perDay) ? lastVerdict.perDay : 0,
-    breakEvenDays: Number.isFinite(lastVerdict.breakEvenDays) ? lastVerdict.breakEvenDays : null,
-  };
-  // task #4 condition 2b — the reorg proof's own numbers, cached by the gauge
-  // beside the fat proof's (absent on a pre-task-#4 cache -> zeros, which the
-  // ask template renders as "no reorg case", never undefined artifacts).
-  const reorg = {
-    demotableTokens: Number.isFinite(lastVerdict.demotableTokens) ? Math.round(lastVerdict.demotableTokens) : 0,
-    perDay: Number.isFinite(lastVerdict.reorgPerDay) ? lastVerdict.reorgPerDay : 0,
-    breakEvenDays: Number.isFinite(lastVerdict.reorgBreakEvenDays) ? lastVerdict.reorgBreakEvenDays : null,
-  };
   // 0o: the session's accumulated sub-spawn parcel bill — rides the FULL
   // directive numbers as ONE clause (absent at zero; the meter itself never
   // speaks, this is one of the pre-existing voices).
@@ -607,8 +451,8 @@ async function handleStop(input, opts = {}) {
   // that reads memory content, which localOnly forbids, so neither route below that would offer it asks: the user gets one decided
   // line on the systemMessage channel (information, nothing for the model to act on) and the crossing is consumed, said once.
   const localOnly = clampedRead(cfg, 'localOnly') === true;
-  const sayLocalOnly = (cause) => {
-    let note = ask.localOnlyDecided({ fatTokens, cause });
+  const sayLocalOnly = () => {
+    let note = ask.localOnlyDecided(lastVerdict.cap);
     const language = clampedRead(cfg, 'language');
     if (language !== 'auto') note += `\n[CoalWash] (language=${language} — deliver user-facing prose in that language; keep technical terms, commands, paths, numbers, and units verbatim)`;
     caliper.consumeCrossing(home, projectRoot, now);
@@ -616,7 +460,7 @@ async function handleStop(input, opts = {}) {
   };
 
   let reason;
-  if (crossing.band === 'FULL' && lastVerdict.reason === 'externalize') {
+  // The one band left is the capacity line; a crossing an older version armed for anything else was dropped with its state.
     // CWK-081 (1) — ELIGIBILITY, checked before the advisory can speak. The
     // capacity branch used to assert "muscle, not bloat" off a MECHANICAL
     // lower-bound reading and steer the user into relocating content that
@@ -641,85 +485,10 @@ async function handleStop(input, opts = {}) {
       caliper.consumeCrossing(home, projectRoot, now);
       return;
     }
-    if (!fullCleaned && localOnly) { sayLocalOnly('capacity-unmeasured'); return; }
+    if (!fullCleaned && localOnly) { sayLocalOnly(); return; }
     reason = fullCleaned
-      ? ask.externalizeAdvisory({ hardCeilingTokens: lastVerdict.hardCeilingTokens, capacitySource: lastVerdict.capacitySource, residue: lastVerdict.externalizable, judgedFiles: proj.fullCleanFiles })
-      : ask.wizardEscalation({
-        cause: 'capacity-unmeasured',
-        fatTokens, breakEven, reorg, spawns,
-        hardCeilingTokens: lastVerdict.hardCeilingTokens,
-        capacitySource: lastVerdict.capacitySource,
-      });
-    // Neither outcome is a force and neither touches muscle: the ELIGIBLE side
-    // is pure information (a wash cannot shrink muscle — the growable-full
-    // invariant's forbidden "wash harder on muscle" move), the INELIGIBLE side
-    // is a two-button consent. reason==='externalize' is still checked FIRST,
-    // so this branch remains the only route either can take.
-  } else if (returned) {
-    // 707 (BB-469, LANE FIX): a store found back at the content it had before the last wash is ASKED about, never
-    // washed by itself, on EVERY band: the OBESE auto-Quick, the FULL force and the wizard ask below all run a pass
-    // the return must not reach. This hook decides presence from the platform's attended flag and emits the decided
-    // instruction. Unattended: one systemMessage saying nothing was washed, once per session; the crossing stays armed.
-    if (process.env.CLAUDE_CODE_SESSION_ATTENDED === '1') {
-      // 719 row 9: an unanswered ask is asked again at the next SESSION's look, never at every Stop inside this one. Only the
-      // user's answer closes the episode: return-leave, or a wash.
-      const session = input && input.session_id;
-      // 725 (F712-1): the crossing is consumed even when this look stays silent. An unconsumed crossing blocks the OBESE/FULL
-      // re-loop arms (they arm only on a consumed one), so growth in the same session could never re-ask.
-      if (caliper.returnAskedThisSession(projectRoot, home, session)) { caliper.consumeCrossing(home, projectRoot, now); return; }
-      caliper.markReturnAsked(home, projectRoot, session);
-      reason = ask.returnAsk({ fatTokens, breakEven });
-    } else {
-      // 709 (ruling 2): unattended, nothing is washed and the ask stays ARMED for the next attended look, growth or not. The crossing is
-      // not consumed and returnAsk is not set. The line is said once per session, keyed by session_id in project state.
-      if (caliper.returnSaidThisSession(home, projectRoot, input && input.session_id)) return;
-      caliper.markReturnSaid(home, projectRoot, input && input.session_id);
-      let note = ask.returnUnattended({ fatTokens });
-      const language = clampedRead(cfg, 'language');
-      if (language !== 'auto') note += `\n[CoalWash] (language=${language} — deliver user-facing prose in that language; keep technical terms, commands, paths, numbers, and units verbatim)`;
-      emitSystem(note);
-      return;
-    }
-  } else if (crossing.band === 'FULL' && crossing.escalation) {
-    // case (c) — 0f "AUTHORITATIVE 3-FLOW": a force-run already tried Quick
-    // this episode and the store is STILL over FULL — only the wizard's
-    // semantic tier can help now; this IS a real ask. The other ask site is the
-    // return branch above (0d: a plain OBESE crossing is auto-Quick-silent and never asks).
-    // Checked BEFORE the force branch below so an armed escalation crossing
-    // can never be re-swallowed into another silent force-Quick loop.
-    if (localOnly) { sayLocalOnly(); return; }
-    reason = ask.wizardEscalation({ fatTokens, breakEven, reorg, spawns });
-  } else if (crossing.band === 'FULL') {
-    // case (b) — 0m "FORCE = THE FREE TIER, NO PROOF NEEDED" + "FORCE IS A
-    // DICTATOR, NO OFF SWITCH": every FULL crossing (economic AND
-    // absolute-cap; externalize already routed above) force-runs the FREE
-    // mechanical Quick pass UNCONDITIONALLY — the same standing consent as
-    // OBESE's auto-Quick (the misapplied economic-dominance proof gate is
-    // gone: that proof governs the PAID wizard, not a ~0-cost undo-backed
-    // code sweep; the old fresh-`economical` requirement made the heavier
-    // band do LESS than OBESE on a day-one over-wall store, the live bug).
-    // No forceMode knob exists any more (the Windows critical-space-
-    // maintenance model — safety lives in UNDO: snapshot + rollback + bins;
-    // the receipt numbers are the surfacing, so no-silent-branch holds).
-    // Force always runs Quick -> markQuickTried arms 0f's wizard-escalation
-    // leg above for the next still-over gauge.
-    const footprintTokens = Number.isFinite(Number(lastVerdict.alwaysLoadedBytes))
-      ? caliper.tokensEstFromBytes(Number(lastVerdict.alwaysLoadedBytes)) : null;
-    reason = ask.forceAuto({
-      fatTokens, breakEven, reason: lastVerdict.reason,
-      footprintTokens, hardCeilingTokens: lastVerdict.hardCeilingTokens,
-      spawns,
-    });
-    caliper.markQuickTried(home, projectRoot, now);
-  } else {
-    // case (d) — OBESE (the only other band sanitizeCrossing admits) — 0d
-    // "OBESE AUTO-QUICK, NO ASK" + F3: UNCONDITIONAL standing-consent
-    // auto-Quick (the schema admits only 'quick' for obese; a legacy 'full'
-    // clamps to 'quick' at read). No ask, run the free mechanical pass now.
-    reason = ask.obeseAutoQuick({ fatTokens, breakEven });
-    caliper.markQuickTried(home, projectRoot, now);
-  }
-
+      ? ask.externalizeAdvisory({ cap: lastVerdict.cap, hardCeilingTokens: lastVerdict.hardCeilingTokens, capacitySource: lastVerdict.capacitySource, residue: lastVerdict.externalizable, judgedFiles: proj.fullCleanFiles })
+      : ask.wizardEscalation({ spawns, cap: lastVerdict.cap, hardCeilingTokens: lastVerdict.hardCeilingTokens, capacitySource: lastVerdict.capacitySource });
   // LANGUAGE (series standard system #2) — the Stop channel was the ONE
   // delivery surface that never carried the locked-language clause the
   // SessionStart and seatbelt channels both emit; every directive above ends in
@@ -750,10 +519,10 @@ const SPAWN_TOOLS = new Set(['Agent', 'Task', 'Workflow']);
 // NOISE RULE (0o, pinned, absolute): this branch emits NOTHING on any path —
 // write-only bookkeeping (Phoenix #13); N spawns = N silent increments = one
 // louder NUMBER at the surfaces that already speak (/coalwash:stats · the
-// FULL force/wizard directive numbers). Cost source = the CACHED verdict's
+// FULL ask numbers). Cost source = the CACHED verdict's
 // alwaysLoadedBytes only (recordSubSpawn reads it — one small state
 // read+write, no discovery, no re-gauge, no content I/O: the Phoenix #3
-// match-path budget is the markQuickTried cost class, structurally proven
+// match-path budget is the consumeCrossing cost class, structurally proven
 // in the hermetic tests the way the warp-gate structural test is — never a
 // wall-clock CI assertion). Note: PostToolUse fires for a SUB's own tool
 // calls too, so a sub spawning a sub-sub is counted by this same meter.

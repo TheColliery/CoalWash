@@ -177,7 +177,7 @@ function stopAt(labelRe, write) {
 function runCell(s, actions, onFence) {
   applyLib.__testHooks.onFence = onFence;
   try {
-    return applyLib.applyPlan({ projectRoot: s.proj, roots: [s.store], actions, sessionId: 'carried-table' }, { projectRoot: s.proj, home: s.home });
+    return applyLib.applyPlan({ origin: 'wizard-cut', projectRoot: s.proj, roots: [s.store], actions, sessionId: 'carried-table' }, { projectRoot: s.proj, home: s.home });
   } finally {
     applyLib.__testHooks.onFence = null;
   }
@@ -301,19 +301,19 @@ test('the kept journal carries the lines only its snapshot holds (snapshotOnly),
 
 test('a new run refused by the kept journal says which lines to copy out of the snapshot, with their path and line', (t) => {
   const { s } = keptMoveCell(t);
-  const r2 = applyLib.applyPlan({ projectRoot: s.proj, roots: [s.store], actions: [{ type: 'create', path: s.f('z.md'), content: 'z\n' }], sessionId: 'carried-table-2' }, { projectRoot: s.proj, home: s.home });
+  const r2 = applyLib.applyPlan({ origin: 'wizard-cut', projectRoot: s.proj, roots: [s.store], actions: [{ type: 'create', path: s.f('z.md'), content: 'z\n' }], sessionId: 'carried-table-2' }, { projectRoot: s.proj, home: s.home });
   assert.strictEqual(r2.refusedDanglingJournal, true);
   assert.ok(r2.error.includes(STEP), r2.error);
   assert.ok(r2.error.includes('line 2'), r2.error);
 });
 
-test('a replay refused over a changed target says which lines to copy out, and gauge --json carries the same sentence', (t) => {
+test('a replay refused over a changed target says which lines to copy out, and recover --json carries the same sentence', (t) => {
   const { s } = keptMoveCell(t);
   fs.appendFileSync(s.f('a.md'), 'EDITED AFTER THE KEEP\n');
   const rec = applyLib.recoverDangling(s.proj, { home: s.home });
   assert.ok(rec.error && rec.error.includes(STEP), rec.error);
-  const g = cliLib.gauge({ cwd: s.proj, home: s.home });
-  assert.ok(JSON.stringify(g).includes(STEP), 'gauge --json reports the same step');
+  const g = cliLib.recover({ cwd: s.proj, home: s.home });
+  assert.ok(JSON.stringify(g).includes(STEP), 'recover --json reports the same step');
 });
 
 test('the note builder prints nothing for no lines and ignores a malformed entry from an untrusted journal', () => {
@@ -602,7 +602,7 @@ const CHILD_SOURCE = [
   '    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10000); // never run on past the kill',
   '  }',
   '};',
-  "applyLib.applyPlan({ projectRoot: cfg.proj, roots: [cfg.store], actions: cfg.actions, sessionId: 'carried-table-child' }, { projectRoot: cfg.proj, home: cfg.home });",
+  "applyLib.applyPlan({ origin: 'wizard-cut', projectRoot: cfg.proj, roots: [cfg.store], actions: cfg.actions, sessionId: 'carried-table-child' }, { projectRoot: cfg.proj, home: cfg.home });",
   "process.stdout.write('CHILD-SURVIVED');",
 ].join('\n');
 
@@ -797,7 +797,7 @@ function assertRefusedWhole(s, c) {
   assert.deepStrictEqual(readStore(s), before, 'no file was restored, removed or swept');
   assert.strictEqual(fs.existsSync(JOURNAL(s)), true, 'the journal is left as it is');
   assert.ok(walkFiles(path.join(s.proj, '.claude', 'coalwash')).some((p) => /snap-/.test(p)), 'its snapshot is left as it is');
-  const r2 = applyLib.applyPlan({ projectRoot: s.proj, roots: [s.store], actions: [{ type: 'create', path: s.f('z.md'), content: 'z\n' }], sessionId: 'carried-table-2' }, { projectRoot: s.proj, home: s.home });
+  const r2 = applyLib.applyPlan({ origin: 'wizard-cut', projectRoot: s.proj, roots: [s.store], actions: [{ type: 'create', path: s.f('z.md'), content: 'z\n' }], sessionId: 'carried-table-2' }, { projectRoot: s.proj, home: s.home });
   assert.strictEqual(r2.refusedDanglingJournal, true, 'a new run is refused while the journal stands');
   assert.strictEqual(fs.existsSync(s.f('z.md')), false, 'the refused run wrote nothing');
   void c;
@@ -879,7 +879,7 @@ test('carried exit-path C9 (F-1252-1): more than 2,000 carried copies, a process
   const rec = replayAfterDeath(s);
   assert.strictEqual(rec.recovered, 'none', 'the saved giver refuses the replay');
   assertLineOrGiverCopyOut(String(rec.error), s, pre, 'C9 replay', { removeStep: true });
-  const run = applyLib.applyPlan({ projectRoot: s.proj, roots: [s.store], actions: [{ type: 'create', path: s.f('z.md'), content: 'z\n' }], sessionId: 'c9-preflight' }, { projectRoot: s.proj, home: s.home });
+  const run = applyLib.applyPlan({ origin: 'wizard-cut', projectRoot: s.proj, roots: [s.store], actions: [{ type: 'create', path: s.f('z.md'), content: 'z\n' }], sessionId: 'c9-preflight' }, { projectRoot: s.proj, home: s.home });
   assert.strictEqual(run.refusedDanglingJournal, true, 'the new run is refused while the journal stands');
   assertLineOrGiverCopyOut(String(run.error), s, pre, 'C9 preflight', { removeStep: false });
 });
@@ -911,7 +911,7 @@ test('carried exit-path C10 (F-1252-2): a line another step target already held,
   assert.strictEqual(rec.recovered, 'none', 'the saved giver refuses the replay');
   const named = (e) => surfaceNames(e, { needle: 'COMMON-LINE-L', pre });
   assert.ok(named(String(rec.error)), `the replay does not name a.md's copy of the common line: ${String(rec.error)}`);
-  const run = applyLib.applyPlan({ projectRoot: s.proj, roots: [s.store], actions: [{ type: 'create', path: s.f('z.md'), content: 'z\n' }], sessionId: 'c10-preflight' }, { projectRoot: s.proj, home: s.home });
+  const run = applyLib.applyPlan({ origin: 'wizard-cut', projectRoot: s.proj, roots: [s.store], actions: [{ type: 'create', path: s.f('z.md'), content: 'z\n' }], sessionId: 'c10-preflight' }, { projectRoot: s.proj, home: s.home });
   assert.strictEqual(run.refusedDanglingJournal, true, 'the new run is refused while the journal stands');
   assert.ok(named(String(run.error)), `the preflight does not name a.md's copy of the common line: ${String(run.error)}`);
 });
@@ -957,7 +957,7 @@ test('carried exit-path C12 (F-1254-1): a giver that lost nothing (c, never writ
   const rec = replayAfterDeath(s);
   assert.strictEqual(rec.recovered, 'none', 'the saved giver refuses the replay');
   check(String(rec.error), 'C12 replay');
-  const run = applyLib.applyPlan({ projectRoot: s.proj, roots: [s.store], actions: [{ type: 'create', path: s.f('z.md'), content: 'z\n' }], sessionId: 'c12-preflight' }, { projectRoot: s.proj, home: s.home });
+  const run = applyLib.applyPlan({ origin: 'wizard-cut', projectRoot: s.proj, roots: [s.store], actions: [{ type: 'create', path: s.f('z.md'), content: 'z\n' }], sessionId: 'c12-preflight' }, { projectRoot: s.proj, home: s.home });
   assert.strictEqual(run.refusedDanglingJournal, true, 'the new run is refused while the journal stands');
   check(String(run.error), 'C12 preflight');
 });

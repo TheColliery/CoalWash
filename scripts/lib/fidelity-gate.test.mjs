@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
-import { checkFidelity, gateFiles, inventory, inventoryDropKeys, frontmatterKeys, readFrontmatter, frontmatterBlockParse, __testHooks, FILE_REF_RUN_CAP } from './fidelity-gate.mjs';
+import { lineDrops, checkFidelity, gateFiles, inventory, inventoryDropKeys, frontmatterKeys, readFrontmatter, frontmatterBlockParse, __testHooks, FILE_REF_RUN_CAP } from './fidelity-gate.mjs';
 
 // Thai fixtures from char codes only — never raw composables/invisibles in source.
 const SARA_AM = String.fromCharCode(0x0e33); // the CORRECT single char
@@ -1456,4 +1456,9 @@ test('fire 619 counted: a drop visits a bounded number of candidates, the same a
   assert.ok(cb.visits > 0, 'the bucket walk is wired: the counter moved');
   assert.ok(cb.visits <= 3, `visits ${cb.visits}: only the three buckets around 2.5 are examined`);
   assert.strictEqual(cb.visits, cs.visits, 'the survivors that are far away never cost a visit');
+});
+
+test('a byte order mark does not make line 1 a line of its own', () => {
+  const lost = lineDrops([String.fromCharCode(0xfeff) + 'the same line\nb\nthe same line\n'], ['b\nthe same line\n']).repeated;
+  assert.deepStrictEqual(lost.map((d) => [d.key, d.lost]), [['the same line', 1]]);
 });

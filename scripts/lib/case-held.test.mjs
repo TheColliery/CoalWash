@@ -13,7 +13,9 @@ import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { containedIn, ccProjectSlug } from './class-b.mjs';
 import { volumeCaseFolds } from './config-load.mjs';
-import { applyPlan } from './apply.mjs';
+import { applyPlan as rawApplyPlan } from './apply.mjs';
+// Every plan of these tests is one of the paid pass (a plan with no origin is the free pass, which writes nothing).
+const applyPlan = (plan, opts) => rawApplyPlan(plan && typeof plan === 'object' && plan.origin === undefined ? { ...plan, origin: 'wizard-cut' } : plan, opts);
 import { runRetier } from './retier.mjs';
 import { runEstate } from './estate-archive.mjs';
 

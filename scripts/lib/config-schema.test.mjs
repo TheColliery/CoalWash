@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
-import { CONFIG_SCHEMA, RETIRED_KEYS, validateValue, validateConfig, clampedRead, resolveRetierCfg, envelopeFor, envelopeForConfig } from './config-schema.mjs';
+import { CONFIG_SCHEMA, RETIRED_KEYS, validateValue, validateConfig, clampedRead, resolveRetierCfg, envelopeFor } from './config-schema.mjs';
 
 test('every schema key carries a valid default (the clamp target)', () => {
   for (const spec of CONFIG_SCHEMA) {
@@ -179,7 +179,7 @@ test('0m: forceMode is RETIRED — not in the schema (force has no off switch), 
 
 // CWK-120 row 11 (CodeRabbit, adjudicated): the bot said the CLI should read `retier` through the clamped cascade. It is right
 // that an in-range DECIMAL slipped through (`resolveRetierCfg` only checked `Number.isFinite`, the schema says `int`), and wrong
-// about the place: the conductor (envelopeForConfig), the CLI gauge and runRetier all read the RAW config through this ONE
+// about the place: runRetier reads the RAW config through this ONE
 // resolver, so a patch at cli.mjs alone would make the CLI disagree with the hook. The fix is at the resolver. A DIFFERENTIAL
 // against the schema's own clamp keeps the two implementations honest, non-circularly: same sweep, both sides, must agree.
 test('CWK-120 row 11: resolveRetierCfg agrees with clampedRead(cfg, "retier") on every value, decimals included', () => {
@@ -196,7 +196,7 @@ test('CWK-120 row 11: resolveRetierCfg agrees with clampedRead(cfg, "retier") on
 test('CWK-120 row 11: an in-range decimal falls back to the default, so the hook and the CLI build the SAME envelope', () => {
   assert.strictEqual(resolveRetierCfg({ targetTokens: 4125.5 }).targetTokens, 4125);
   assert.deepStrictEqual(envelopeFor({ targetTokens: 4125.5 }), envelopeFor({}), 'a decimal is not a value the schema accepts, so it is the default');
-  assert.deepStrictEqual(envelopeForConfig({ retier: { targetTokens: 4125.5 } }), envelopeFor(undefined));
+  assert.deepStrictEqual(envelopeFor({ targetTokens: 4125.5 }), envelopeFor(undefined));
   assert.strictEqual(resolveRetierCfg({ targetTokens: 5000 }).targetTokens, 5000, 'a real integer in range is still honoured');
 });
 

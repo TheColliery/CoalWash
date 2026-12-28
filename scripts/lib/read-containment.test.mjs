@@ -21,7 +21,9 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { MAX_DOC_BYTES, repoReadOutcome } from './config-load.mjs';
 import { anchorDiff } from './anchor-diff.mjs';
-import { recoverDangling, sweepSnapshots, verifySnapshot, applyPlan } from './apply.mjs';
+import { recoverDangling, sweepSnapshots, verifySnapshot, applyPlan as rawApplyPlan } from './apply.mjs';
+// Every plan of these tests is one of the paid pass (a plan with no origin is the free pass, which writes nothing).
+const applyPlan = (plan, opts) => rawApplyPlan(plan && typeof plan === 'object' && plan.origin === undefined ? { ...plan, origin: 'wizard-cut' } : plan, opts);
 import { loadKeeps, recordKeep, loadGlobalKeeps, globalKeepsPath } from './keeps.mjs';
 import { restoreFromBin, binItemOutcome, listBin, readDeathLog, FAT_BIN_NAME } from './tailings.mjs';
 import { restore } from './cli.mjs';

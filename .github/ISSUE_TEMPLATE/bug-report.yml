@@ -8,9 +8,9 @@ body:
     attributes:
       label: Component
       options:
-        - session-start gauge / band nudges / Stop-hook run/later ask + force (hooks/coalwash-conductor.js)
+        - session-start gauge / band nudges / Stop-hook ask (hooks/coalwash-conductor.js)
         - class-B discovery (scripts/lib/class-b.mjs)
-        - caliper / bands / break-even / state (scripts/lib/caliper.mjs)
+        - caliper / bands / state (scripts/lib/caliper.mjs)
         - fidelity gate (scripts/lib/fidelity-gate.mjs)
         - apply transaction / lock / rollback / pin (scripts/lib/apply.mjs)
         - receipt (scripts/lib/receipt.mjs)
@@ -26,7 +26,7 @@ body:
     id: version
     attributes:
       label: CoalWash version + platform
-      placeholder: "v1.23.8 · Claude Code on Windows 11"  # version-pin: tracks .claude-plugin/plugin.json — bump on release
+      placeholder: "v2.0.0 · Claude Code on Windows 11"  # version-pin: tracks .claude-plugin/plugin.json — bump on release
     validations:
       required: true
   - type: textarea

@@ -40,10 +40,10 @@
 // Never blocks, never restores; a clean lineage or a file CoalWash has never
 // snapshotted both print a neutral "nothing to report" line, never an error.
 //
-// gauge = one call: recoverDangling (heals a dangling prior txn — its no-op
-// path touches nothing) + discoverClassB + measureEntries + bandVerdict +
-// breakEven. Output: the terse one-line gauge (default) or the full JSON
-// (--json).
+// gauge = one look: discoverClassB + measureEntries + bandVerdict, and whether an earlier paid run was cut off. It changes no
+// file. Output: the terse one-line gauge (default) or the full JSON (--json).
+//
+// recover = the undo of a cut-off paid run, from its journal and snapshot (apply.mjs recoverDangling, which holds every refusal).
 //
 // restore --from <file> --to-temp (the form the docs give): the item goes to a new file in a new folder under the temp folder,
 // and stdout is that file's real path, one line. A reader that pipes uses restore <id> or restore --from <file>, which print the
@@ -71,13 +71,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { recoverDangling, writeDurable } from './apply.mjs';
+import { recoverDangling, cutOffRun, writeDurable } from './apply.mjs';
 import { discoverClassB, ccProjectSlug } from './class-b.mjs';
 import {
   measureEntries, readBudgetFor, gaugeVerdict,
-  loadState, armDigGauge, discoverCapacity, setStateNamespace, acknowledgeRestore, answerReturnLeave,
+  armDigGauge, discoverCapacity, setStateNamespace,
 } from './caliper.mjs';
-import { envelopeFor } from './retier.mjs';
 import { openPlainFile } from './repo-fs.mjs';
 import { digGauge, digGaugeLine } from './dig-gauge.mjs';
 import { digGaugeOffer } from './ask.mjs';
@@ -121,149 +120,62 @@ export function measureOnly({ cwd = process.cwd(), home = os.homedir(), platform
   // CWK-057: read through the SAME clamped cascade as every other key -- never a
   // second read path (hooks-safety §9's SCOPE test).
   const readBudgetBytes = readBudgetFor(clampedRead(cfg, 'scanEverything'));
-  const m = measureEntries(disc.entries, { withGzip: true, readBudgetBytes });
-  const proj = withStateNamespace(platform, () => loadState(projectRoot, home));
-  // Read-only hysteresis + latch state — the gauge CONSUMES these and never
-  // stamps or records them (the conductor's SessionStart/Stop are the stamping
-  // site). That is a claim about THIS composition only: the recovery preflight
-  // above can still write, see the header. Without them, a probe
-  // run between two SessionStarts would show the ceiling flapping LEAN in
-  // the dead zone (or a latched economic FULL flapping back to OBESE, 0g Q2)
-  // instead of reporting the SAME armed state the conductor is tracking.
-  const wasOver = !!(proj.lastVerdict && proj.lastVerdict.overCeiling);
-  const wasEconLatched = !!(proj.lastVerdict && proj.lastVerdict.econLatched);
-  // task #4: fat and muscle are MEASURED by this very gauge (the certain-fat
-  // scan inside measureEntries) — no stored floor is read, no fullPercent/
-  // fatMultiple wall is computed (both retired). The reorg envelope resolves
-  // from the same merged config, via retier's own resolver — same composition
-  // as the conductor's two gauge sites.
+  const m = measureEntries(disc.entries, { withGzip: true, readBudgetBytes, maxFileKb: clampedRead(cfg, 'fileMaxSizeKb') });
   // CWK-081: the capacity ADAPTER — same composition as the conductor's two
   // gauge sites, so the CLI gauge and the hook can never disagree about the
   // ceiling they judged against (the "a second call site re-derived it by hand"
   // bug this file's own header names).
   const capacity = discoverCapacity({ home, platform });
-  const gv = gaugeVerdict({
-    measure: m,
-    wasOver,
-    wasEconLatched,
-    stamps: proj.stamps,
-    envelope: envelopeFor(cfg.retier),
-    capacity,
-  });
+  const gv = gaugeVerdict({ measure: m, capacity });
   const verdict = gv.verdict;
-  const econ = {
-    fatTokens: gv.fatTokens, perDay: gv.perDay, breakEvenDays: gv.breakEvenDays,
-    demotableTokens: gv.demotableTokens, reorgPerDay: gv.reorgPerDay, reorgBreakEvenDays: gv.reorgBreakEvenDays,
-    economical: gv.economical, muscleTokens: gv.muscleTokens, mechFatTokens: gv.mechFatTokens,
-  };
   // The INHERITED-ANCESTOR tier, measured the same way and reported SEPARATELY —
   // never added into `measure`, which is what the verdict acts on. The series law
   // calls this "context-cost-not-room-fat": it is real per-session cost the reader
   // should see, and it is not this room's to wash or externalize. Same
   // measureEntries, so the number is comparable to the room's own.
   const inherited = measureEntries(disc.inherited, { withGzip: false, readBudgetBytes });
-  return { projectRoot, platform: disc.platform, flags: disc.flags, measure: m, inherited, verdict, breakEven: econ, roleMemories: disc.roleMemories, capacity: { capacityTokens: gv.capacityTokens, source: gv.capacitySource, discovered: !!capacity.discovered } };
+  return { projectRoot, platform: disc.platform, flags: disc.flags, measure: m, inherited, verdict, roleMemories: disc.roleMemories, capacity: { capacityTokens: gv.capacityTokens, source: gv.capacitySource, discovered: !!capacity.discovered } };
 }
 
-// The full gauge = measureOnly + the recovery preflight. Importable (tests and
-// /stats call it directly; the CLI main below is just argv plumbing around it).
-//
-// ⚠ NOT read-only: gauge() RUNS A RECOVERY PREFLIGHT THAT CAN WRITE, and it runs
-// FIRST — before the config is even loaded. This comment once said "pure
-// composition — no state writes", which was true of the measurement half and
-// FALSE of the preflight, i.e. false about the only part that can touch your
-// files. A reader deciding "is it safe to call gauge here?" reads this line and
-// stops, so the wrong version of it was an incident waiting to happen.
-//
-// WHEN IT WRITES: only when a transaction journal exists at the project's own
-// `.claude/coalwash/journal.json`. Then `recoverDangling` either finishes an
-// interrupted run — restoring snapshotted files over the live ones and removing
-// the creates it added — or, for a terminal/never-started journal, deletes the
-// journal file. With NO journal present it writes nothing. It refuses (and still
-// writes nothing) when the journal is unreadable, schema-newer, has no verifiable
-// roots, names a snapDir outside the tx dir, when a target changed since the
-// journal was kept (T-36B-L1; a replay that stays partial rewrites the journal),
-// when no trusted root resolves, or —
-// the two ANCHOR-GATE refusals, which fire BEFORE the journal is even read —
-// when the project anchor is the home dir or an ancestor of it, or sits inside
-// (or contains) the Claude configuration directory. Those two are the reason a
-// repo-shipped journal reached through this front door can no longer restore over
-// ~/.claude/settings.json; the list is load-bearing, so it stays complete.
-//
-// AN UNATTENDED CALLER WANTS `measureOnly` INSTEAD: a CI/Action runner must NOT
-// call gauge() against an untrusted checkout — an attacker-authored journal.json
-// is exactly the R5/F1 vector, with no human present.
+// The gauge: measureOnly, and whether a cut-off run waits for `recover`. Reads only.
 export function gauge(opts = {}) {
-  // The preflight runs FIRST and is the only write in this composition. `recover`
-  // is consumed by nothing in the measurement — only by the caller — which is why
-  // the two separate cleanly.
-  // opts.home reaches BOTH halves. It used to feed only findProjectRoot, so the
-  // recovery preflight resolved its own home independently — harmless in
-  // production (both land on os.homedir()) but a false-green trap in a test that
-  // sandboxes HOME: recoverDangling's anchor guard would compare a sandbox anchor
-  // against the REAL ~/.claude, so a config-territory case could never fire
-  // through this front door and the gate would pass vacuously.
+  const g = measureOnly(opts);
+  const command = opts.platform === 'antigravity' ? 'cli.mjs recover --platform antigravity' : 'cli.mjs recover';
+  return { ...g, cutOff: cutOffRun(g.projectRoot) ? { command } : null };
+}
+
+// What the undo did, one line. Every refusal returns recovered 'none' with an error, so the error is always said.
+export function recover(opts = {}) {
   const home = opts.home || os.homedir();
   const projectRoot = projectRootFor(opts.cwd || process.cwd(), home, { platform: opts.platform });
-  const recover = recoverDangling(projectRoot, { home, platform: opts.platform }); // 29i F435-1: the AG route recovers only inside its own roots
-  return { ...measureOnly(opts), recover };
+  return recoverDangling(projectRoot, { home, platform: opts.platform }); // 29i F435-1: the AG route recovers only inside its own roots
+}
+export function recoverLine(r) {
+  const why = r.error ? ` · ${r.error}` : '';
+  const leftLock = r.lockLeft && !r.error ? ` · ${r.lockLeft}` : '';
+  const kept = r.recovered === 'partial' ? ' · some item(s) failed or were refused; the journal and snapshot are kept' : '';
+  return `[CoalWash] recover: ${r.recovered}${kept}${why}${leftLock}`;
 }
 
 // The terse one-line gauge (method.md §0's reporting shape).
 export function gaugeLine(g) {
-  // THE FAT FIGURE IS A LOWER BOUND, AND THIS LINE USED TO READ AS A CLEAN
-  // BILL OF HEALTH. `certain fat ~0 tok` was rendered as a finding when it is
-  // only the floor of what `mechFatFromText` can PROVE (exact-duplicate
-  // substance lines + excess blank runs); unread and unprovable content counts
-  // as muscle by design, so a store with real semantic bloat reads ~0 and looks
-  // clean. Wording lifted from commands/stats.md:9, this room's own already-
-  // approved phrasing for the identical fact — not newly authored here.
-  //
-  // AND BMI IS A TAUTOLOGY WHENEVER FAT IS 0. muscle = footprint - fat and
-  // bmi = footprint / muscle, so fat=0 forces exactly 1.00 by arithmetic — it
-  // carries zero independent information while sitting beside the fat figure
-  // looking like a second, corroborating measurement. Two numbers that are the
-  // same number, printed as agreement. So it is SUPPRESSED at fat=0 and shown
-  // only where it can actually vary.
-  const fatTok = g.breakEven && Number.isFinite(g.breakEven.fatTokens) ? Math.round(g.breakEven.fatTokens) : null;
-  const bmiBit = g.verdict.bmi ? `BMI ${g.verdict.bmi.toFixed(2)}` : 'BMI n/a';
-  const bmi = fatTok === null
-    ? bmiBit
-    : fatTok === 0
-      ? 'no provable fat (lower bound — unread/unprovable counts as muscle)'
-      : `${bmiBit} · certain fat ~${fatTok} tok (lower bound)`;
-  // A REFUSAL IS AN EVENT, AND SILENCE MADE IT INDISTINGUISHABLE FROM NOTHING.
-  // Every refusal returns recovered:'none' + an error, so the old `!== 'none'`
-  // test dropped ALL of them: a user with a poisoned journal sitting in a fresh
-  // checkout saw byte-identical output to a user with no journal at all. That is
-  // the same shape as the bug this recovery path just closed, where a successful
-  // -looking message was the defect's cover — inverted: here the good news (we
-  // found something and refused to touch it) is the thing being hidden.
-  // The two cases are genuinely different and now read differently:
-  //   'none' with NO error  -> nothing to do, stay silent (the common path).
-  //   'none' WITH an error  -> we found a journal and REFUSED it: say so.
-  // Terse by design — the reason is long (an anchor refusal names the path) and
-  // belongs in --json, which the SKILL text now points at. The line's job is to
-  // make the reader ASK.
-  const rec = g.recover || {};
-  // grad9 R8-F6: 'partial' (some restore FAILED or a target was REFUSED,
-  // journal + snapshot KEPT for a human — apply.mjs's own `recoverDangling`
-  // still sets `error` alongside `recovered:'partial'`) was truthy and
-  // !=='none', so it fell into the SAME "recovered dangling run: partial"
-  // branch as a clean 'cleaned'/'rolled-back'/'no-mutation' success — the
-  // one case that most needs the reader's attention (a mixed on-disk state)
-  // read exactly like full success and rec.error, the field carrying the
-  // actual detail, was never surfaced. Same root cause the comment above
-  // already names for 'none'+error: a real event silently read as nothing
-  // notable. Give 'partial' its own branch before the general success check.
-  const recovered = rec.recovered === 'partial'
-    ? ' · dangling run PARTIALLY recovered — some item(s) failed/refused, journal + snapshot kept for inspection (--json for detail)'
-    : (rec.recovered && rec.recovered !== 'none'
-        ? ` · recovered dangling run: ${rec.recovered}`
-        : (rec.error ? ' · dangling run REFUSED, left for inspection (--json for the reason)' : ''));
-  // 29k F462-1: a recovery whose own lock release could not remove the lock names it here, with the note the recovery already built (never
-  // a second message). A refusal already carries the note inside rec.error, so it is not repeated.
-  const leftLock = rec.lockLeft && !rec.error ? ` · ${rec.lockLeft}` : '';
+  // What the free pass found, for a person: counts only, nothing was changed, and no verdict reads them.
+  const found = (g.measure && g.measure.found) || [];
+  const sum = (f) => found.reduce((n, e) => n + f(e), 0);
+  const named = [
+    [sum((e) => e.repeats.length), 'repeated line(s)'],
+    [sum((e) => e.blanks.length), 'blank line(s) past two in a run'],
+    [sum((e) => e.missing.length), 'index entr(ies) with no file found'],
+    [sum((e) => (e.oversize ? 1 : 0)), 'file(s) over the size cap'],
+  ].filter(([n]) => n).map(([n, what]) => `${n} ${what}`).join(', ');
+  const namedBit = named ? ` · named, nothing changed: ${named}` : '';
+  const unread = ((g.measure && g.measure.unread) || []).length;
+  const outside = (g.flags || []).filter((f) => /^skipped \(outside/.test(f)).length;
+  const imports = (g.flags || []).filter((f) => /@import closure/.test(f)).length;
+  const missed = [unread && `${unread} file(s)`, outside && `${outside} place(s) outside the project`, imports && `${imports} import note(s)`].filter(Boolean).join(', ');
+  const missedBit = missed ? ` · not looked at: ${missed} (--json says which)` : '';
+  // A cut-off run is named with its undo; the look itself touches nothing.
+  const cutOff = g.cutOff ? ` · an earlier paid run was cut off; ${g.cutOff.command} undoes it` : '';
   // CWK-081 — THE ADAPTER'S FLAG, on the one line a reader actually sees. The
   // blueprint's capacity contract ends in "unknown -> conservative estimate +
   // FLAG", and a flag that never reaches a surface is not a flag. Shown only
@@ -276,7 +188,24 @@ export function gaugeLine(g) {
     : cap.discovered
       ? ` · capacity ~${cap.capacityTokens} tok (discovered: ${cap.source})`
       : (g.verdict.band === 'FULL' ? ` · capacity ~${cap.capacityTokens} tok (CONSERVATIVE DEFAULT — no platform figure discovered)` : '');
-  return `[CoalWash] ${g.verdict.band} — always-loaded ~${Math.round(g.measure.alwaysLoaded.tokensEst)} tok/session (~est) · ${bmi}${capBit}${recovered}${leftLock}`;
+  return `[CoalWash] ${g.verdict.band} — always-loaded ~${Math.round(g.measure.alwaysLoaded.tokensEst)} tok/session (~est)${namedBit}${missedBit}${capBit}${cutOff}`;
+}
+
+// Where the item's lines stood before the wash. The row is read from a file, so anything that is not a list of positive whole
+// numbers (and a positive count of the rest) reads as not recorded and is never printed.
+function whereStood(lines, more) {
+  const whole = (n) => Number.isSafeInteger(n) && n > 0;
+  if (!Array.isArray(lines) || !lines.length || lines.length > 1000 || !lines.every(whole)) return '';
+  const runs = [];
+  for (const n of lines) {
+    const last = runs[runs.length - 1];
+    if (last && n === last[1] + 1) last[1] = n;
+    else runs.push([n, n]);
+  }
+  const parts = runs.map(([a, b]) => (a === b ? String(a) : `${a}-${b}`));
+  const list = parts.length === 1 ? parts[0] : `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`;
+  const rest = whole(more) ? ` and ${more} more lines` : '';
+  return `they stood at ${lines.length === 1 && !rest ? 'line' : 'lines'} ${list}${rest} of that file before the wash`;
 }
 
 // restore --to-temp: the item goes to a new file, with a fixed name, in a new folder the tool makes under the temp folder; the
@@ -297,8 +226,7 @@ function writeRestoredTemp(buf) {
   try { return fs.realpathSync.native(file); } catch { return file; }
 }
 
-// The 0-token human recovery lookup (importable; reads the bins, and on a find
-// acknowledges the restored bytes in the state file, 29fd): searches BOTH
+// The 0-token human recovery lookup (importable; it only reads the bins): searches BOTH
 // bins — fat first (the high-churn producer), then the wizard bin
 // (store.old) — and returns the item's content + metadata, or found:false.
 // restoreFromBin's own null-vs-empty distinction carries through: a genuinely
@@ -314,13 +242,8 @@ export function restore({ id, cwd = process.cwd(), home = os.homedir(), deliver 
     const r = binItemOutcome(projectRoot, bin, id);
     if (r.buf) {
       const item = listBin(projectRoot, bin).find((i) => i && i.id === id) || {};
-      // 29fd: the handed-back bytes are the wash's own removed text coming home,
-      // so the OBESE watermark rises by them (caliper acknowledgeRestore). This
-      // makes the lookup write the state file: its "pure read" wording is gone.
-      const rep = {}; // lab F1 (b): whether the watermark rise was applied, and which fields another writer kept
-      if (deliver) deliver(r.buf); // a delivery that throws raises no watermark
-      const acknowledged = acknowledgeRestore(home, projectRoot, r.buf.length, item.original || null, rep);
-      return { found: true, bin, id, original: item.original || null, bytes: r.buf.length, content: r.buf, acknowledged, notApplied: rep.notApplied || [], saved: rep.saved, reconciled: rep.reconciled !== false };
+      if (deliver) deliver(r.buf);
+      return { found: true, bin, id, original: item.original || null, bytes: r.buf.length, content: r.buf, lines: item.lines, more: item.more };
     }
     // CWK-137: an item that is THERE but refused (over the read bound, not a regular
     // file) is not "not found" -- say which, so the user knows to copy it by hand.
@@ -364,7 +287,7 @@ export function linesFromFile(file) {
   return out;
 }
 
-const USAGE = 'usage: cli.mjs <command>, run by its full path from the project\'s folder. Commands: gauge [--json] | restore --from <file> --to-temp | restore <id> | restore --from <file> | return-leave | writeguard-list [--platform antigravity] | writeguard-restore <snapName> | writeguard-restore --from <file> [--platform antigravity] [--out <file>] | anchor-diff <path> | anchor-diff --from <file> [--json] | estate [--json] | estate-scan [--session <id>] | estate-run [--session <id>] | estate-search <query> | estate-restore <sessionId> [--generation <N>] [--to <dir> | --to-file <file>] | retier-scan [--json] | retier-run | dig-gauge <path...> | dig-gauge --from <file> [--json] [--session <id>] | estate-evidence --flags <file> | estate-evidence --bill | config-status [--json]';
+const USAGE = 'usage: cli.mjs <command>, run by its full path from the project\'s folder. Commands: gauge [--json] | recover [--json] [--platform antigravity] | restore --from <file> --to-temp | restore <id> | restore --from <file> | writeguard-list [--platform antigravity] | writeguard-restore <snapName> | writeguard-restore --from <file> [--platform antigravity] [--out <file>] | anchor-diff <path> | anchor-diff --from <file> [--json] | estate [--json] | estate-scan [--session <id>] | estate-run [--session <id>] | estate-search <query> | estate-restore <sessionId> [--generation <N>] [--to <dir> | --to-file <file>] | retier-scan [--json] | retier-run | dig-gauge <path...> | dig-gauge --from <file> [--json] [--session <id>] | estate-evidence --flags <file> | estate-evidence --bill | config-status [--json]';
 
 // UMB-133 — the READ-ONLY report for BOTH holes: was the config actually read
 // from a LEGACY path, and is there a `.coalwash.json` sitting somewhere this
@@ -521,6 +444,17 @@ function main() {
       console.error(`gauge failed: ${escapeRawControls(String(e.message))}`);
       process.exitCode = 1;
     }
+  } else if (cmd === 'recover') {
+    const root = rootOptsFor(args);
+    if (!root) { console.error(PLATFORM_USAGE); process.exitCode = 1; return; }
+    try {
+      const r = recover(root);
+      console.log(args.includes('--json') ? escapeJsonText(JSON.stringify(r, null, 1)) : escapeRawControls(recoverLine(r)));
+      if (r.error || r.recovered === 'partial') process.exitCode = 1;
+    } catch (e) {
+      console.error(`recover failed: ${escapeRawControls(String(e.message))}`);
+      process.exitCode = 1;
+    }
   } else if (cmd === 'config-status') {
     // 29j (ruling 5): --platform antigravity reads the config from the repository root the AG route measures; without it, the CC walk.
     const statusRoot = rootOptsFor(args);
@@ -564,20 +498,6 @@ function main() {
       console.error(`config-status failed: ${escapeRawControls(String(e.message))}`);
       process.exitCode = 1;
     }
-  } else if (cmd === 'return-leave') {
-    // 701 (BB-469): "leave it" for a pending return ask, answered in the project folder. With no return pending nothing changes.
-    const home = os.homedir();
-    const projectRoot = findProjectRoot(process.cwd(), home);
-    if (!loadState(projectRoot, home).returnAsk) { console.error('[CoalWash] no return is pending in this project; nothing changed'); return; }
-    const rep = {};
-    if (answerReturnLeave(home, projectRoot, rep)) {
-      console.error('[CoalWash] return left as it is: this store is not asked about again until it grows');
-      if (rep.reconciled === false) console.error("[CoalWash] saved; a state record beside it changed during the save and was kept unread; the next load keeps the record with the higher save counter (this save's on a tie) and drops the other record's changes"); // M3a, E1 t401 #2
-    }
-    // L887-1: "(the rest was applied)" only when the save landed; a failed save applied nothing, whatever another writer did
-    else if (rep.saved === false) { console.error('return-leave: NOT applied: the state file could not be saved; re-run it'); process.exitCode = 1; }
-    else if (rep.notApplied && rep.notApplied.length) { console.error(`return-leave: not fully applied: another writer changed ${rep.notApplied.join(', ')} while it ran, and their values were kept (the rest was applied); re-run it`); process.exitCode = 1; } // lab F1 (b), N880-6
-    else { console.error('return-leave: not answered (the current fat reading is not finite), so nothing was changed'); process.exitCode = 1; }
   } else if (cmd === 'restore') {
     // Known: --from <file>, --to-temp. Any other flag is a usage error with nothing on stdout.
     const isFromValue = (a, i, all) => i > 0 && all[i - 1] === '--from';
@@ -614,12 +534,7 @@ function main() {
       }
       if (toTemp) console.log(escapeRawControls(String(tempFile))); // the path, the one line on stdout
       else process.stdout.write(r.content); // the payload — pipeable, verbatim
-      console.error(`[CoalWash] restored ${r.id} from ${r.bin} (${r.bytes} bytes${r.original ? `, cut from ${escapeRawControls(String(r.original))}` : ''}) — ${toTemp ? 'written to the new file named above, in a temp folder that the system may clear, so move the file to keep it' : 'content on stdout'}; nothing was written to the store`);
-      // L887-1: the restored bytes are on stdout whatever the state save did, so restore exits 0; a re-run would raise the
-      // watermark a second time. A failed save is named, and "(the rest was applied)" is said only when the save landed.
-      if (r.saved === false) console.error("[CoalWash] the restore's state record was NOT updated (the state file could not be saved); the restored item is complete");
-      else if (r.notApplied && r.notApplied.length) console.error(`[CoalWash] the restore's state record was not fully updated: another writer changed ${r.notApplied.join(', ')} while it ran, and their values were kept (the rest was applied)`);
-      else if (r.reconciled === false) console.error("[CoalWash] the restore's state record was saved; a state record beside it changed during the save and was kept unread; the next load keeps the record with the higher save counter (this save's on a tie) and drops the other record's changes"); // M3a, E1 t401 #2
+      console.error(`[CoalWash] restored ${r.id} from ${r.bin} (${r.bytes} bytes${r.original ? `, cut from ${escapeRawControls(String(r.original))}` : ''}) — ${toTemp ? 'written to the new file named above, in a temp folder that the system may clear, so move the file to keep it' : 'content on stdout'}; nothing was written to the store${[whereStood(r.lines, r.more)].filter(Boolean).map((w) => `; ${w}`).join('')}`);
     } catch (e) {
       console.error(e && e.cwRefusal ? e.message : `restore failed: ${escapeRawControls(String(e.message))}`);
       process.exitCode = 1;

@@ -1419,9 +1419,9 @@ test('CWK2-029 (b): a plain project CLAUDE.md @import of a HOME file outside ~/.
     assert.ok(d.flags.some((f) => f.includes('~/loose.md')), 'the relative ../ escape is flagged the same way');
     assert.ok(!d.flags.some((f) => f.includes('FAKE-SECRET')), 'no flag carries the OUTSIDE file\'s content');
     const m = measureEntries(d.inherited, { withGzip: false });
-    assert.strictEqual(m.mechFat.dupTokens, 0, 'the inherited gauge never reads the OUTSIDE file for its content (its dup lines are not counted)');
+    assert.strictEqual(m.found.flatMap((e) => e.repeats).length, 0, 'the inherited gauge never reads the OUTSIDE file for its content (its dup lines are not counted)');
     const read = measureEntries(d.inherited.filter((e) => e.path === secret).map((e) => ({ ...e, statOnly: false })), { withGzip: false });
-    assert.ok(read.mechFat.dupTokens > 0, 'non-vacuity: the same entry, read, does count its dup lines');
+    assert.ok(read.found.flatMap((e) => e.repeats).length > 0, 'non-vacuity: the same entry, read, does count its dup lines');
     assert.ok(d.entries.some((e) => e.path === path.join(room, 'CLAUDE.md') && e.scope === 'project'), 'control: the room\'s own CLAUDE.md stays room-owned');
   } finally { clean(home); }
 });

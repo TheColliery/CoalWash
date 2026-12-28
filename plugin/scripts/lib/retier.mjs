@@ -49,9 +49,9 @@ import os from 'node:os';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import { ccProjectSlug, ccMemoryDir, physicalOrNull, containedIn, physicalForCreate, detectPlatform, UNKNOWN_PLATFORM_FLAG, heldPath, snapshotCopy } from './class-b.mjs';
-import { tokensEst, postWashSnapshot, restorePostWashSnapshot } from './caliper.mjs';
+import { tokensEst } from './caliper.mjs';
 import { claudeBaseDir, readRepoFileBounded, repoReadOutcome, MAX_DOC_BYTES, pathExists, repoEntryKind } from './config-load.mjs';
-import { gateFiles, checkFidelity, inventoryDropKeys } from './fidelity-gate.mjs';
+import { gateFiles, checkFidelity, inventoryDropKeys, lineDrops } from './fidelity-gate.mjs';
 import { provablyAbsent } from './repo-fs.mjs'; // T-36W-F1: the archive copy is created only where lstat proves the target absent
 import { applyPlan, acquireLock, globalLockPath, isPinned, lockLostHead, lockLeftNote, withLockLeft, LOCK_STALE_MS, restoreFile, writeDurable, carriedLineKeep } from './apply.mjs';
 import { resolveArchiveDir, appendIndexRow } from './estate-archive.mjs';
@@ -1108,6 +1108,7 @@ export function runRetier({
       }
     }
 
+    const movedKeys = new Set(); // the lines this run moves, as lineDrops keys them
     for (const { st, p } of over) {
       roots.push(st.dir);
       if (p.hop1.movedLines.length) {
@@ -1123,6 +1124,7 @@ export function runRetier({
           return { ok: false, error: `move-verify failed for ${st.indexPath} — nothing applied (fail-closed): ${why}${stayed}` };
         }
         for (const d of checkFidelity(st.indexText, p.hop1.indexNew).drops) approvedDrops.push(`${d.type}:${d.value}`);
+        for (const line of p.hop1.movedLines) movedKeys.add(line.replace(/[ \t\r]+$/, ''));
         actions.push({ type: 'rewrite', path: st.indexPath, content: p.hop1.indexNew, expectedOrig: st.indexText });
         if (existing) actions.push({ type: 'rewrite', path: overflowPath, content: overflowNext, expectedOrig: overflowOrig });
         else { actions.push({ type: 'create', path: overflowPath, content: overflowNext }); createdPaths.push(overflowPath); }
@@ -1212,11 +1214,13 @@ export function runRetier({
     // projectRoot rides opts (the CALLER-TRUSTED anchor applyPlan uses for
     // containment) — runRetier's projectRoot is itself cwd-derived (cli.mjs passes
     // findProjectRoot(cwd)); the plan field is ignored by applyPlan.
+    // A moved line that now stands inside a code block counts as a copy gone from the text; moveVerify has proved the move.
+    const moved = lineDrops(actions.filter((a) => a.type === 'rewrite').map((a) => a.expectedOrig), actions.filter((a) => a.type !== 'delete').map((a) => a.content));
+    for (const d of moved.repeated.filter((x) => movedKeys.has(x.key))) approvedDrops.push(`line-drop:${d.lost}:${d.key}`);
     const robbedTx = stolen('the transaction', untouched());
     if (robbedTx) return robbedTx;
     // 29fd fire 696 (F695-1): read BEFORE the commit records its reading, so a rollback below can put these back.
-    const washSnap = postWashSnapshot(home, projectRoot);
-    const r = applyPlan({ projectRoot, roots, actions, sessionId, origin: 'wizard-cut', approvedDrops }, { home, now, projectRoot });
+    const r = applyPlan({ projectRoot, roots, actions, sessionId, origin: 'wizard-cut', approvedDrops, fullPass: false }, { home, now, projectRoot });
     // A robbed or unsettled transaction may already have deleted topics, so their archive copies stay (removing them would leave no copy).
     if (!r.ok) {
       if (r.robbed || r.unsettled) return { ...r, env, kept, error: `${r.error} RE-TIER kept its ${gzWritten.length} archive copy(ies) in ${archiveDir}.` };
@@ -1255,7 +1259,6 @@ export function runRetier({
       if (robbedThrow) return robbedThrow;
       const leftFiles = [];
       const failed = rollbackFromSnapshot(r.snapshotDir, createdPaths, roots, postsOfActions(actions), leftFiles, postTextsOfActions(actions)); // ORDER 1192: the files left as they are
-      restorePostWashSnapshot(home, projectRoot, washSnap); // 29fd 696: a rolled-back run records nothing
       const stayed = rmGz();
       return {
         ok: false,
@@ -1277,7 +1280,6 @@ export function runRetier({
       if (robbedMiss) return { ...robbedMiss, anchorMisses: misses };
       const leftFiles = [];
       const failed = rollbackFromSnapshot(r.snapshotDir, createdPaths, roots, postsOfActions(actions), leftFiles, postTextsOfActions(actions)); // ORDER 1192: the files left as they are
-      restorePostWashSnapshot(home, projectRoot, washSnap); // 29fd 696: a rolled-back run records nothing
       const stayed = rmGz();
       return {
         ok: false,

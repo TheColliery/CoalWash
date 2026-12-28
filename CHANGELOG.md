@@ -2,6 +2,33 @@
 
 All notable changes to CoalWash are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/) (the version lives in `.claude-plugin/plugin.json`).
 
+## [2.0.0] - 2026-12-28
+
+The free pass only reports and changes no file; update now, on every system
+
+- The automatic pass and the free pass of `/coalwash` now read and tell, and change no file.
+- Whoever wants the text shorter uses the paid pass, which asks first.
+- Nothing has to be set or undone.
+- What an earlier version put in its bin can still be brought back: `node "<plugin>/scripts/lib/cli.mjs" restore --from [FILE] --to-temp`, where [FILE] is a one-line file holding the id from the bin's list.
+
+### Security
+
+- This release addresses a security fault. Update now, on every system. We know of no use of it.
+
+### Changed
+
+- The free pass reads, counts and names repeated lines, runs of blank lines, index entries whose file is gone and file sizes, and changes no file.
+- The hook asks only when the store is over the capacity line: it asks for the paid Full pass, or says what can be moved out.
+- Within the files it rewrites, the paid Full pass cuts a line that stood more than once only when the plan names it, and keeps each cut in the bin, with its line numbers where it can tell, so `restore` can bring it back while it stands there.
+- The first choice of `/coalwash` is the report, and `/coalwash:stats` shows what the free pass names.
+- `gauge` and `/coalwash:stats` change no memory file. Where a paid run was cut off before it committed they say so, and `cli.mjs recover` undoes it; a paid run does that first.
+
+### Removed
+
+- Cutting by the free pass is removed, by hand and by itself. To have something cut, run `/coalwash` and choose the paid pass.
+- The ask about removed text that came back, and the `return-leave` command, are removed. To cut such text again, run the paid pass.
+- The certain-fat figure, the break-even numbers and Memory-BMI are no longer shown. `/coalwash:stats` shows what the free pass names.
+
 ## [1.23.8] - 2026-12-28
 
 Smaller changes to the update check and the README.
