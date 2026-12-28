@@ -53,7 +53,8 @@ import { tokensEst } from './caliper.mjs';
 import { claudeBaseDir, readRepoFileBounded, repoReadOutcome, MAX_DOC_BYTES, pathExists, repoEntryKind } from './config-load.mjs';
 import { gateFiles, checkFidelity, inventoryDropKeys, lineDrops } from './fidelity-gate.mjs';
 import { provablyAbsent } from './repo-fs.mjs'; // T-36W-F1: the archive copy is created only where lstat proves the target absent
-import { applyPlan, acquireLock, globalLockPath, isPinned, lockLostHead, lockLeftNote, withLockLeft, LOCK_STALE_MS, restoreFile, writeDurable, carriedLineKeep } from './apply.mjs';
+import { applyPlan, acquireLock, globalLockPath, isPinned, pinVerdict, samePath, lockLostHead, lockLeftNote, withLockLeft, LOCK_STALE_MS, restoreFile, writeDurable, carriedLineKeep } from './apply.mjs';
+import { keepsForGate, globalKeepsPath, KEEPS_NAME } from './keeps.mjs';
 import { resolveArchiveDir, appendIndexRow } from './estate-archive.mjs';
 import { buildPrefixIndex, countNonOverlapping, PREFIX_K, INDEX_MIN_NEEDLES } from './text-index.mjs';
 import { anchorDiff, anchorDiffLine } from './anchor-diff.mjs';
@@ -65,8 +66,8 @@ import { escapeRawControls } from './receipt.mjs'; // the printed store label go
 export const __testHooks = { forceProbeMiss: false };
 
 export const OVERFLOW_BASENAME = 'retier-overflow.md';
-export const OVERFLOW_POINTER = `- [RE-TIER overflow](${OVERFLOW_BASENAME}) — index lines demoted by the envelope (lossless; move a line back to re-promote it)`;
-const OVERFLOW_HEADER = `# RE-TIER overflow — index lines demoted by the envelope\n\n> Byte-identical lines moved down from MEMORY.md by RE-TIER. Move a line back to re-promote it; nothing here was summarized or deleted.\n\n`;
+export const OVERFLOW_POINTER = `- [RE-TIER overflow](${OVERFLOW_BASENAME}) — index lines demoted by the envelope (move a line back to re-promote it)`;
+const OVERFLOW_HEADER = `# RE-TIER overflow — index lines demoted by the envelope\n\n> Lines moved down from MEMORY.md by RE-TIER. Move a line back to re-promote it.\n\n`;
 const TOP_ANCHOR_N = 20; // the closing-check sample size (the locked spec's N)
 const CLAIM_FLAG_CAP = 20; // report readability cap on #55 flags, never a data cap
 
@@ -176,6 +177,17 @@ function readOrNull(p, storeDir) {
   return readRepoFileBounded(p, storeDir, MAX_DOC_BYTES);
 }
 
+const wholeUtf8 = (buf) => Buffer.from(buf.toString('utf8'), 'utf8').equals(buf);
+
+// The files a stored keep names, in either store: RE-TIER offers none of them as a topic to archive.
+function keptFiles(projectRoot, home) {
+  const dir = path.join(projectRoot, '.claude', 'coalwash');
+  return [keepsForGate(path.join(dir, KEEPS_NAME), dir), keepsForGate(globalKeepsPath(home), null)]
+    .flatMap((s) => s.keeps || [])
+    .filter((k) => typeof k.anchor === 'string' && k.anchor && typeof k.anchorFile === 'string' && k.anchorFile)
+    .map((k) => k.anchorFile);
+}
+
 // A STORE = a directory holding a MEMORY.md index: the CC main memory dir
 // (~/.claude/projects/<slug>/memory) + each <project>/.claude/agent-memory/
 // <role>/. Every dir realpath-and-contained (home/project trees, fail-closed)
@@ -232,11 +244,11 @@ export function collectStores({ projectRoot = process.cwd(), home = os.homedir()
       // than only in the census-fix rationale above.
       if (d.name.toLowerCase() === 'memory.md') continue;
       if (path.extname(d.name).toLowerCase() === '.md') {
-        const text = readOrNull(p, phys);
-        if (text === null) continue;
+        const buf = repoReadOutcome(p, phys, MAX_DOC_BYTES).buf;
+        if (!buf) continue;
         let st = null;
         try { st = fs.statSync(p); } catch { continue; }
-        topics.push({ path: p, basename: d.name, text, bytes: st.size, mtimeMs: st.mtimeMs });
+        topics.push({ path: p, basename: d.name, text: buf.toString('utf8'), whole: wholeUtf8(buf), bytes: st.size, mtimeMs: st.mtimeMs });
       } else {
         others.push({ path: p, basename: d.name });
       }
@@ -696,7 +708,7 @@ export function probeAnchors(anchors, postTexts) {
 // scan (report-only) + run (transactional)
 // ---------------------------------------------------------------------------
 
-function planStore(store, env, allTextConcat) {
+function planStore(store, env, allTextConcat, kept = []) {
   const indexTokens = tokensEst(store.indexText);
   const band = envelopeBand(indexTokens, env);
   const overArm = band === 'over-arm';
@@ -713,7 +725,7 @@ function planStore(store, env, allTextConcat) {
   // never a PINNED file (#4). Fail-closed, exactly as the `others` loop already
   // does. A genuine memory topic stays demotable as before.
   const hop2 = overArm
-    ? unreferencedTopics(store, allTextConcat).filter((t) => classifyRetier({ path: t.path }) === 'class-b-topic' && !isPinned(t.path))
+    ? unreferencedTopics(store, allTextConcat).filter((t) => t.whole && classifyRetier({ path: t.path }) === 'class-b-topic' && !isPinned(t.path) && !kept.some((k) => samePath(t.path, k)))
     : [];
   const items = [];
   items.push({ path: store.indexPath, type: 'class-b-index', treatment: 'skip', placement: 'hot', note: hop1.movedLines.length ? `${hop1.movedLines.length} line(s) demote to ${OVERFLOW_BASENAME}` : null });
@@ -727,7 +739,9 @@ function planStore(store, env, allTextConcat) {
     const type = classifyRetier({ path: o.path });
     items.push({ path: o.path, type, treatment: type === 'vendor-artifact' ? 'ultra-bands' : 'skip', placement: 'stay' });
   }
-  return { indexTokens, band, hop1, hop2, items };
+  // the index or its overflow file that stops the line move, when one does
+  const held = overArm && hop1Pinned ? (isPinned(store.indexPath) ? store.indexPath : overflowTopic.path) : null;
+  return { indexTokens, band, hop1, hop2, items, held };
 }
 
 // Report-only: envelope state + planned placement per item + #55 flags +
@@ -747,8 +761,9 @@ export function retierScan({ projectRoot = process.cwd(), home = os.homedir(), r
   const stores = collectStores({ projectRoot, home });
   const allTextConcat = stores.map((s) => [s.indexText, ...s.topics.map((t) => t.text)].join('\n')).join('\n');
   const out = [];
+  const keptPaths = keptFiles(projectRoot, home);
   for (const st of stores) {
-    const p = planStore(st, env, allTextConcat);
+    const p = planStore(st, env, allTextConcat, keptPaths);
     let anchorLine = null;
     if (p.band === 'over-arm') {
       // #54 generational anchor — ADVISORY report lines only, never a gate here
@@ -812,8 +827,60 @@ export function retierScanLines(scan) {
 // doing double duty: the human consent is the wizard's run press; the machine
 // proof here is stronger than token-level approval (byte-level line survival
 // inside the SAME transaction).
-export function moveVerify({ origIndex, indexNew, overflowText, movedLines }) {
-  const missing = movedLines.filter((l) => l.trim() && !String(overflowText).includes(l));
+// The non-blank lines of `before` that stand fewer times in `after` (both lists of texts); trailing space, tab and CR do not count.
+export function linesShort(before, after) {
+  const count = (texts) => {
+    const m = new Map();
+    for (const text of texts) {
+      for (const line of String(text).split(/\r\n|\r|\n/)) {
+        let end = line.length;
+        while (end && (line[end - 1] === ' ' || line[end - 1] === '\t')) end--;
+        if (end) m.set(line.slice(0, end), (m.get(line.slice(0, end)) || 0) + 1);
+      }
+    }
+    return m;
+  };
+  const now = count(after);
+  return [...count(before)].filter(([line, n]) => (now.get(line) || 0) < n).map(([line]) => line);
+}
+
+// Whose store a file stands in, in the words a refusal uses.
+const whose = (label) => (label === 'main' ? 'the main memory store' : `the memory store of agent ${show(label.replace(/^agent:/, ''))}`);
+
+// What a person can do about a file a run cannot write. The lines are named from the bytes; past ten, the count and both ends.
+function wayOn(file, kind, label) {
+  const base = show(path.basename(file));
+  const named = `${base} in ${whose(label)}`;
+  if (kind === 'keep') return `${named}: a sentence you asked to keep would no longer stand. Ask the person whose keep it is; do not remove it to let this run.`;
+  if (kind === 'placeholder') return `${named} cannot be written by this run. Open it once so it downloads.`;
+  const nul = [];
+  const other = [];
+  let plain = 0; // lines that read as text and are not blank
+  const buf = repoReadOutcome(file, null, MAX_DOC_BYTES).buf;
+  for (let at = 0, n = 1; buf && at < buf.length; n++) {
+    const end = buf.indexOf(10, at);
+    const line = buf.subarray(at, end < 0 ? buf.length : end);
+    if (line.includes(0)) nul.push(n);
+    else if (!wholeUtf8(line)) other.push(n);
+    else if (line.toString('utf8').trim()) plain++;
+    at = end < 0 ? buf.length : end + 1;
+  }
+  if (!plain && nul.length + other.length) return `${named}: This file is not UTF-8 as a whole. Copy it first, then save it again as UTF-8 from the editor that shows it rightly.`;
+  const said = [[nul, 'a NUL byte', 'holds', 'hold'], [other, null, 'cannot be read as UTF-8', 'cannot be read as UTF-8']]
+    .filter(([ns]) => ns.length)
+    .map(([ns, what, one, many]) => {
+      const tail = what ? ` ${what}` : '';
+      if (ns.length === 1) return `Line ${ns[0]} of ${named} ${one}${tail}.`;
+      if (ns.length > 10) return `${ns.length} lines of ${named} ${many}${tail}: the first is line ${ns[0]}, the last line ${ns[ns.length - 1]}.`;
+      return `Lines ${ns.slice(0, -1).join(', ')} and ${ns[ns.length - 1]} of ${named} ${many}${tail} (${ns.length} in all).`;
+    });
+  if (said.length) return `${said.join(' ')} Copy the file first, then type ${nul.length + other.length === 1 ? 'that one line' : 'those lines'} again; do not convert the whole file.`;
+  if (kind === 'merge') return `${named} cannot be written by this run: it holds the text of a file that cannot be moved. Correct that file, named here too, and run again.`;
+  return `The front matter at the top of ${named} cannot be read. Copy the file first, then correct those lines only.`;
+}
+
+export function moveVerify({ origIndex, indexNew, overflowText, overflowOrig = '' }) {
+  const missing = linesShort([origIndex, overflowOrig], [indexNew, overflowText]);
   const union = gateFiles([{ path: 'retier-move', orig: origIndex, next: `${indexNew}\n${overflowText}` }]);
   return { ok: missing.length === 0 && union.pass, missing, unionDrops: union.drops };
 }
@@ -874,7 +941,7 @@ export function postTextsOfActions(actions) {
 function copyIsInSnapshot(src, snapPhys) {
   return !!snapPhys && physicalOrNull(path.dirname(path.resolve(src))) === snapPhys && path.basename(src) !== '';
 }
-function keptByCarriedLines(manifest, createdPaths, snapshotDir, snapPhys, roots, posts, postTexts) {
+function keptByCarriedLines(manifest, createdPaths, snapshotDir, snapPhys, roots, posts, postTexts, stuck) {
   const seeds = [], undos = [];
   for (const m of manifest) {
     if (!m || typeof m.snap !== 'string' || typeof m.original !== 'string') continue;
@@ -890,7 +957,7 @@ function keptByCarriedLines(manifest, createdPaths, snapshotDir, snapPhys, roots
       const now = targetStateOf(lit);
       if (now !== null && now === before) continue;
       const row = { key: dstPhys, snapText, postText: postTexts.get(dstPhys) ?? '' };
-      if (now === null || now !== posts.get(dstPhys)) seeds.push(row); else undos.push(row);
+      if (stuck.has(dstPhys) || now === null || now !== posts.get(dstPhys)) seeds.push(row); else undos.push(row);
     } catch { /* the restore loop counts this row */ }
   }
   for (const p of createdPaths) {
@@ -917,9 +984,12 @@ export function rollbackFromSnapshot(snapshotDir, createdPaths = [], trustedRoot
   const roots = (Array.isArray(trustedRoots) ? trustedRoots : []).map((r) => physicalOrNull(r)).filter(Boolean);
   let failed = 0;
   // ORDER 1208, CW-157 (F-49W-1): judged first, with no write, when the caller passes the texts; the loops below name and count what it keeps.
-  const keep = posts && postTexts ? keptByCarriedLines(manifest, createdPaths, snapshotDir, snapPhys, roots, posts, postTexts) : null;
-  for (const m of manifest) {
+  const stuck = new Set(); // the targets whose put-back was refused
+  const judge = () => (posts && postTexts ? keptByCarriedLines(manifest, createdPaths, snapshotDir, snapPhys, roots, posts, postTexts, stuck) : null);
+  let keep = judge();
+  for (const m of [...manifest].reverse()) { // last written, first put back
     if (!m || typeof m.snap !== 'string' || typeof m.original !== 'string') { failed++; continue; }
+    let target = null;
     try {
       const src = path.join(snapshotDir, m.snap);
       // the folder is resolved, the last name is not; `lit` is the literal target the restore writes to.
@@ -950,9 +1020,15 @@ export function rollbackFromSnapshot(snapshotDir, createdPaths = [], trustedRoot
       if (!snapOut.buf) { if (leftOut) leftOut.push({ path: m.original, reason: `its snapshot copy is ${snapOut.missing}`, snapshot: src }); failed++; continue; }
       // ORDER 1208, CW-157 (F-49W-1): kept as RE-TIER wrote it, named and counted, when it holds a line this run took out of a file left as it is.
       if (keep && keep.has(dstPhys)) { if (leftOut) leftOut.push({ path: m.original, reason: `kept as this run wrote it: it holds lines this run took out of ${keep.get(dstPhys)}`, snapshot: src }); failed++; continue; }
-      if (!snapOut.buf) { failed++; continue; }
+      target = dstPhys;
       restoreFile(lit, snapOut.buf, src, roots);
-    } catch { failed++; }
+    } catch {
+      failed++;
+      if (!target) continue;
+      if (leftOut) leftOut.push({ path: m.original, reason: 'its snapshot could not be put back', snapshot: path.join(snapshotDir, m.snap) });
+      stuck.add(target);
+      keep = judge();
+    }
   }
   for (const p of createdPaths) {
     // F-36U-1: the folder is resolved and the literal name reattached (the restore loop's shape). The created FILE is never
@@ -1013,7 +1089,8 @@ export function runRetier({
     return { ok: false, refused: true, env, kept: [], reason: `${stores.skipped.length} store(s) skipped at their index name (${named}): the census would miss their references, so nothing was changed` };
   }
   const allTextConcat = stores.map((s) => [s.indexText, ...s.topics.map((t) => t.text)].join('\n')).join('\n');
-  const plans = stores.map((st) => ({ st, p: planStore(st, env, allTextConcat) }));
+  const keptPaths = keptFiles(projectRoot, home);
+  const plans = stores.map((st) => ({ st, p: planStore(st, env, allTextConcat, keptPaths) }));
   const over = plans.filter(({ p }) => p.band === 'over-arm');
   if (!over.length) {
     return { ok: false, refused: true, reason: 'dead zone, no action — no store is over the arm line (LEAN-stop)', env };
@@ -1109,15 +1186,23 @@ export function runRetier({
     }
 
     const movedKeys = new Set(); // the lines this run moves, as lineDrops keys them
+    const moves = []; // each store's two files and what stood in them, for the count after the write
+    for (const { st, p } of over) {
+      if (p.held) kept.push({ path: p.held, reason: `no entry is moved. ${pinVerdict(p.held).marker ? `${show(path.basename(p.held))} in ${whose(st.label)} is pinned (pinned: true).` : wayOn(p.held, 'pin', st.label)}` });
+    }
     for (const { st, p } of over) {
       roots.push(st.dir);
       if (p.hop1.movedLines.length) {
         const overflowPath = path.join(st.dir, OVERFLOW_BASENAME);
         const existing = st.topics.find((t) => t.path === overflowPath);
+        if (!existing && !provablyAbsent(overflowPath)) {
+          const stayed = rmGz();
+          return { ok: false, refused: true, env, kept, reason: `${show(overflowPath)} stands but cannot be read (not a plain file, or too large), so no entry was moved. Nothing was changed.${stayed}` };
+        }
         const overflowOrig = existing ? existing.text : null;
         const base = existing ? (overflowOrig.endsWith('\n') ? overflowOrig : `${overflowOrig}\n`) : OVERFLOW_HEADER;
         const overflowNext = base + p.hop1.movedLines.join('\n') + '\n';
-        const mv = moveVerify({ origIndex: st.indexText, indexNew: p.hop1.indexNew, overflowText: overflowNext, movedLines: p.hop1.movedLines });
+        const mv = moveVerify({ origIndex: st.indexText, overflowOrig: overflowOrig ?? '', indexNew: p.hop1.indexNew, overflowText: overflowNext });
         if (!mv.ok) {
           const stayed = rmGz();
           const why = mv.missing.length ? `moved line(s) missing from overflow: ${mv.missing.length}` : `union gate drops: ${mv.unionDrops.map((d) => `${d.type}:${d.value}`).slice(0, 5).join(', ')}`;
@@ -1125,9 +1210,10 @@ export function runRetier({
         }
         for (const d of checkFidelity(st.indexText, p.hop1.indexNew).drops) approvedDrops.push(`${d.type}:${d.value}`);
         for (const line of p.hop1.movedLines) movedKeys.add(line.replace(/[ \t\r]+$/, ''));
-        actions.push({ type: 'rewrite', path: st.indexPath, content: p.hop1.indexNew, expectedOrig: st.indexText });
         if (existing) actions.push({ type: 'rewrite', path: overflowPath, content: overflowNext, expectedOrig: overflowOrig });
         else { actions.push({ type: 'create', path: overflowPath, content: overflowNext }); createdPaths.push(overflowPath); }
+        actions.push({ type: 'rewrite', path: st.indexPath, content: p.hop1.indexNew, expectedOrig: st.indexText });
+        moves.push({ st, overflowPath, before: [st.indexText, overflowOrig ?? ''] });
       }
       for (const t of p.hop2) {
         if (strandedKeep.has(t.path)) continue; // #3: kept in the live tree (already recorded in `kept`)
@@ -1193,7 +1279,8 @@ export function runRetier({
     }
     if (!actions.length) {
       const stayed = rmGz();
-      return { ok: false, refused: true, reason: `over-arm but nothing demotable — the gated wash (condense-via-gate, human-adjudicated) is the next lever; RE-TIER never auto-condenses${stayed}`, env, kept };
+      const why = kept.map((k) => ` ${show(k.path)}: ${k.reason}`).join('');
+      return { ok: false, refused: true, reason: `over-arm but nothing demotable — the gated wash (condense-via-gate, human-adjudicated) is the next lever; RE-TIER never auto-condenses${stayed}${why}`, env, kept };
     }
 
     // NAMED DIVERGENCE (one-flock: RE-TIER carries NO estate.runBudget, unlike
@@ -1220,11 +1307,18 @@ export function runRetier({
     const robbedTx = stolen('the transaction', untouched());
     if (robbedTx) return robbedTx;
     // 29fd fire 696 (F695-1): read BEFORE the commit records its reading, so a rollback below can put these back.
-    const r = applyPlan({ projectRoot, roots, actions, sessionId, origin: 'wizard-cut', approvedDrops, fullPass: false }, { home, now, projectRoot });
+    const r = applyPlan({ projectRoot, roots, actions, sessionId, origin: 'wizard-cut', approvedDrops, fullPass: false }, { home, now, projectRoot, whole: true });
     // A robbed or unsettled transaction may already have deleted topics, so their archive copies stay (removing them would leave no copy).
     if (!r.ok) {
       if (r.robbed || r.unsettled) return { ...r, env, kept, error: `${r.error} RE-TIER kept its ${gzWritten.length} archive copy(ies) in ${archiveDir}.` };
       const stayed = rmGz();
+      if (r.leftOut) { // refused before the first write: said in RE-TIER's own words
+        const held = r.flagged.map((f) => ({ f, st: over.find((o) => samePath(path.dirname(f.path), o.st.dir)).st }));
+        const flagged = held.map(({ f, st }) => ({ path: f.path, reason: wayOn(f.path, f.kind, st.label) }));
+        const waiting = over.length > new Set(held.map(({ st }) => st)).size;
+        const others = waiting ? ` The other stores are not at fault: they wait for ${held.map(({ f, st }) => `${show(path.basename(f.path))} of ${whose(st.label)}`).join(' and ')}.` : '';
+        return { ok: false, env, kept, flagged, error: `RE-TIER is one move, and ${flagged.length} file(s) of it cannot be written. Nothing was changed.${others}${stayed}` };
+      }
       return { ...r, env, kept, ...(stayed ? { error: `${r.error}${stayed}` } : {}) };
     }
     const afterCommit = (what) => `the transaction had committed and ${what}; the snapshot ${r.snapshotDir} holds every original and the ${gzWritten.length} archive copy(ies) stay in ${archiveDir} (no rollback ran: compare the store against the snapshot by hand)`;
@@ -1250,6 +1344,33 @@ export function runRetier({
     // token) is gone by construction; this catch stays defense in depth
     // against any OTHER error surfacing here, same rollback, no thrown
     // exception escaping a "committed" run.
+    // `cause` is why the committed run is taken back; every file that is not put back is named.
+    const takeBack = (cause, extra) => {
+      const leftFiles = [];
+      const failed = rollbackFromSnapshot(r.snapshotDir, createdPaths, roots, postsOfActions(actions), leftFiles, postTextsOfActions(actions)); // ORDER 1192: the files left as they are
+      const stayed = rmGz();
+      const named = leftFiles.length ? `; left as they are: ${leftFiles.map((f) => `${show(f.path)} (${f.reason})`).join('; ')}` : '';
+      return {
+        ok: false,
+        rolledBack: failed === 0 ? true : 'partial',
+        ...extra,
+        ...(leftFiles.length ? { leftFiles } : {}),
+        error: `${cause} — run rolled back${failed ? ` (${failed} restore or removal failure(s) — check snapshot ${r.snapshotDir}${named})` : ''}${stayed}`,
+        // grad7 ruling Root D: applyPlan's own per-file refusals (e.g. a bin-stash failure) are real diagnostic context, not something the rollback erases.
+        flagged: r.flagged || [],
+      };
+    };
+    // THE COUNT: of each store by itself, read from the disk, every line stands at least as often as it did
+    let short = 0;
+    for (const { st, overflowPath, before } of moves) {
+      const after = [st.indexPath, overflowPath].map((f) => repoReadOutcome(f, st.dir, MAX_DOC_BYTES).buf);
+      short += after.every(Boolean) ? linesShort(before, after.map((b) => b.toString('utf8'))).length : linesShort(before, []).length;
+    }
+    if (short) {
+      const robbedCount = stolen('the rollback', afterCommit(`${short} line(s) could not be counted back`));
+      if (robbedCount) return robbedCount;
+      return takeBack(`${short} line(s) could not be counted back in the index and ${OVERFLOW_BASENAME}`, { short });
+    }
     let misses;
     const forceProbeMiss = __testHooks.forceProbeMiss;
     try {
@@ -1257,38 +1378,14 @@ export function runRetier({
     } catch (e) {
       const robbedThrow = stolen('the rollback', afterCommit(`the top-anchor survival probe threw (${e.message})`));
       if (robbedThrow) return robbedThrow;
-      const leftFiles = [];
-      const failed = rollbackFromSnapshot(r.snapshotDir, createdPaths, roots, postsOfActions(actions), leftFiles, postTextsOfActions(actions)); // ORDER 1192: the files left as they are
-      const stayed = rmGz();
-      return {
-        ok: false,
-        rolledBack: failed === 0 ? true : 'partial',
-        ...(leftFiles.length ? { leftFiles } : {}),
-        error: `top-anchor survival probe THREW (${e.message}) — run rolled back${failed ? ` (${failed} restore or removal failure(s) — check snapshot ${r.snapshotDir})` : ''}${stayed}`,
-        // grad7 ruling Root D: applyPlan's own per-file refusals (e.g. a
-        // bin-stash failure) describe what happened during the now-rolled-
-        // back apply — real diagnostic context, not something the rollback
-        // erases. Both rollback-failure returns below used to drop it.
-        flagged: r.flagged || [],
-      };
+      return takeBack(`top-anchor survival probe THREW (${e.message})`);
     }
     if (misses.length) {
-      // `roots` = the resolved over-store dirs (already realpath-contained); the
-      // snapshot's originals + this run's created overflow files all live inside
-      // them, so they pass the H1 containment while a tampered manifest can't.
+      // `roots` = the resolved over-store dirs (already realpath-contained); the snapshot's originals + this run's created overflow
+      // files all live inside them, so they pass the H1 containment while a tampered manifest can't.
       const robbedMiss = stolen('the rollback', afterCommit(`the top-anchor survival probe missed ${misses.length} of ${anchors.length} anchor(s)`));
       if (robbedMiss) return { ...robbedMiss, anchorMisses: misses };
-      const leftFiles = [];
-      const failed = rollbackFromSnapshot(r.snapshotDir, createdPaths, roots, postsOfActions(actions), leftFiles, postTextsOfActions(actions)); // ORDER 1192: the files left as they are
-      const stayed = rmGz();
-      return {
-        ok: false,
-        rolledBack: failed === 0 ? true : 'partial',
-        anchorMisses: misses,
-        ...(leftFiles.length ? { leftFiles } : {}),
-        error: `top-anchor survival probe FAILED (${misses.length} of ${anchors.length} anchors unresolved) — run rolled back${failed ? ` (${failed} restore or removal failure(s) — check snapshot ${r.snapshotDir})` : ''}${stayed}`,
-        flagged: r.flagged || [], // grad7 ruling Root D — see the sibling throw-path return above
-      };
+      return takeBack(`top-anchor survival probe FAILED (${misses.length} of ${anchors.length} anchors unresolved)`, { anchorMisses: misses });
     }
 
     // dig rows AFTER deletes + probe (row-follows-bytes: a crash here only
@@ -1375,7 +1472,7 @@ function retierReportBody(res) {
   const lines = [];
   const moved = res.stores.reduce((n, s) => n + s.movedLines, 0);
   const arch = res.stores.reduce((n, s) => n + s.topicsArchived, 0);
-  lines.push(`[CoalWash] RE-TIER — ${res.stores.length} store(s) re-tiered: ${moved} index line(s) demoted (lossless) + ${arch} unreferenced topic(s) archived byte-exact · nothing summarized, nothing deleted`);
+  lines.push(`[CoalWash] RE-TIER — ${res.stores.length} store(s) re-tiered: ${moved} index line(s) moved to ${OVERFLOW_BASENAME}${moved ? ', counted back on disk' : ''} + ${arch} unreferenced topic(s) archived byte-exact`);
   for (const s of res.stores) {
     lines.push(`  ${escapeRawControls(String(s.label))}: index ~${s.indexTokensBefore} -> ~${s.indexTokensAfter} tok${s.shortfall ? ' (still over fill — the gated wash is the next lever)' : ''} · ${s.topicsArchived} topic(s) -> archive`);
   }

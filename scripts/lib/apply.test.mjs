@@ -3776,10 +3776,10 @@ test('CWK-081 A4 FOURTH TENSE: applyPlan\'s CODE-READ input census is PINNED —
     ['actions', 'approvedDrops', 'fullPass', 'origin', 'roots', 'sessionId'],
     'plan.* moved — re-adjudicate the new field against A4 before touching this pin');
   assert.deepStrictEqual(c.opts,
-    ['cwd', 'home', 'isPlaceholder', 'keepSnapshots', 'now', 'platform', 'projectRoot', 'txDir'],
+    ['cwd', 'home', 'isPlaceholder', 'keepSnapshots', 'now', 'platform', 'projectRoot', 'txDir', 'whole'],
     'opts.* moved — this is the exact case the A4 note used to say nothing fires on');
   assert.deepStrictEqual(c.ambient, ['Date.now()', 'os.homedir()', 'process.cwd()'], 'the ambient channel moved');
-  assert.strictEqual(c.plan.length + c.opts.length, 14, '14 CODE-READ named inputs (6 plan + 8 opts, all read) — the figure the A4 note publishes');
+  assert.strictEqual(c.plan.length + c.opts.length, 15, '15 CODE-READ named inputs (6 plan + 9 opts, all read) — the figure the A4 note publishes');
 });
 
 // THE TRUST ANCHOR, pinned from the other side: `plan.projectRoot` is RECEIVED
@@ -7966,4 +7966,76 @@ test('a cut beside a move says no line numbers', (t) => {
   assert.strictEqual(r.ok, true, JSON.stringify(r));
   const [row] = listBin(proj, STORE_OLD_NAME);
   assert.ok(!row.lines, JSON.stringify(row));
+});
+
+// ---------------------------------------------------------------------------
+// opts.whole: a plan that is one move
+// ---------------------------------------------------------------------------
+
+function wholeFixture(body) {
+  const { proj, store } = sandbox();
+  const first = path.join(store, 'first.md');
+  const second = path.join(store, 'second.md');
+  write(first, 'one plain line\nanother plain line\n');
+  write(second, 'a second file\nwith two lines\n');
+  const plan = planFor(proj, store, [
+    { type: 'rewrite', path: first, content: 'one plain line\nanother plain line\nand one more\n' },
+    { type: 'rewrite', path: second, content: 'a second file\nwith two lines\nand one more\n' },
+  ]);
+  const before = () => [first, second].map((f) => fs.readFileSync(f).toString('base64'));
+  try { body({ proj, first, second, plan, before }); } finally { clean(proj); }
+}
+
+for (const [kind, arrange, opts] of [
+  ['bytes', ({ second }) => fs.appendFileSync(second, '\0\n'), {}],
+  ['pin', ({ second, plan }) => { write(second, '---\nname: never closed\n'); plan.actions[1] = { type: 'delete', path: second }; }, {}],
+  ['keep', ({ proj, second }) => assert.strictEqual(recordKeep(proj, { target: 'second.md:k', reason: 'user-adjudicated', anchor: 'words that are not there any more', anchorFile: second }).ok, true), {}],
+  ['placeholder', () => {}, { isPlaceholder: (p) => path.basename(p) === 'second.md' }],
+]) {
+  test(`whole: one action left out (${kind}) refuses every action, and the file is named with its kind`, () => wholeFixture((fx) => {
+    arrange(fx);
+    const before = fx.before();
+    const r = apply(fx.plan, { ...opts, whole: true });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.leftOut, true, r.error);
+    assert.deepStrictEqual(fx.before(), before, 'no file changed');
+    assert.deepStrictEqual(r.flagged.map((f) => [path.basename(f.path), f.kind]), [['second.md', kind]]);
+  }));
+}
+
+test('whole: absent, one action left out leaves the others to apply', () => wholeFixture(({ first, second, plan }) => {
+  fs.appendFileSync(second, '\0\n');
+  const r = apply(plan);
+  assert.strictEqual(r.ok, true, r.error);
+  assert.match(fs.readFileSync(first, 'utf8'), /and one more/);
+}));
+
+test('whole: a failed write puts the files back from the last written to the first; absent, from the first', () => {
+  for (const [whole, order] of [[true, ['b.md', 'a.md']], [false, ['a.md', 'b.md']]]) {
+    const { proj, store } = sandbox();
+    const at = (n) => path.join(store, n);
+    for (const n of ['a.md', 'b.md', 'c.md']) write(at(n), `${n} line\n`);
+    const put = [];
+    const realRm = fs.rmSync;
+    fs.rmSync = (p, o) => { if (path.resolve(String(p)) === at('c.md')) throw Object.assign(new Error('held'), { code: 'EPERM' }); return realRm(p, o); };
+    __testHooks.onFence = (where) => { const m = /^restoring (.*) \(the rollback/.exec(where); if (m) put.push(path.basename(m[1])); };
+    try {
+      const r = apply(planFor(proj, store, [
+        { type: 'rewrite', path: at('a.md'), content: 'a.md line\nmore\n' },
+        { type: 'rewrite', path: at('b.md'), content: 'b.md line\nmore\n' },
+        { type: 'delete', path: at('c.md') },
+      ], { approvedDrops: [] }), { whole });
+      assert.strictEqual(r.ok, false, 'the delete was refused');
+      assert.deepStrictEqual(put, order);
+    } finally { fs.rmSync = realRm; __testHooks.onFence = null; clean(proj); }
+  }
+});
+
+test('samePath: one file under two spellings, and two files', () => {
+  const { proj, store } = sandbox();
+  try {
+    write(path.join(store, 'one.md'), 'x\n');
+    assert.strictEqual(applyLib.samePath(path.join(store, 'one.md'), path.join(store, '.', 'one.md')), true);
+    assert.strictEqual(applyLib.samePath(path.join(store, 'one.md'), path.join(store, 'two.md')), false);
+  } finally { clean(proj); }
 });

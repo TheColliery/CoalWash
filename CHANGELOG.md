@@ -2,6 +2,19 @@
 
 All notable changes to CoalWash are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/) (the version lives in `.claude-plugin/plugin.json`).
 
+## [2.0.1] - 2026-12-29
+
+A security fix; update now, on every system
+
+### Security
+
+- A security fix; update now, on every system. We know of no use of it.
+
+### Changed
+
+- A RE-TIER run is one move: where one file of the plan cannot be written, it changes none and says why. If it has to stop after its first write and cannot put a file back, it says so and names the snapshot that holds the old text.
+- RE-TIER says entries have moved only after it has counted them back from the disk. Where the count does not close, it puts the files back, under the same rule.
+
 ## [2.0.0] - 2026-12-28
 
 The free pass only reports and changes no file; update now, on every system
