@@ -18,9 +18,9 @@ const HOOK = path.join(REPO, 'hooks', 'coalwash-conductor.js');
 const { isAffectedNode: pinAffected } = createRequire(import.meta.url)('./lib/node-notice.cjs');
 const PIN = pinAffected(process.versions.node) ? ['--import', "data:text/javascript,Object.defineProperty(process.versions,'node',{value:'26.15.1',configurable:true})"] : [];
 
-const OPENING = 'With no network, or no answer from step 1, say so and name the update of step 2 for later (the command, or on a file-copy install the copy), without asking for it now; step 3 needs no network. Never assume git, a network or a version.';
+const OPENING = 'With no network, or no answer from step 1, say so and name the update of step 2 for later (the command, or on a file-copy install the copy), without asking for it now; step 3 needs no network. Never assume a network or a version.';
 const STEP_1 = [
-  "1. **Check.** Read the newest published version from the repository's GitHub releases page or API. If only git is at hand, change to your home folder first (in cmd with `cd /d \"%USERPROFILE%\"`) and, only if that worked, run `git --git-dir=/dev/null ls-remote --refs --tags --sort=-v:refname https://github.com/TheColliery/CoalWash.git` there, in the same shell call; in PowerShell or cmd on Windows, run the same line with `--git-dir=NUL` instead. Never run it from the folder of the project you are working in; where that is your home folder, do not ask git: step 1 has no answer.",
+  "1. **Check.** Read the newest published version at `https://api.github.com/repos/TheColliery/CoalWash/releases/latest` (its `tag_name`), with your web-fetch tool, or with `curl` where you have none. Run no `git` for this check, from any folder. If that address gives no answer, step 1 has no answer.",
   "   Compare the newest `vX.Y.Z` with the `version` in the installed plugin's own `.claude-plugin/plugin.json` (the plugin's folder, never the project's).",
 ].join('\n');
 const HOOK_FIRST = '[CoalWash] [self-update due] Offer the update check; on a yes, do steps 1 and 2 of the /coalwash:update command (`commands/update.md` in the plugin\'s folder) as they are written there, and check in no other way. With no network, or no answer from step 1, say so and name the update of step 2 for later (the command, or on a file-copy install the copy), without asking for it now. The hook only scheduled this.';
@@ -30,6 +30,10 @@ for (const rel of [path.join('commands', 'update.md'), path.join('plugin', 'comm
     const text = fs.readFileSync(path.join(REPO, rel), 'utf8').replace(/\r\n/g, '\n');
     assert.ok(text.includes(OPENING), 'the opening paragraph from "With no network" on');
     assert.ok(text.includes(STEP_1), 'step 1, its "Check." sentence and its "Compare" line');
+    // The opening and step 1 as printed: the word git stands once, in "Run no `git` for this check".
+    const printed = [OPENING, STEP_1].join('\n');
+    assert.deepStrictEqual(printed.match(/\bgit\b/g), ['git'], 'the word git once, in the Check sentence');
+    assert.ok(printed.includes('Run no `git` for this check'), 'the Check sentence says run no git');
   });
 }
 
