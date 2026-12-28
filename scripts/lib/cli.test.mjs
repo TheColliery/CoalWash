@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gauge, gaugeLine, measureOnly, recover, recoverLine } from './cli.mjs';
-import { FAT_BIN_NAME, STORE_OLD_NAME, recordBinItem, listBin } from './tailings.mjs';
+import { FAT_BIN_NAME, STORE_OLD_NAME, recordBinItem } from './tailings.mjs';
 import { snapshotOnFirstWrite } from './writeguard.mjs';
 import { stateFallbackPath, loadState } from './caliper.mjs';
 

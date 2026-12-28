@@ -8,7 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execSync, spawnSync } from 'node:child_process';
 import { gitEnv } from './git-env.mjs';
-import { gauge, recover } from './cli.mjs';
+import { recover } from './cli.mjs';
 import { createHash } from 'node:crypto';
 import { applyPlan as rawApplyPlan, recoverDangling, acquireLock, sweepSnapshots, isPinned, txDirFor, LOCK_STALE_MS, LOCK_READ_WAIT_MS, verifySnapshot, sniffUnrewritable, globalLockPath, deadLinkLine, __testHooks, writeDurable } from './apply.mjs';
 // Every plan of these tests is one of the paid pass (a plan with no origin is the free pass, which writes nothing).
