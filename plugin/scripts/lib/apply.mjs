@@ -59,7 +59,7 @@ import os from 'node:os';
 import crypto from 'node:crypto'; // U7: CSPRNG suffix for every write temp (zero-dep builtin)
 import { spawnSync } from 'node:child_process'; // the one optional `git ls-files` (gitLsFiles): R14 D3's recovery check and fire 59's tracked-folder check; never a hook path
 import { gitEnv } from './git-env.mjs'; // the room's one GIT_*-stripping helper (CWK-133), shipped since R14 D3
-import { checkFidelity, inventoryDropKeys, readFrontmatter, frontmatterBlockParse } from './fidelity-gate.mjs';
+import { lineDrops, checkFidelity, inventoryDropKeys, readFrontmatter, frontmatterBlockParse } from './fidelity-gate.mjs';
 // findProjectRoot: the room's ONE trusted-anchor idiom (cli.mjs/recoverDangling
 // derive projectRoot from cwd through it, never from untrusted plan/journal data).
 import { claudeBaseDir, projectRootFor, touchesClaudeBase, canonicalOrNull, volumeCaseFolds, readRepoFileBounded, repoReadOutcome, REPO_READ_FLAGS, MAX_CONFIG_BYTES, MAX_DOC_BYTES } from './config-load.mjs';
@@ -82,7 +82,7 @@ import { keepsForGate, globalKeepsPath, KEEPS_NAME } from './keeps.mjs';
 // to sweepSnapshots below, same fail-silent discipline (a bin failure must
 // never block the wash it runs alongside). 0h: recordBinItem is fed from the
 // COMMIT below — applyPlan is the one choke-point every cut flows through
-// (Quick/Force/wizard all apply through here), so wiring it here wires every
+// (every wash applies through here), so wiring it here wires every
 // cut site at once.
 import { sweepFatBin, sweepStoreOld, recordBinItem, FAT_BIN_NAME, STORE_OLD_NAME } from './tailings.mjs';
 import { TIER1_KEEP_ALL_MS } from './retention.mjs'; // the keep-all floor, for the cap-conflict receipt line (never restate the number)
@@ -90,7 +90,7 @@ import { TIER1_KEEP_ALL_MS } from './retention.mjs'; // the keep-all floor, for 
 // from the session gauge's cached verdict (caliper state; zero new I/O
 // beyond one small state read). caliper imports only config-load/jsonc, so
 // this adds no module cycle.
-import { loadState, markFullClean, recordPostWash, lineCounts } from './caliper.mjs';
+import { loadState, markFullClean } from './caliper.mjs';
 // Wikilink-orphan advisory (the git filter-branch cross-reference lesson):
 // ONE reference-detection implementation, shared with RE-TIER — never
 // duplicated. NOTE the same deliberate module-cycle shape as keeps.mjs/
@@ -445,15 +445,50 @@ export function fsyncDirBestEffort(dir) {
 // a second name on it. The one caller (the rewrite step) calls writeDurable
 // directly; the #57 EXDEV invariant moved with the rename that owns it.
 
-// 0h: what a rewrite CUT — the lines present in the gated original and
-// absent from the rewritten text (blank lines skipped; set-membership, so a
-// merely MOVED line is not "removed"). Line granularity is deliberate: the
-// Quick rules are line-structural and the wizard shrink drops wording by the
-// line; the byte-perfect whole-store undo stays the snapshot's job — the bin
-// is the browsable per-item graveyard, not a second snapshot.
+// 0h: what a rewrite CUT, for the bin: every line of the original that is not in place in the new text, blank lines too,
+// each with its own line end, and their numbers in the old file. Put back at those numbers, the lines of a rewrite that
+// only cut give the old file byte for byte. `at` is null where a line moved and no number can be said.
 function removedLines(origText, newText) {
-  const next = new Set(String(newText).split(/\r?\n/));
-  return String(origText).split(/\r?\n/).filter((l) => l.trim() && !next.has(l));
+  const split = (text) => {
+    const parts = String(text).split(/(\r?\n)/); // line, end, line, end, ...
+    const out = [];
+    for (let k = 0; k < parts.length; k += 2) {
+      if (parts[k] || parts[k + 1]) out.push({ text: parts[k], end: parts[k + 1] || '', key: parts[k].trim() ? parts[k].trimEnd() : parts[k], at: k / 2 + 1 }); // a blank line is a line, as it is spelled
+    }
+    return out;
+  };
+  const old = split(origText);
+  const next = split(newText);
+  const count = (list) => list.reduce((m, l) => m.set(l.key, (m.get(l.key) || 0) + 1), new Map());
+  const before = count(old);
+  const after = count(next);
+  const left = new Map(before); // copies of each line still ahead in the original
+  const unmet = new Map(); // line -> indexes of the original that met no line of the rewrite
+  const gone = []; // indexes of the original whose text is not in place as it was
+  let j = 0;
+  old.forEach((l, i) => {
+    while (j < next.length && !left.get(next[j].key)) j++; // a line of the rewrite that nothing ahead can meet
+    if (j < next.length && next[j].key === l.key) {
+      if (next[j].text !== l.text) gone.push(i); // its end spaces alone went
+      j++;
+    } else if (unmet.has(l.key)) {
+      unmet.get(l.key).push(i);
+    } else {
+      unmet.set(l.key, [i]);
+    }
+    left.set(l.key, left.get(l.key) - 1);
+  });
+  let told = true;
+  for (const [key, n] of before) {
+    const went = n - (after.get(key) || 0);
+    if (went <= 0) continue;
+    const at = unmet.get(key) || [];
+    if (at.length > went) told = false; // more like lines are out of place than went: a move, so no number is said
+    for (let k = at.length - went; k < at.length; k++) gone.push(at[k]); // one by one: a long list is never spread
+  }
+  gone.sort((x, y) => x - y);
+  const text = gone.map((i) => old[i].text + old[i].end).join(''); // each line with its own end
+  return { text, at: told ? gone.map((i) => old[i].at) : null };
 }
 
 // SHARED whitespace-normalized substring survival — grad7 ruling Root B: the
@@ -509,7 +544,7 @@ function textSurvives(needle, haystacks, normHaystacks) {
 // ---------------------------------------------------------------------------
 // wikilink-orphan advisory (post-apply, NEVER a block) — the git
 // filter-branch cross-reference lesson: RE-TIER's unreferencedTopics() keeps
-// a still-referenced topic in the tree, but the ordinary Quick/Full plan path
+// a still-referenced topic in the tree, but the ordinary plan path
 // had no equivalent — a plan could delete a topic some SURVIVING file still
 // points at ([[wikilink]] / name mention) with no signal. A deliberate delete
 // is legitimate, so this only earns ONE advisory line on the receipt.
@@ -1040,12 +1075,9 @@ export function ensureSelfIgnore(dir) {
 //     interleave writes to the same global file, which a per-project lock
 //     alone cannot see.
 //   sessionId?: string,
-//   origin?: 'program-cut'|'wizard-cut' (def 'program-cut') — 0h bin routing:
-//     which graveyard this plan's cuts land in. Program cuts (Quick/Force
-//     structural rules) ride the default -> FAT bin; a WIZARD-tier plan
-//     (deletes, shrink rewrites) declares 'wizard-cut' -> the wizard bin
-//     (store.old). Anything else folds to 'program-cut' (recordBinItem's own
-//     rule — garbage never persists).
+//   origin: 'wizard-cut' — a plan of the paid pass; its cuts go to the wizard
+//     bin (store.old). Any other value, or none, is the free pass, which writes
+//     nothing: a plan with an action is refused.
 // }
 // Delete/merge authorization is PLAN-SOURCED, not a separate flag: a delete
 // action present in actions[] is authorized by having come from the
@@ -1069,7 +1101,7 @@ export function ensureSelfIgnore(dir) {
 // and both build the SAME trusted-root set from the same project anchor. Until
 // this was extracted, only applyPlan carried the two guards in front of that
 // derivation — so recoverDangling was applyPlan WITHOUT THE GUARDS. A
-// repo-shipped `.claude/coalwash/journal.json`, reached through `cli.mjs gauge`
+// repo-shipped `.claude/coalwash/journal.json`, reached through `cli.mjs recover`
 // (Step 0 of every run, and the /stats front door), could therefore ride a
 // home-collapsed or config-territory anchor into restoring attacker bytes over
 // ~/.claude/settings.json and rmSync-ing ~/.ssh — exit 0, and the journal is
@@ -1459,6 +1491,9 @@ export function applyPlan(plan, opts = {}) {
       if (a.expectedOrig !== undefined && typeof a.expectedOrig !== 'string') return { ok: false, error: `expectedOrig must be a string when provided: ${a.path}` };
     }
 
+    // THE FREE PASS WRITES NOTHING: only a plan of the paid pass changes a file. An unnamed or unknown origin is the free pass.
+    if (plan.origin !== 'wizard-cut') return { ok: false, error: 'the free pass changes no file: put the change in a plan of the paid Full pass (origin "wizard-cut"), which names what it cuts' };
+
     // ---- containment: realpath-and-contain BOTH sides, fail-closed ----
     const physRoots = roots.map((r) => physicalOrNull(r)).filter(Boolean);
     if (physRoots.length !== roots.length) return { ok: false, error: 'containment: a declared root does not resolve (fail-closed)' };
@@ -1666,7 +1701,7 @@ export function applyPlan(plan, opts = {}) {
       };
       // 4b (main's ruling): either store (project or global) that exists but cannot be read, or cannot be parsed, STOPS the wash
       // here, before the snapshot and the first write, with one named error: a protection that could not be read is never read as
-      // "nothing to protect". Absent (ENOENT) stays "no keeps". Every cut reaches this line: Quick, Full and the force run through
+      // "nothing to protect". Absent (ENOENT) stays "no keeps". Every cut reaches this line: every wash runs through
       // applyPlan, RE-TIER through retier.mjs's applyPlan call, and the hooks run no cut of their own (Phoenix #5).
       const storeReads = [keepsForGate(path.join(txDir, KEEPS_NAME), txDir), keepsForGate(globalKeepsPath(home), null)]; // E2-4: the project store contained to txDir
       const unread = storeReads.filter((s) => s.error).map((s) => s.error);
@@ -1755,6 +1790,17 @@ export function applyPlan(plan, opts = {}) {
         if (!approvedDrops.has(`${d.type}:${d.value}`)) unapproved.push(`${a.phys} — ${d.type}: ${d.value}${d.survivor ? ` (survives only as ${d.survivor})` : ''}${d.occurrences ? ` (${d.occurrences.orig} mention(s) -> ${d.occurrences.kept}; the value itself survives)` : ''}`);
       }
     }
+    // THE PAID PASS'S LINE (fidelity-gate.mjs lineDrops): `line-drop:<how many may go>:<the line>`.
+    const origOf = (a) => (typeof a.expectedOrig === 'string' ? a.expectedOrig : a.origBuf.toString('utf8'));
+    const lineLoss = lineDrops(actionable.filter((a) => a.type === 'rewrite').map(origOf), actionable.filter((a) => a.type !== 'delete').map((a) => a.content));
+    const mayGo = new Map();
+    for (const e of approvedDrops) {
+      const m = /^line-drop:(\d+):(.*)$/s.exec(String(e));
+      if (m) mayGo.set(m[2].replace(/[ \t\r]+$/, ''), Number(m[1]));
+    }
+    for (const d of lineLoss.repeated) {
+      if (!((mayGo.get(d.key) ?? 0) >= d.lost)) unapproved.push(`line-drop:${d.lost}:${d.key} (${d.before - d.after < d.lost ? 'a copy went into or out of code' : `${d.before} copies -> ${d.after}`})`);
+    }
     // H3: a DELETE (or a merge = delete-src + rewrite-dst) also drops the removed
     // file's structured tokens — the rewrite loop above never sees them, so a
     // merge could silently drop a link/number a rewrite would block. Account for
@@ -1815,7 +1861,7 @@ export function applyPlan(plan, opts = {}) {
     // fire 122 (INSPECT 121 M121-1): the fence reads THREE states. Only a FOREIGN token is a theft. A lock file that stays
     // unreadable through the retries (readLockState) stops the run too, since this run can no longer prove it holds the
     // store, but its refusal says what happened: no other run is known to hold the lock, the journal is still this run's,
-    // and the next gauge rolls the store back from the snapshot. Both refusals keep `robbed` (callers keep every copy on
+    // and `cli.mjs recover` rolls the store back from the snapshot. Both refusals keep `robbed` (callers keep every copy on
     // it) and add `lockLost: 'stolen' | 'unreadable'`.
     let landed = null;
     let committed = false;
@@ -1832,8 +1878,8 @@ export function applyPlan(plan, opts = {}) {
       if (!lost) return;
       const done = landed ? landed.filter((s) => s.status === 'done').length : 0;
       const journalFate = lost.state === 'unreadable'
-        ? `the journal on disk is still this run's, so the next gauge (recoverDangling) rolls the store back from that snapshot once this lock is stale (about ${staleWait(LOCK_STALE_MS)}), or at once if it is removed by hand${done === landed?.length ? ', undoing steps that had all landed' : ''}`
-        : "the journal on disk is this run's until the new holder writes its own over it (while it is still this run's, the next recoverDangling rolls the store back from that snapshot; once it is replaced, compare the store against the snapshot by hand)";
+        ? `the journal on disk is still this run's, so cli.mjs recover rolls the store back from that snapshot once this lock is stale (about ${staleWait(LOCK_STALE_MS)}), or at once if it is removed by hand${done === landed?.length ? ', undoing steps that had all landed' : ''}`
+        : "the journal on disk is this run's until the new holder writes its own over it (while it is still this run's, `cli.mjs recover` rolls the store back from that snapshot; once it is replaced, compare the store against the snapshot by hand)";
       const state = stateOverride
         || (committed ? `every step landed and was committed; only the post-commit housekeeping that had not run yet (old-snapshot retention, the bin recovery copies, the Full-clean record) was skipped, and the snapshot ${snapDir} still holds every original`
         : landed ? `${done} of ${landed.length} step(s) had landed and the rest never ran; the snapshot ${snapDir} holds every original, and ${journalFate}`
@@ -1854,14 +1900,14 @@ export function applyPlan(plan, opts = {}) {
       // ---- T-36H-G1: a new run refuses to start while a kept or unfinished journal stands. Its snapshot is the only record of the
       // originals an interrupted run left, and this run's own journal would replace it (the loss T-36B-L1 closes for the replay).
       // Refused here, before the first snapshot or journal write, with the journal and its snapshot left as they are; the recovery
-      // (gauge) settles a journal, never this run. The read is the one the sweep below uses (readTxJournal).
+      // (`cli.mjs recover`) settles a journal, never this run. The read is the one the sweep below uses (readTxJournal).
       const pending = readTxJournal(txDir);
       if (pending.kind === 'dangling' || pending.kind === 'unreadable') {
         const state = pending.kind === 'dangling' ? `status '${pending.status}'` : `unreadable (${pending.why})`;
         // ORDER 1251, R3: the lines the journal records as taken out and that no live target holds are named here too (the line's other two notes are as before).
         const recorded = pending.kind === 'dangling' && Array.isArray(pending.carriedRecord) && pending.carriedRecord.length > 0;
         const pendingNamed = pending.kind === 'dangling' ? namedLines(pending.snapshotOnly, recorded ? recordedLinesInNoLiveFile(pending.carriedRecord, liveTargetsIn(pending.steps, trustedRoots, snapTextsOf(pending.snapDir, txDir))) : []) : [];
-        return { ok: false, refusedDanglingJournal: true, error: `a kept or unfinished journal stands at ${journalPath} (${state}): this run is refused and wrote no journal or snapshot; the journal and its snapshot are left as they are. Run the recovery (gauge) to settle them, or read them by hand${snapshotOnlyNote(pendingNamed)}${recordCutNote(pending.carriedRecordCuts)}${unreadableCarrierNote(pending.unreadableCarriers)}}` };
+        return { ok: false, refusedDanglingJournal: true, error: `a kept or unfinished journal stands at ${journalPath} (${state}): this run is refused and wrote no journal or snapshot; the journal and its snapshot are left as they are. Run cli.mjs recover to settle them, or read them by hand${snapshotOnlyNote(pendingNamed)}${recordCutNote(pending.carriedRecordCuts)}${unreadableCarrierNote(pending.unreadableCarriers)}}` };
       }
       fence('the preflight snapshot retention');
       sweepSnapshots(txDir, opts.keepSnapshots == null ? KEEP_SNAPSHOTS : opts.keepSnapshots, pending);
@@ -1913,20 +1959,18 @@ export function applyPlan(plan, opts = {}) {
         return { ok: false, flagged, error: `snapshot folder: ${snapDir} already exists or cannot be created (${e && e.code}) — refusing before the first snapshot byte; CoalWash writes a snapshot only into a folder it has just created` };
       }
       const manifest = [];
-      const preCounts = {}; // 717: the pre-wash line counts of each washed file, read from its snapshot copy (caliper lineCounts)
       let n = 0;
       for (const a of actionable) {
         if (a.type === 'create') continue; // nothing to snapshot
         const snapName = `f${n++}`;
         // CWK-137 F-8: the one re-read of a plan target NOT routed through the bounded read, on purpose. It is a kernel-side copy
-        // (the copy itself is kernel-side; the line counts read below are a second read of that same copy, 717), and its result is judged by `verifySnapshot` a few lines below, which reads BOTH sides
+        // (the copy itself is kernel-side), and its result is judged by `verifySnapshot` a few lines below, which reads BOTH sides
         // bounded at MAX_DOC_BYTES: a target that grew past the staging bound since staging is refused there
         // ("unverifiable: ... over-bound") before any mutation. Routing the copy through a buffered read would only add a second
         // bounded read and replace this copy's durability path. Named in the census as the one RESIDUAL_REREAD member.
         fs.copyFileSync(a.phys, path.join(snapDir, snapName));
         const fd = fs.openSync(path.join(snapDir, snapName), 'r+');
         try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-        preCounts[a.phys] = lineCounts(fs.readFileSync(path.join(snapDir, snapName)));
         manifest.push({ snap: snapName, original: a.phys });
       }
       writeDurable(path.join(snapDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
@@ -2233,10 +2277,6 @@ export function applyPlan(plan, opts = {}) {
         return journalUnrecorded ? { ...res, journalUnrecorded, error: withSentence(res.error, journalUnrecorded) } : res;
       }
 
-      // ---- after the commit: clear the WAL, sweep old snapshots (keep the newest N) ----
-      // 29fd: the only place a wash records its post-wash reading (caliper
-      // recordPostWash). A rolled-back or torn run never reaches this line.
-      recordPostWash(home, projectRoot, preCounts);
       fence('removing the committed journal', `every step landed and the commit record was written; the committed journal stays on disk unless another run has since written its own over it (the next recoverDangling clears a committed one), and the post-commit housekeeping (old-snapshot retention, the bin recovery copies, the Full-clean record) was skipped; the snapshot ${snapDir} still holds every original`);
       try { fs.rmSync(journalPath, { force: true }); } catch {}
       fence('the post-commit snapshot retention');
@@ -2244,9 +2284,8 @@ export function applyPlan(plan, opts = {}) {
 
       // ---- bin population (0h "BIN POPULATION WIRING") — AFTER the commit,
       // so only cuts that actually LANDED are recorded (a rolled-back run cut
-      // nothing; the catch above returns before reaching here). Routing per
-      // plan.origin: program cuts (Quick/Force, the default) -> FAT bin;
-      // wizard cuts (deletes + shrink wording) -> the wizard bin (store.old).
+      // nothing; the catch above returns before reaching here). Only a plan of the
+      // paid pass reaches this line, so every row goes to the wizard bin (store.old).
       // Content = the gated baseline (baseBuf — what the plan was derived
       // from AND byte-verified on disk at mutation time by the external-
       // writer guard): a delete banks the whole file, a rewrite banks its
@@ -2257,8 +2296,7 @@ export function applyPlan(plan, opts = {}) {
       // lock genuinely still held) and return null, and this loop used to
       // discard that return outright — the cut would land on disk with NO
       // recovery copy and NO report line, indistinguishable from a clean run.
-      const binName = plan.origin === 'wizard-cut' ? STORE_OLD_NAME : FAT_BIN_NAME;
-      const binOrigin = plan.origin === 'wizard-cut' ? 'wizard-cut' : 'program-cut';
+      const binRows = []; // { path, id }: the receipt says which row holds what went
       // CWK-081 H1 — how many actions actually REMOVED content. This loop
       // already derives that per action for the bin (`cut`); counting it costs
       // one integer and is the evidence the Full-clean record needs below.
@@ -2277,11 +2315,15 @@ export function applyPlan(plan, opts = {}) {
         // copy the user can recover. A REWRITE banks its removed LINES, which
         // are text this codebase derived by diffing text; a string is the honest
         // type there and recordBinItem encodes it once, at the boundary.
-        const cut = a.type === 'delete' ? a.baseBuf : removedLines(a.baseBuf.toString('utf8'), a.content).join('\n');
+        const went = a.type === 'delete' ? null : removedLines(a.baseBuf.toString('utf8'), a.content);
+        const cut = went ? went.text : a.baseBuf;
         if (!cut.length) continue;
-        removedCount++; // CWK-081 H1: this action removed something
-        removedFrom.add(a.phys); // CWK-081 (b): and THIS is the file it removed it from
-        const binId = recordBinItem(projectRoot, binName, { content: cut, original: a.phys, origin: binOrigin, now, trackedChecked: true, onLockLeft: (n) => binLockNotes.push(n) }); // the folder was checked once above (fire 59) · 29k F452-B
+        if (!went || went.text.trim()) { // blank lines alone are not the content a Full-tier pass is recorded for
+          removedCount++; // CWK-081 H1: this action removed something
+          removedFrom.add(a.phys); // CWK-081 (b): and THIS is the file it removed it from
+        }
+        const binId = recordBinItem(projectRoot, STORE_OLD_NAME, { content: cut, original: a.phys, origin: 'wizard-cut', lines: went ? went.at : null, now, trackedChecked: true, onLockLeft: (n) => binLockNotes.push(n) }); // the folder was checked once above (fire 59) · 29k F452-B
+        if (binId !== null) binRows.push({ path: a.phys, id: binId });
         if (binId === null) {
           flagged.push({
             path: a.phys,
@@ -2377,8 +2419,9 @@ export function applyPlan(plan, opts = {}) {
       // this function ONLY inside comments. 29h F415-1 then added opts.platform: on
       // the AG route it narrows the trusted outer gate to the project root and moves
       // the anchor to the .git root (findAgProjectRoot). The derived-anchor home-swallow
-      // guard holds on the moved anchor (INSPECT 432 H1). The count is 13 CODE-READ
-      // named inputs (5 plan + 8 opts, all read) plus plan.projectRoot, named and never
+      // guard holds on the moved anchor (INSPECT 432 H1). The count is 14 CODE-READ
+      // named inputs (6 plan + 8 opts, all read; plan.fullPass only keeps a run from
+      // being recorded as a Full pass) plus plan.projectRoot, named and never
       // read: the trust anchor above derives the root from `opts.projectRoot ||
       // projectRootFor(...)`, and plan.projectRoot never reaches it.
       // It is still an INPUT (a forger puts it in PLAN.json), so it belongs in the
@@ -2424,12 +2467,12 @@ export function applyPlan(plan, opts = {}) {
       // Post-commit and fail-silent by construction (same discipline as the
       // advisory above): a state-write failure must never un-commit a run that
       // already succeeded — it only costs the next crossing one ask.
-      if (plan.origin === 'wizard-cut' && removedCount > 0) {
+      if (removedCount > 0) {
         fence('the Full-clean record');
-        try { markFullClean(home, projectRoot, now, plan.sessionId, [...removedFrom]); } catch { /* never un-commits */ }
+        if (plan.fullPass !== false) try { markFullClean(home, projectRoot, now, plan.sessionId, [...removedFrom]); } catch { /* never un-commits */ }
       }
 
-      return { ok: true, applied: actionable.length, snapshotDir: snapDir, flagged, deadLinks, deadLinkLine: deadLinkLine(deadLinks), binConflicts, binMismatches };
+      return { ok: true, applied: actionable.length, snapshotDir: snapDir, flagged, deadLinks, deadLinkLine: deadLinkLine(deadLinks), binConflicts, binMismatches, singleLines: lineLoss.single, binRows };
     })(); } finally {
       leftLocks = [[txLockPath, lockLeftNote(txLockPath, lock.release(), LOCK_STALE_MS)], ...(globalLock ? [[globalLockPath(home), lockLeftNote(globalLockPath(home), globalLock.release(), LOCK_STALE_MS)]] : []), ...binLockNotes.map((note) => [path.join(projectRoot, '.claude', 'coalwash'), note])].filter(([, note]) => note); // 29k F452-B: a bin-lock note is named by the bin folder that holds the lock; its own text names the lock file
       lockLeft = leftLocks.map(([, note]) => note).join(' ') || null;
@@ -2495,6 +2538,11 @@ function readTxJournal(txDir) {
   if (bad) return { kind: 'unreadable', why: bad };
   if (j.status === 'committed' || j.status === 'rolled-back') return { kind: 'terminal', status: j.status };
   return { kind: 'dangling', status: String(j.status), snapDir: String(j.snapDir || ''), snapshotOnly: j.snapshotOnly, carriedRecord: j.carriedRecord, carriedRecordCuts: j.carriedRecordCuts, steps: j.steps };
+}
+// A look only: true where the journal of a run that did not finish stands (or one that cannot be read). It writes nothing.
+export function cutOffRun(projectRoot) {
+  const { kind } = readTxJournal(path.join(projectRoot, '.claude', 'coalwash'));
+  return kind === 'dangling' || kind === 'unreadable';
 }
 export function sweepSnapshots(txDir, keep = KEEP_SNAPSHOTS, known = null) {
   try {
@@ -2567,7 +2615,7 @@ function recoverDanglingHeld(projectRoot, opts, held) {
     // does in applyPlan, and until this call existed it decided NOTHING here. The
     // gate is the same primitive both doors run (trustedRootsForAnchor), never a
     // copy — see its comment for why a paste was the wrong fix. No trustedAnchor:
-    // the caller derived this root from cwd (cli.mjs gauge), so it takes the
+    // the caller derived this root from cwd (cli.mjs recover), so it takes the
     // fail-closed reading of both legs.
     // 29i F435-1: the platform narrows the trusted outer gate exactly as it does for applyPlan (the AG route trusts the project root only).
     const anchorGate = trustedRootsForAnchor(projectRoot, home, { platform: opts.platform });

@@ -15,16 +15,13 @@ function ktok(n) {
 
 // One-line RESULT surface (beta.12 item 2 — MEMORY.md "DISPLAY FORMAT FINAL"
 // / "COLLAPSED TO ONE SENTENCE EVER"): the single line CoalWash speaks after
-// EVERY wash — a big clean, a small clean, the autonomous broom, the FULL
-// force-run, all the SAME template, only the numbers differ.
+// EVERY wash — a big clean or a small one, the SAME template, only the numbers
+// differ.
 //
 // ALWAYS SPEAKS — กฎเหล็ก (USER 2026-07-25). This REVERSES the beta.12 trim
 // ("cutting nothing is SILENCE", returns null, per the user's own
-// "แค่นี้พอ...การมีใบเสร็จมันรกด้วย"). The reversal is deliberate and the
-// reason is the loop above it: once the OBESE sweep re-fires on every new fat
-// inflow, a silent zero-cut run is indistinguishable from a run that never
-// happened, and the user cannot tell a working autopilot from a dead one. A
-// zero line is the proof of life. NEVER reintroduce the null return.
+// "แค่นี้พอ...การมีใบเสร็จมันรกด้วย"). A silent zero-cut run cannot be told from
+// a run that never happened. NEVER reintroduce the null return.
 //
 // Canonical form is the user's: `ตัดไขมัน X tok (−Y%)` — TWO numbers, which is
 // also what SKILL.md always claimed ("ONE line, two numbers") while the code
@@ -132,7 +129,7 @@ function fidelityPassLine(approved) {
 //   when?: ISO date string,
 //   beforeBytes, afterBytes,                    — whole class-B store (deterministic)
 //   alwaysBeforeTokens, alwaysAfterTokens,      — the every-session cost (~est)
-//   oneTimeCostTokens?,                         — this run's spend (~est; 0 for a pure-mechanical Quick)
+//   oneTimeCostTokens?,                         — this run's spend (~est; 0 when nothing was spent)
 //   removed, trimmed, kept, flaggedKept?,       — counts
 //   gatePass: bool, gateDrops?: number,
 //   approvedDrops?: string[],                   — CWK2-062: the plan's own "type:value"
@@ -140,7 +137,6 @@ function fidelityPassLine(approved) {
 //     checked and, when this is non-empty, the count and the drops (at most
 //     FIDELITY_LISTED_MAX named, then "+N more"). The gate proves no STRUCTURED
 //     token dropped; it says nothing about prose facts, so no line claims it.
-//   breakEvenSessions?: number,
 //   dryRun?: bool,
 //   pendingUserKeeps?: number,                  — board #129: count of keeps.mjs's
 //     pendingUserKeeps(loadKeeps(...)) — a keep whose own reason names the
@@ -157,8 +153,7 @@ export function buildReceipt(r) {
   const savedPerSession = (r.alwaysBeforeTokens || 0) - (r.alwaysAfterTokens || 0);
   lines.push(`always-loaded: ~${ktok(r.alwaysBeforeTokens || 0)} -> ~${ktok(r.alwaysAfterTokens || 0)} tok/session (~est) · saves ~${ktok(Math.max(0, savedPerSession))} tok/session`);
   if (r.oneTimeCostTokens != null) {
-    const be = r.breakEvenSessions;
-    lines.push(`one-time cost: ~${ktok(r.oneTimeCostTokens)} tok (~est) · break-even: ${be == null || !Number.isFinite(be) ? 'n/a' : `~${Math.ceil(be)} session(s)`}`);
+    lines.push(`one-time cost: ~${ktok(r.oneTimeCostTokens)} tok (~est)`);
   }
   lines.push(`removed ${r.removed || 0} · trimmed ${r.trimmed || 0} · kept ${r.kept || 0}${r.flaggedKept ? ` · flagged-kept ${r.flaggedKept}` : ''}`);
   // Degrade to "unknown" when the gate field was never provided — undefined/
@@ -169,6 +164,9 @@ export function buildReceipt(r) {
     : r.gatePass
       ? fidelityPassLine(Array.isArray(r.approvedDrops) ? r.approvedDrops : [])
       : `fidelity gate: FAIL — ${r.gateDrops || '?'} drop(s); the apply is BLOCKED until every drop is restored`);
+  // The paid pass's own count (apply.mjs singleLines, binRows): lines that stood once ask for no name, so they are counted here.
+  if (r.singleLines > 0) lines.push(`${r.singleLines} line(s) that stood once went with no name`);
+  for (const row of Array.isArray(r.binRows) ? r.binRows : []) lines.push(`cut from ${quoteShownPath(row.path)}, in the bin: restore ${escapeRawControls(String(row.id))}`);
   // wikilink-orphan advisory (apply.mjs deadLinkLine — one line, never a
   // block): present only when a deleted topic is still referenced.
   if (r.deadLinkLine) lines.push(r.deadLinkLine);

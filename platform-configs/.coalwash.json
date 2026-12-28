@@ -1,14 +1,9 @@
 {
-  // Master switch. auto = the session-start gauge measures class-B footprint
-  // and arms the Stop hook by ceiling: LEAN silent · OBESE runs the free
-  // mechanical Quick pass automatically under standing consent, no ask · FULL
-  // force-runs the same Quick pass unconditionally, and only if the store is
-  // STILL over FULL afterwards does the Stop hook ask, once, to open the Full
-  // (semantic) wizard, the one consent in the system · a capacity-wall FULL
-  // with certain fat is force-run like any FULL; one with ~no certain fat
-  // skips the force and asks the Full-tier consent until a Full pass has
-  // removed something this episode, then speaks an advisory, never a wash ·
-  // every cut snapshot-backed and revertible.
+  // Master switch. auto = the session-start gauge measures class-B footprint;
+  // the Stop hook speaks only when the store is over the machine's capacity
+  // line, to ask once for the paid Full (semantic) pass, or after such a pass
+  // removed something this episode, to say what can be moved out. No pass runs
+  // by itself, and the free pass changes no file.
   // manual = gauge silent, you run /coalwash yourself; off = no wash, archive or
   // RE-TIER run, by hand or ambient, and no hooks (the write guard included); /coalwash:stats,
   // the restores and the read-only commands still work. A word is compared
@@ -37,25 +32,22 @@
   // existing value still validates rather than failing.
   "fatMultiple": 2.0,
 
-  // Clean-to depth target as % of capacity. Agent guidance for the wash's
-  // clean-to depth (references/method.md §3) — NOT the anti-flap hysteresis
-  // (that job is caliper.mjs's fat Schmitt trigger, task #4/v1.0.0: arm at
-  // FAT_ARM_TOKENS, disarm at FAT_REARM_TOKENS); no band-math reads this key
-  // today. An out-of-range value degrades to the default on read.
+  // Clean-to depth target as % of capacity. Agent guidance for the paid pass
+  // (references/method.md §3); nothing in the gauge reads this key. An
+  // out-of-range value degrades to the default on read.
   "targetPercent": 3,
 
   // Per-file size cap in KB before a class-B file is flagged oversize
   // (25 = the Claude Code memory-index cap class).
   "fileMaxSizeKb": 25,
 
-  // Default run tier. quick = the free mechanical pass (flags exact-duplicate
-  // fat, empty tables/headings, possible dead links — no model ever reads
-  // the content; clearing what it finds is a hand edit or the wizard, not an
-  // auto-cut); full = the paid semantic pass (always asked as a separate
+  // Default run tier. quick = the free pass (it reads, counts and names
+  // repeats, blank runs, index entries whose file is gone and sizes; it writes
+  // nothing); full = the paid semantic pass (always asked as a separate
   // consent, never auto).
   "quickVsFull": "quick",
 
-  // Trade-secret mode: true = the SKILL contract runs Quick-only and skips
+  // Trade-secret mode: true = the SKILL contract runs the free report only and skips
   // the semantic tier (deep defrag disabled) — agent-honored, not a
   // code-enforced transmission block; the flag itself can't be weakened by
   // a project config once set globally.
@@ -71,19 +63,12 @@
   // Days between self-update checks/reminders (1-365; out-of-range clamps to 14 on read).
   "updateCheckDays": 14,
 
-  // exercisePerBand: read-tolerated, NO runtime effect. The conductor's OBESE
-  // and FULL branches are fixed (OBESE = the automatic Quick pass; FULL = the
-  // force-run Quick pass, then the once-per-crossing wizard ask) and never
-  // read this key; it stays in the schema so an existing value degrades
-  // quietly. Changing it changes nothing today. (obese/full key by the
-  // DESTINATION band; the shipped values are quick / full.)
+  // exercisePerBand: read-tolerated, NO runtime effect. It stays in the schema
+  // so an existing value degrades quietly.
   "exercisePerBand": { "obese": "quick", "full": "full" },
 
-  // NOTE (0m): there is deliberately NO forceMode key — force at FULL is
-  // non-optional by design (the Windows critical-space-maintenance model;
-  // safety lives in UNDO — snapshot + rollback + bins — and the receipt is
-  // the surfacing). A legacy config still carrying forceMode is tolerated
-  // and ignored. The skill's whole power switch is coalwashMode: "off".
+  // A legacy config still carrying forceMode is tolerated and ignored. The
+  // skill's whole power switch is coalwashMode: "off".
 
   // Extra path PREFIXES (relative to their own project/global root, forward
   // slashes) auto-declared MANAGED — a sync-owned pack (e.g. a shared rules
@@ -127,7 +112,7 @@
   "estate": { "compressAfterDays": 14, "purgeAfterDays": 180, "deleteCold": false, "archiveDir": "", "indexEnabled": true, "maxGenerations": 10, "digCrush": { "singleFileTok": 35000, "pileTok": 58000, "fileCount": 6 }, "runBudget": { "maxSessionsPerRun": 25, "maxBytesPerRun": 524288000 } },
 
   // RE-TIER envelope (the wizard's FOURTH choice; wizard-only, never a
-  // hook/band/BMI trigger). A +/- BAND around targetTokens, never a locked
+  // hook or band trigger). A +/- BAND around targetTokens, never a locked
   // value (the SSD watermark-pair law):
   // targetTokens: the per-store hot memory-index target (500-6250; 4125 = the
   //   cross-AI Tier-1 index-cap median — CC 6250 hard / Letta 10000 / Zep 625 /
@@ -153,7 +138,7 @@
 
   // CWK-057 SCAN-SCOPE OVERRIDE — one key lifts every cut on what is SEEN.
   // true = the 262144 B always-loaded read budget is lifted, so no
-  // always-loaded entry is skipped for budget and its certain fat is measured
+  // always-loaded entry is skipped for budget and its repeats and blank runs are named
   // instead of counting as muscle by default (an entry whose read FAILS still
   // contributes nothing — that path is unchanged), and the full always-loaded
   // path list is kept in state (the 200-path cap on the Stop hook's cheap

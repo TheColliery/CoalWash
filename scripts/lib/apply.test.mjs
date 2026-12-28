@@ -8,9 +8,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execSync, spawnSync } from 'node:child_process';
 import { gitEnv } from './git-env.mjs';
-import { gauge } from './cli.mjs';
+import { recover } from './cli.mjs';
 import { createHash } from 'node:crypto';
-import { applyPlan, recoverDangling, acquireLock, sweepSnapshots, isPinned, txDirFor, LOCK_STALE_MS, LOCK_READ_WAIT_MS, verifySnapshot, sniffUnrewritable, globalLockPath, deadLinkLine, __testHooks, writeDurable } from './apply.mjs';
+import { applyPlan as rawApplyPlan, recoverDangling, acquireLock, sweepSnapshots, isPinned, txDirFor, LOCK_STALE_MS, LOCK_READ_WAIT_MS, verifySnapshot, sniffUnrewritable, globalLockPath, deadLinkLine, __testHooks, writeDurable } from './apply.mjs';
+// Every plan of these tests is one of the paid pass (a plan with no origin is the free pass, which writes nothing).
+const applyPlan = (plan, opts) => rawApplyPlan(plan && typeof plan === 'object' && plan.origin === undefined ? { ...plan, origin: 'wizard-cut' } : plan, opts);
 import { recordKeep, recordGlobalKeep, loadKeeps, keepsPath, globalKeepsPath } from './keeps.mjs';
 import { FAT_BIN_NAME, STORE_OLD_NAME, recordBinItem, listBin, restoreFromBin, __testHooks as tailHooks } from './tailings.mjs';
 import { HORIZON_MS, retentionPlan } from './retention.mjs';
@@ -1027,7 +1029,7 @@ test('grad6 F1: a bin-stash failure is a VISIBLE flag, never silent — the muta
   try {
     const A = path.join(store, 'a.md');
     write(A, 'plain content, no structured tokens');
-    const binDir = path.join(txDirFor(proj), 'fat-bin');
+    const binDir = path.join(txDirFor(proj), 'store.old');
     fs.mkdirSync(binDir, { recursive: true });
     // acquireLock judges staleness by the lock file's mtime alone, and the bin lock's window is 5 s: planted an hour ahead on
     // its row and its mtime, the lock reads live for the whole run on any runner, with no wait.
@@ -1049,7 +1051,7 @@ test('fire 63: a bin-stash failure that is NOT the lock is flagged without blami
   try {
     const A = path.join(store, 'a.md');
     write(A, 'plain content, no structured tokens');
-    fs.mkdirSync(path.join(txDirFor(proj), 'fat-bin', '.gitignore'), { recursive: true }); // the catch-all cannot be put in place
+    fs.mkdirSync(path.join(txDirFor(proj), 'store.old', '.gitignore'), { recursive: true }); // the catch-all cannot be put in place
     const r = apply(planFor(proj, store, [{ type: 'delete', path: A }]));
     assert.strictEqual(r.ok, true, JSON.stringify(r));
     const f = (r.flagged || []).find((x) => /bin-stash failed/.test(x.reason));
@@ -1804,7 +1806,7 @@ test('applyPlan preflight ALSO sweeps the bins: an over-horizon fat-bin item is 
 // actually LANDED are recorded — a rolled-back run banks nothing.
 // ---------------------------------------------------------------------------
 
-test('0h: a committed program-cut plan banks each rewrite\'s REMOVED LINES and each delete\'s WHOLE content in the FAT bin', () => {
+test('0h: a committed plan banks each rewrite\'s REMOVED LINES and each delete\'s WHOLE content in the wizard bin', () => {
   const { proj, store } = sandbox();
   try {
     const f1 = path.join(store, 'f1.md');
@@ -1817,13 +1819,13 @@ test('0h: a committed program-cut plan banks each rewrite\'s REMOVED LINES and e
       { type: 'create', path: path.join(store, 'f3.md'), content: 'new file' },
     ]));
     assert.strictEqual(r.ok, true, r.error);
-    const items = listBin(proj, FAT_BIN_NAME);
+    const items = listBin(proj, STORE_OLD_NAME);
     assert.strictEqual(items.length, 2, 'one item per cut file; the create banks nothing');
     const byOriginal = new Map(items.map((i) => [path.basename(i.original), i]));
-    assert.deepStrictEqual(restoreFromBin(proj, FAT_BIN_NAME, byOriginal.get('f1.md').id), Buffer.from('cut line one\ncut line two', 'utf8'), 'the rewrite banks exactly its removed lines');
-    assert.deepStrictEqual(restoreFromBin(proj, FAT_BIN_NAME, byOriginal.get('f2.md').id), Buffer.from('whole file to delete', 'utf8'), 'the delete banks the whole file');
-    for (const i of items) assert.strictEqual(i.origin, 'program-cut', 'default origin routes as a program cut');
-    assert.strictEqual(listBin(proj, STORE_OLD_NAME).length, 0, 'nothing leaks into the wizard bin');
+    assert.deepStrictEqual(restoreFromBin(proj, STORE_OLD_NAME, byOriginal.get('f1.md').id), Buffer.from('cut line one\ncut line two', 'utf8'), 'the rewrite banks exactly its removed lines');
+    assert.deepStrictEqual(restoreFromBin(proj, STORE_OLD_NAME, byOriginal.get('f2.md').id), Buffer.from('whole file to delete', 'utf8'), 'the delete banks the whole file');
+    for (const i of items) assert.strictEqual(i.origin, 'wizard-cut', 'every wash is a paid one');
+    assert.strictEqual(listBin(proj, FAT_BIN_NAME).length, 0, 'nothing leaks into the fat bin');
   } finally { clean(proj); }
 });
 
@@ -2634,7 +2636,7 @@ test('P8 base, legacy state: a lastVerdict WITHOUT storeTotalBytes sweeps horizo
     const r = apply(planFor(proj, store, [{ type: 'rewrite', path: f1, content: 'still plain prose\n' }]), { home });
     assert.strictEqual(r.ok, true, r.error);
     // All three seeded items survive (the run banks its own cut too — ignore it).
-    for (const id of ids) assert.ok(restoreFromBin(proj, FAT_BIN_NAME, id), `${id} survives: no measured store on record -> cap inert -> horizon-only; self-heals at the next gauge`);
+    for (const id of ids) assert.ok(restoreFromBin(proj, FAT_BIN_NAME, id), `${id} survives: no measured store on record -> cap inert -> horizon-only; self-heals at recover`);
   } finally { clean(proj, home); }
 });
 
@@ -2656,7 +2658,7 @@ test('cap-conflict reaches the receipt: an unsatisfiable bin cap (young items al
     assert.strictEqual(r.binConflicts.length, 1, 'exactly the conflicted bin reports');
     assert.ok(/store\.old/.test(r.binConflicts[0]), 'the line names the bin');
     assert.ok(/48h/.test(r.binConflicts[0]) && /budget/.test(r.binConflicts[0]), 'the line names the floor and the budget — the config conflict is stated, not silently resolved');
-    assert.strictEqual(listBin(proj, STORE_OLD_NAME).length, 2, 'nothing young died for the cap');
+    assert.strictEqual(listBin(proj, STORE_OLD_NAME).length, 3, 'nothing young died for the cap (the two, and this run\'s own cut line)');
 
     // Control: no bins at all -> empty conflicts array, same field shape.
     const { proj: proj2, store: store2 } = sandbox();
@@ -2874,9 +2876,9 @@ test('G3-3: a deleted non-UTF-8 file restores from the bin BYTE-IDENTICAL', () =
     fs.writeFileSync(ctrl, ctrlBytes);
     const r = apply(planFor(proj, store, [{ type: 'delete', path: probe }, { type: 'delete', path: ctrl }]));
     assert.strictEqual(r.ok, true, r.error);
-    const byName = new Map(listBin(proj, FAT_BIN_NAME).map((i) => [path.basename(String(i.original)), i.id]));
-    const got = restoreFromBin(proj, FAT_BIN_NAME, byName.get('ANSI.md'));
-    const gotCtrl = restoreFromBin(proj, FAT_BIN_NAME, byName.get('ASCII.md'));
+    const byName = new Map(listBin(proj, STORE_OLD_NAME).map((i) => [path.basename(String(i.original)), i.id]));
+    const got = restoreFromBin(proj, STORE_OLD_NAME, byName.get('ANSI.md'));
+    const gotCtrl = restoreFromBin(proj, STORE_OLD_NAME, byName.get('ASCII.md'));
     assert.deepStrictEqual(Buffer.from(gotCtrl), ctrlBytes, 'CONTROL: the ASCII sibling deleted in the SAME call round-trips exactly');
     assert.deepStrictEqual(Buffer.from(got), probeBytes, 'the recovery net must hand back the bytes it was given, not a transcode of them');
   } finally { clean(proj); }
@@ -3549,18 +3551,6 @@ test("CWK-081: a committed origin:'wizard-cut' plan that REMOVED something recor
   } finally { clean(proj, home); }
 });
 
-test('CWK-081 control (non-vacuity): a DEFAULT (program-cut) plan records no Full clean — the mechanical tier never adjudicated anything', () => {
-  const { proj, store } = sandbox();
-  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwa-home-')));
-  try {
-    const f = path.join(store, 'program.md');
-    write(f, 'dup line\ndup line');
-    const r = apply(planFor(proj, store, [{ type: 'rewrite', path: f, content: 'dup line' }]), { home, now: 777 });
-    assert.strictEqual(r.ok, true, r.error);
-    assert.strictEqual(loadState(proj, home).fullCleanAt, undefined, 'Quick/Force is the MECHANICAL tier — it proves duplicates, it judges nothing');
-  } finally { clean(proj, home); }
-});
-
 // CWK-081 residue (b), COVERAGE — the stamp said a Full pass ran and said
 // nothing about WHAT it covered, so a plan touching one file of three minted
 // the same eligibility as one that judged the whole store (INSPECT cell C1,
@@ -3783,13 +3773,13 @@ test('CWK-081 A4 FOURTH TENSE: applyPlan\'s CODE-READ input census is PINNED —
   const src = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'apply.mjs'), 'utf8');
   const c = inputCensus(src, 'applyPlan');
   assert.deepStrictEqual(c.plan,
-    ['actions', 'approvedDrops', 'origin', 'roots', 'sessionId'],
+    ['actions', 'approvedDrops', 'fullPass', 'origin', 'roots', 'sessionId'],
     'plan.* moved — re-adjudicate the new field against A4 before touching this pin');
   assert.deepStrictEqual(c.opts,
     ['cwd', 'home', 'isPlaceholder', 'keepSnapshots', 'now', 'platform', 'projectRoot', 'txDir'],
     'opts.* moved — this is the exact case the A4 note used to say nothing fires on');
   assert.deepStrictEqual(c.ambient, ['Date.now()', 'os.homedir()', 'process.cwd()'], 'the ambient channel moved');
-  assert.strictEqual(c.plan.length + c.opts.length, 13, '13 CODE-READ named inputs (5 plan + 8 opts, all read) — the figure the A4 note publishes (29h F415-1 added opts.platform)');
+  assert.strictEqual(c.plan.length + c.opts.length, 14, '14 CODE-READ named inputs (6 plan + 8 opts, all read) — the figure the A4 note publishes');
 });
 
 // THE TRUST ANCHOR, pinned from the other side: `plan.projectRoot` is RECEIVED
@@ -4719,7 +4709,7 @@ test('fire 119: a rollback robbed of its lock stops too, before its next restore
     write(d, 'delta\nkeep\n');
     return { proj, home, a, c, d, plan: planFor(proj, store, [
       { type: 'rewrite', path: a, content: 'alpha\n' }, { type: 'create', path: c, content: 'gamma\n' }, { type: 'rewrite', path: d, content: 'delta\n' },
-    ]) };
+    ], { approvedDrops: ['line-drop:2:keep'] }) };
   };
   // ORDER 1192 (CW-157): d is the third step, never written before the abort, so the rollback no longer restores it and passes no fence for it.
   const prefixes = (fx) => [`restoring ${fx.a} (the rollback after: external writer`, 'removing the created file(s) (the rollback after: external writer', "the rollback's journal record (the rollback after: external writer"];
@@ -4818,7 +4808,7 @@ test('fire 122: a lock file unreadable for a moment mid-run (EBUSY for 3 reads) 
   } finally { clean(fx.proj, fx.home); }
 });
 
-test('fire 122: a lock file that stays unreadable stops the run with an honest refusal, never "another CoalWash run took over", and leaves the lock; the next gauge rolls the store back', () => {
+test('fire 122: a lock file that stays unreadable stops the run with an honest refusal, never "another CoalWash run took over", and leaves the lock; recover rolls the store back', () => {
   const fx = unreadableFixture('p');
   try {
     const { r } = applyWithFault(fx, 'step 2 of 3', {});
@@ -4829,12 +4819,12 @@ test('fire 122: a lock file that stays unreadable stops the run with an honest r
     assert.ok(r.error.includes(`lock unreadable: this transaction could not read its own project lock file ${fx.lockPath} for about 1 second(s) (EBUSY)`), r.error);
     assert.ok(r.error.includes('another program may be holding it open (an indexer, antivirus or sync client)'), r.error);
     assert.ok(r.error.includes('stopped before step 2 of 3') && r.error.includes('1 of 3 step(s) had landed'), r.error);
-    assert.ok(r.error.includes("the journal on disk is still this run's, so the next gauge (recoverDangling) rolls the store back from that snapshot once this lock is stale"), r.error);
+    assert.ok(r.error.includes("the journal on disk is still this run's, so cli.mjs recover rolls the store back from that snapshot once this lock is stale"), r.error);
     assert.ok(!r.error.includes('undoing steps that had all landed'), 'only 1 of 3 had landed');
     assert.ok(r.lockLeft && r.lockLeft.includes(`The lock file ${fx.lockPath} could not be read to confirm it is this run's own (EBUSY), so it was left in place`), JSON.stringify(r));
     assert.ok(r.error.endsWith(r.lockLeft), 'the refusal says the lock was left');
     assert.strictEqual(fs.existsSync(fx.lockPath), true, 'a lock it cannot prove is its own is never deleted');
-    // 29j F450-1 (ruling 1): the lock this run left is FRESH, so the next gauge defers, touching nothing, until it goes stale.
+    // 29j F450-1 (ruling 1): the lock this run left is FRESH, so recover defers, touching nothing, until it goes stale.
     const storeBefore = fs.readFileSync(fx.a, 'utf8');
     const rec = recoverDangling(fx.proj, { home: fx.home });
     assert.strictEqual(rec.deferred, true, JSON.stringify(rec));
@@ -4845,7 +4835,7 @@ test('fire 122: a lock file that stays unreadable stops the run with an honest r
   } finally { clean(fx.proj, fx.home); }
 });
 
-test('fire 122: a lock unreadable at the commit record says the next gauge will undo steps that had all landed', () => {
+test('fire 122: a lock unreadable at the commit record says recover will undo steps that had all landed', () => {
   const fx = unreadableFixture('c');
   try {
     const { r } = applyWithFault(fx, 'the commit record', {});
@@ -4869,7 +4859,7 @@ test('fire 122: the release retries a lock file unreadable for a moment, so a tr
 test('fire 122: a release that still cannot read the lock leaves it in place and the finished run says so', () => {
   const fx = unreadableFixture('l');
   try {
-    const { r } = applyWithFault(fx, 'the bin recovery copies', { skip: 1 });
+    const { r } = applyWithFault(fx, 'the Full-clean record', { skip: 1 });
     assert.strictEqual(r.ok, true, 'the wash itself landed and committed');
     assert.ok(r.lockLeft && r.lockLeft.includes('so it was left in place: a later run defers until it goes stale (30 minutes)'), JSON.stringify(r));
     assert.ok(r.flagged.some((f) => f.path === fx.lockPath && f.reason === r.lockLeft), 'and flags it on the receipt');
@@ -5002,7 +4992,7 @@ test('N125-1: after a finished wash, each lock left behind is flagged under its 
   write(g, 'global content\nkeep\n');
   // the last fence reads the project lock and then the global one (skip 1); from then on the global lock cannot be read
   const fault = faultLockReads(globalLockPath(home), { skip: 1 });
-  __testHooks.onFence = (w) => { if (w === 'the bin recovery copies') fault.armed = true; };
+  __testHooks.onFence = (w) => { if (w === 'the Full-clean record') fault.armed = true; };
   try {
     const r = apply(planFor(proj, store, [{ type: 'rewrite', path: g, content: 'global content\n', scope: 'global' }]), { home });
     fault.restore();
@@ -6142,16 +6132,16 @@ function failingRenames(t) {
   });
   return failing;
 }
-const nextGauge = (proj) => gauge({ cwd: proj, home: SANDBOX_HOME }).recover;
+const runRecover = (proj) => recover({ cwd: proj, home: SANDBOX_HOME });
 
-test('T-36B-L1: the next gauge leaves a file the user edited after the journal was kept, keeps the journal and names the file', () => {
+test('T-36B-L1: recover leaves a file the user edited after the journal was kept, keeps the journal and names the file', () => {
   const { proj, store } = sandbox();
   try {
     const { a, b, journal } = keptPartial(proj, store, folderAtB); // real filesystem: no mock
     removeTree(b);
     write(b, 'b original'); // the obstruction is gone and b holds its original: only a will differ
     write(a, 'a: the user wrote this after the journal was kept');
-    const rec = nextGauge(proj);
+    const rec = runRecover(proj);
     assert.strictEqual(fs.readFileSync(a, 'utf8'), 'a: the user wrote this after the journal was kept', JSON.stringify(rec));
     assert.ok(fs.existsSync(journal), 'the journal is kept');
     assert.strictEqual(rec.recovered, 'none');
@@ -6165,10 +6155,10 @@ test('T-36B-L1: a kept journal over untouched files still replays, also after a 
   try {
     const failing = failingRenames(t);
     const { a, b, c, journal } = keptPartial(proj, store, (n, p) => { if (n === 'b') failing.add(p); });
-    const still = nextGauge(proj); // the restore of b still fails
+    const still = runRecover(proj); // the restore of b still fails
     assert.strictEqual(still.recovered, 'partial', JSON.stringify(still));
     failing.clear();
-    const done = nextGauge(proj);
+    const done = runRecover(proj);
     assert.strictEqual(done.recovered, 'rolled-back', JSON.stringify(done));
     for (const [p, n] of [[a, 'a'], [b, 'b'], [c, 'c']]) assert.strictEqual(fs.readFileSync(p, 'utf8'), `${n} original`);
     assert.strictEqual(fs.existsSync(journal), false);
@@ -6197,12 +6187,12 @@ for (const [label, change] of [
         const { a, b, journal } = keptPartial(proj, store, (n, p) => { if (n === 'b' || (byRecovery && n === 'a')) failing.add(p); });
         if (byRecovery) {
           failing.delete(a);
-          assert.strictEqual(nextGauge(proj).recovered, 'partial');
+          assert.strictEqual(runRecover(proj).recovered, 'partial');
         }
         assert.strictEqual(fs.readFileSync(a, 'utf8'), 'a original', 'premise: a was restored');
         failing.clear();
         if (change(a, proj) === false) { t.skip('this volume cannot make a directory link'); return; }
-        const rec = nextGauge(proj);
+        const rec = runRecover(proj);
         assert.strictEqual(rec.recovered, 'none', JSON.stringify(rec));
         assert.deepStrictEqual(rec.refusedChanged, [a]);
         assert.strictEqual(fs.readFileSync(b, 'utf8'), 'b washed', 'no partial replay: b is not written either');
@@ -6220,7 +6210,7 @@ test('T-36B-L1: a journal with no fingerprint (an older version) is not replayed
     write(b, 'b washed');
     const old = JSON.parse(fs.readFileSync(journal, 'utf8'));
     fs.writeFileSync(journal, JSON.stringify({ ...old, steps: old.steps.map(({ post, ...s }) => s) }));
-    const rec = nextGauge(proj);
+    const rec = runRecover(proj);
     assert.strictEqual(rec.recovered, 'none', JSON.stringify(rec));
     assert.deepStrictEqual(rec.refusedChanged, [a, b, path.join(store, 'c.md')]);
     assert.match(rec.error, /unverifiable/);
@@ -6255,7 +6245,7 @@ test('T-36B-L1: a kept journal over an untouched delete and an untouched create 
     assert.strictEqual(fs.existsSync(gone), false, 'premise: still deleted');
     assert.strictEqual(fs.existsSync(made), true, 'premise: still created');
     failing.clear();
-    const rec = nextGauge(proj);
+    const rec = runRecover(proj);
     assert.strictEqual(rec.recovered, 'rolled-back', JSON.stringify(rec));
     assert.strictEqual(fs.readFileSync(gone, 'utf8'), 'gone original');
     assert.strictEqual(fs.existsSync(made), false);
@@ -6291,7 +6281,7 @@ for (const how of ['kept', 'crash-left']) {
     try {
       const { made, journal } = keptCreate(proj, store, how);
       write(made, 'the user wrote this at the created path');
-      const rec = nextGauge(proj);
+      const rec = runRecover(proj);
       assert.strictEqual(rec.recovered, 'none', JSON.stringify(rec));
       assert.deepStrictEqual(rec.refusedChanged, [made]);
       assert.strictEqual(fs.readFileSync(made, 'utf8'), 'the user wrote this at the created path');
@@ -6306,7 +6296,7 @@ for (const how of ['kept', 'crash-left']) {
       write(path.join(dir, 'keep.md'), 'keep');
       fs.rmSync(made, { force: true });
       try { fs.symlinkSync(dir, made, 'junction'); } catch { t.skip('this volume cannot make a directory link'); return; } // a junction needs no privilege on Windows; the type is ignored elsewhere
-      const rec = nextGauge(proj);
+      const rec = runRecover(proj);
       assert.strictEqual(rec.recovered, 'none', JSON.stringify(rec));
       assert.deepStrictEqual(rec.refusedChanged, [made]);
       assert.ok(fs.lstatSync(made).isSymbolicLink(), 'the link is still there');
@@ -6333,13 +6323,13 @@ test('T-36B-L1: a target unreadable at keep time keeps its fingerprint; while un
       if (n === 'c') unreadable.add(path.join(store, 'b.md'));
     });
     failing.clear();
-    const held = nextGauge(proj);
+    const held = runRecover(proj);
     assert.strictEqual(held.recovered, 'none', JSON.stringify(held));
     assert.deepStrictEqual(held.refusedChanged, [b]);
     assert.ok(held.error.includes(`${JSON.stringify(b)} (unverifiable: it cannot be read)`), held.error);
     unreadable.clear();
     assert.strictEqual(fs.readFileSync(b, 'utf8'), 'b washed', 'premise: b still holds what the run wrote');
-    const done = nextGauge(proj);
+    const done = runRecover(proj);
     assert.strictEqual(done.recovered, 'rolled-back', JSON.stringify(done));
     assert.strictEqual(fs.readFileSync(b, 'utf8'), 'b original');
   } finally { clean(proj); }
@@ -6355,7 +6345,7 @@ test('T-36B-L1: a snapshot copy that cannot be read is reported as that, not as 
     const copy = path.join(JSON.parse(fs.readFileSync(journal, 'utf8')).snapDir, 'f0'); // a's copy
     fs.rmSync(copy);
     fs.mkdirSync(copy);
-    const rec = nextGauge(proj);
+    const rec = runRecover(proj);
     assert.strictEqual(rec.recovered, 'none', JSON.stringify(rec));
     assert.deepStrictEqual(rec.refusedChanged, [a]);
     assert.ok(rec.error.includes(`${JSON.stringify(a)} (unverifiable: its snapshot copy cannot be read)`), rec.error);
@@ -6384,7 +6374,7 @@ test('T-36H-G1: a new run on another file is refused while a kept journal stands
     const { a, b, journal } = keptPartial(proj, store, folderAtB);
     removeTree(b); write(b, 'b original'); // the obstruction is gone; a is edited by the user, so the gauge refuses
     write(a, 'a: the user wrote this after the journal was kept');
-    const gauged = nextGauge(proj);
+    const gauged = runRecover(proj);
     assert.strictEqual(gauged.recovered, 'none', 'premise: the gauge refuses the kept journal: ' + JSON.stringify(gauged));
     const other = path.join(store, 'other.md');
     write(other, 'other original');
@@ -6882,7 +6872,7 @@ test('ORDER 1192 CW-157 twin: after a rollback that left a file, the gauge refus
   const r = cw157Abort(proj, store, [{ type: 'rewrite', path: a, content: 'a REWRITTEN', expectedOrig: 'a original' }], () => fs.writeFileSync(a, SAVE));
   __testHooks.onFence = null;
   assert.ok(cw157Left(r, a), 'premise: the file is left');
-  const rec = nextGauge(proj);
+  const rec = runRecover(proj);
   assert.notStrictEqual(rec.recovered, 'rolled-back', JSON.stringify(rec));
   assert.ok(String(rec.error || '').includes(JSON.stringify(a)), `the gauge names the file: ${rec.error}`);
   const r2 = apply(planFor(proj, store, [{ type: 'rewrite', path: a, content: 'a NEW RUN', expectedOrig: SAVE }]));
@@ -6995,7 +6985,7 @@ test('ORDER 1208 CW-157 gauge: a refused created file says it has no original in
   const SAVE = 'USER SAVED THIS LINE into the file the run created';
   cw1208Abort(proj, store, [{ type: 'create', path: c, content: 'C NEW' }], () => fs.writeFileSync(c, SAVE));
   __testHooks.onFence = null;
-  const rec = nextGauge(proj);
+  const rec = runRecover(proj);
   assert.notStrictEqual(rec.recovered, 'rolled-back', JSON.stringify(rec));
   assert.ok(String(rec.error || '').includes(JSON.stringify(c)), `the gauge names the created file: ${rec.error}`);
   assert.ok(/no original/.test(String(rec.error || '')) && /can be deleted/.test(String(rec.error || '')), `the gauge says a created file has no original and can be deleted: ${rec.error}`);
@@ -7105,7 +7095,7 @@ test('simulated: a wash whose temp write cannot finish is refused, rolled back, 
     const f = path.join(store, 'MEMORY.md');
     const original = `# m\n\n${'- a fact\n'.repeat(400)}`;
     write(f, original);
-    const r = applyPlan(planFor(proj, store, [{ type: 'rewrite', path: f, content: `# m\n\n${'- a new fact\n'.repeat(400)}` }]), { cwd: proj, projectRoot: proj, home });
+    const r = applyPlan(planFor(proj, store, [{ type: 'rewrite', path: f, content: `# m\n\n${'- a new fact\n'.repeat(400)}` }], { approvedDrops: ['line-drop:400:- a fact'] }), { cwd: proj, projectRoot: proj, home });
     assert.ok(stand.state.calls >= 1, 'the simulated stop was called');
     assert.strictEqual(r.ok, false, `a wash whose write cannot finish is not reported as done: ${JSON.stringify(r)}`);
     assert.strictEqual(r.rolledBack, true, `the wash is rolled back: ${JSON.stringify(r)}`);
@@ -7182,7 +7172,7 @@ test('simulated: a run that fails after a write, whose rollback put-back cannot 
     const r = applyPlan(planFor(proj, store, [
       { type: 'rewrite', path: a, content: '# a\n\n' + '- new a\n'.repeat(400) },
       { type: 'rewrite', path: b, content: '# b\n\n' + '- new b\n'.repeat(400) },
-    ]), { cwd: proj, projectRoot: proj, home });
+    ], { approvedDrops: ['line-drop:400:- fact a', 'line-drop:400:- fact b'] }), { cwd: proj, projectRoot: proj, home });
     assert.ok(stand.state.calls >= 1, 'the simulated stop was called');
     assert.strictEqual(r.ok, false, JSON.stringify(r));
     assert.notStrictEqual(r.rolledBack, true, `a put-back that cannot finish is not reported as rolled back: ${JSON.stringify(r)}`);
@@ -7213,7 +7203,7 @@ test('a wash that cannot write a file whole stops and puts the original back', (
   const f = path.join(store, 'CLAUDE.md');
   const orig = 'the rule that must survive\n';
   write(f, orig);
-  const plan = planFor(proj, store, [{ type: 'rewrite', path: f, content: orig + 'an added line\n'.repeat(1000), expectedOrig: orig }]);
+  const plan = planFor(proj, store, [{ type: 'rewrite', path: f, content: orig + 'an added line\n'.repeat(1000), expectedOrig: orig }], { origin: 'wizard-cut' });
   const r = inCellShell(t, proj, `applyPlan(${JSON.stringify(plan)}, { projectRoot: proj, home })`);
   if (!r) return;
   assert.strictEqual(r.ok, false);
@@ -7230,7 +7220,7 @@ test('a replay that cannot write the whole original back never reports rolled-ba
   write(f, orig);
   let dead = false; // from the first step's journal record on, every fence throws: nothing more is written, the rollback included
   __testHooks.onFence = (where) => { dead ||= where.startsWith('the journal record of step 1'); if (dead) throw new Error('the process died here'); };
-  try { apply(planFor(proj, store, [{ type: 'rewrite', path: f, content: 'keep this sentence as it stands\n', expectedOrig: orig }])); } finally { __testHooks.onFence = null; }
+  try { apply(planFor(proj, store, [{ type: 'rewrite', path: f, content: 'keep this sentence as it stands\n', expectedOrig: orig }], { approvedDrops: ['line-drop:499:keep this sentence as it stands'] })); } finally { __testHooks.onFence = null; }
   const journal = path.join(txDirFor(proj), 'journal.json');
   assert.ok(fs.existsSync(journal) && fs.statSync(f).size < orig.length, 'the fixture: the rewrite landed and the journal stands');
   const r = inCellShell(t, proj, 'recoverDangling(proj, { home })');
@@ -7940,4 +7930,40 @@ test('a path in a refusal is shown as data', (t) => {
     assert.match(String(r.error), /git could not say whether/, `the recovery cannot tell: ${r.error}`);
     shown(r.error);
   } finally { clean(proj); }
+});
+
+test('a line of spaces among blank lines goes to the bin as it was', (t) => {
+  const { proj, store } = sandbox();
+  t.after(() => clean(proj));
+  const f = path.join(store, 'CLAUDE.md');
+  const orig = 'one\n   \n\ntwo\n';
+  write(f, orig);
+  const r = applyPlan(planFor(proj, store, [{ type: 'rewrite', path: f, content: 'one\n\ntwo\n', expectedOrig: orig }], { approvedDrops: ['line-drop:1:'] }), { projectRoot: proj, home: SANDBOX_HOME });
+  assert.strictEqual(r.ok, true, JSON.stringify(r));
+  const [row] = listBin(proj, STORE_OLD_NAME);
+  assert.strictEqual(restoreFromBin(proj, STORE_OLD_NAME, row.id).toString('utf8'), '   \n');
+});
+
+test('a name lets go as many copies as it says, and no more', (t) => {
+  const { proj, store } = sandbox();
+  t.after(() => clean(proj));
+  const f = path.join(store, 'CLAUDE.md');
+  const orig = 'a line that stands three times\n'.repeat(3);
+  write(f, orig);
+  const r = applyPlan(planFor(proj, store, [{ type: 'rewrite', path: f, content: 'a line that stands three times\n', expectedOrig: orig }], { approvedDrops: ['line-drop:1:a line that stands three times'] }), { projectRoot: proj, home: SANDBOX_HOME });
+  assert.strictEqual(r.ok, false, JSON.stringify(r));
+  assert.ok(r.error.includes('line-drop:2:a line that stands three times'), r.error);
+  assert.strictEqual(fs.readFileSync(f, 'utf8'), orig);
+});
+
+test('a cut beside a move says no line numbers', (t) => {
+  const { proj, store } = sandbox();
+  t.after(() => clean(proj));
+  const f = path.join(store, 'CLAUDE.md');
+  const orig = 'the twin line\na line that goes\nthe twin line\nthe line that moves up\n';
+  write(f, orig);
+  const r = applyPlan(planFor(proj, store, [{ type: 'rewrite', path: f, content: 'the line that moves up\nthe twin line\n', expectedOrig: orig }], { approvedDrops: ['line-drop:1:the twin line'] }), { projectRoot: proj, home: SANDBOX_HOME });
+  assert.strictEqual(r.ok, true, JSON.stringify(r));
+  const [row] = listBin(proj, STORE_OLD_NAME);
+  assert.ok(!row.lines, JSON.stringify(row));
 });

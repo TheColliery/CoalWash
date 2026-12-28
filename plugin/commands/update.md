@@ -1,5 +1,5 @@
 ---
-description: CoalWash self-update — check for a newer version and offer to apply it, or set how updates are handled.
+description: Answers any question about whether CoalWash is current, up to date or the newest version, checks for a newer one and offers it, or sets how updates are handled.
 ---
 
 Kind-1 self-update — the **agent** verifies (online), the **hook** only schedules (it never networks). With no network, or no answer from step 1, say so and name the update of step 2 for later (the command, or on a file-copy install the copy), without asking for it now; step 3 needs no network. Never assume a network or a version.

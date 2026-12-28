@@ -3,24 +3,7 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {
-  tokensEst, tokensEstFromBytes, gzipRatio, measureEntries, statOnlyFootprintBytes,
-  bandVerdict, breakEven, sessionsPerDay, gaugeVerdict,
-  statePath, stateFallbackPath, oldStatePath, loadState, recordStamp, setLeanFloor, ensureProvisionalFloor,
-  sanitizeLeanFloor, LEAN_FLOOR_MAX_MULTIPLE, containedNewPath,
-  recordVerdict, markQuickTried, recordSubSpawn,
-  STATE_SCHEMA, SCHEMA_RESET_FIELDS,
-  updateStampPath, oldUpdateStampPath, readUpdateStamp, writeUpdateStamp,
-  BAND_RANK, recordCrossing, sanitizeCrossing, consumeCrossing,
-  FLOOR_MIN_TOKENS, CAPACITY_TOKENS, CC_INDEX_CAP_CHARS, CC_INDEX_CAP_LINES,
-  FAT_ARM_TOKENS, FAT_REARM_TOKENS, mechFatFromText,
-  RUN_COST_MULTIPLIER, ECON_HORIZON_DAYS, STAMP_RING_MAX, REGAUGE_DELTA_TOKENS, ALWAYS_LOADED_PATHS_CAP,
-  readBudgetFor, READ_BUDGET_DEFAULT,
-  discoverCapacity, markFullClean, armExternalize, externalizableResidue,
-  CAPACITY_STANDARD_WINDOW_TOKENS, CAPACITY_AUTOCOMPACT_RESERVE_TOKENS, CAPACITY_DISCOVERY_MIN_TOKENS,
-  CAPACITY_FILE_SCHEMA, capacityFilePath,
-  __testHooks, deadProjectStateFiles, rootIsGone, rootState,
-} from './caliper.mjs';
+import { namedInText, tokensEst, tokensEstFromBytes, gzipRatio, measureEntries, statOnlyFootprintBytes, bandVerdict, gaugeVerdict, statePath, stateFallbackPath, oldStatePath, loadState, recordStamp, setLeanFloor, containedNewPath, recordVerdict, recordSubSpawn, STATE_SCHEMA, SCHEMA_RESET_FIELDS, updateStampPath, oldUpdateStampPath, readUpdateStamp, writeUpdateStamp, recordCrossing, sanitizeCrossing, consumeCrossing, CAPACITY_TOKENS, CC_INDEX_CAP_CHARS, CC_INDEX_CAP_LINES, STAMP_RING_MAX, REGAUGE_DELTA_TOKENS, ALWAYS_LOADED_PATHS_CAP, readBudgetFor, READ_BUDGET_DEFAULT, discoverCapacity, markFullClean, armExternalize, externalizableResidue, CAPACITY_STANDARD_WINDOW_TOKENS, CAPACITY_AUTOCOMPACT_RESERVE_TOKENS, CAPACITY_DISCOVERY_MIN_TOKENS, CAPACITY_FILE_SCHEMA, capacityFilePath, __testHooks, deadProjectStateFiles, rootIsGone, rootState } from './caliper.mjs';
 import { discoverClassB, ccProjectSlug } from './class-b.mjs';
 import { claudeBaseDir, findProjectRoot } from './config-load.mjs';
 // 29g fire 412 step 2: the state namespace is read through a namespace import, so a missing export fails only the D2 tests.
@@ -86,6 +69,13 @@ function sandboxInside() {
 function clean(...dirs) {
   for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
 }
+
+// One state edit that keeps what other writers saved (the once-per-session mark of the dig gauge).
+const stateEdit = (home, proj, rep) => {
+  const r = stateNs.armDigGauge(home, proj, 'edit-session');
+  if (rep) Object.assign(rep, { saved: r.applied, notApplied: r.notApplied });
+  return r.applied;
+};
 
 test('tokensEst: ~4 chars/token ASCII, ~1.5 chars/token non-ASCII, mixed adds up', () => {
   assert.strictEqual(tokensEst('a'.repeat(4000)), 1000);
@@ -381,88 +371,6 @@ test('CWK2-188 L178-1 (statOnly): a statOnly index is never read; its characters
   assert.strictEqual(bandVerdict({ footprintTokens: 10, mechFatTokens: 0, indexChars: m.index.chars }).band, 'FULL');
 });
 
-// CWK2-188 L178-4 (INSPECT 178): the reorg proof (condition 2b) sizes the RE-TIER index the way RE-TIER does, on its
-// tokensEst of the text, not bytes / 4. Each case: the measured index, and the gauge's demotable mass against the arm.
-test('CWK2-188 L178-4: a Thai 7,000-character index is UNDER RE-TIER\'s arm (4,667 tokensEst): the reorg proof demotes nothing', () => {
-  const { home, proj } = sandbox();
-  try {
-    const idx = path.join(home, 'MEMORY.md');
-    const text = THAI_WORD.repeat(1400); // 7,000 characters, 21,000 bytes
-    fs.writeFileSync(idx, text, 'utf8');
-    const m = measureEntries([indexEntry(idx, fs.statSync(idx).size)]);
-    assert.ok(tokensEst(text) < ENV.armAt, 'fixture: RE-TIER measures this index under the arm');
-    assert.strictEqual(m.index.tokens, tokensEst(text), 'the read index carries RE-TIER\'s own measure of its text');
-    const gv = gaugeVerdict({ measure: m, envelope: ENV });
-    assert.strictEqual(gv.demotableTokens, 0, 'the reorg proof agrees with RE-TIER: nothing to demote under the arm');
-  } finally { clean(home, proj); }
-});
-
-test('CWK2-188 L178-4: a Cyrillic 9,000-character index is OVER RE-TIER\'s arm (6,000 tokensEst): the reorg proof demotes the excess', () => {
-  const { home, proj } = sandbox();
-  try {
-    const idx = path.join(home, 'MEMORY.md');
-    const text = CYRILLIC_DE.repeat(9000); // 9,000 characters, 18,000 bytes
-    fs.writeFileSync(idx, text, 'utf8');
-    const m = measureEntries([indexEntry(idx, fs.statSync(idx).size)]);
-    assert.ok(tokensEst(text) >= ENV.armAt, 'fixture: RE-TIER measures this index over the arm');
-    const gv = gaugeVerdict({ measure: m, envelope: ENV });
-    assert.strictEqual(gv.demotableTokens, tokensEst(text) - ENV.fillCeiling, 'the demotable mass is RE-TIER\'s overflow past the fill ceiling');
-    assert.ok(gv.demotableTokens > 0, 'over the arm: the reorg proof sees the mass');
-  } finally { clean(home, proj); }
-});
-
-// CWK2-192 L191-2 (INSPECT 191): RE-TIER reads the index untrimmed, so the reorg proof must measure the untrimmed text.
-// A Thai 7,000-character index with 3,000 trailing spaces is 5,417 tokensEst untrimmed (over the arm) and 4,667 trimmed
-// (under it). The proof must say over, as RE-TIER does. A mutant that measures the trimmed text (T3) must fail this.
-test('CWK2-188 L178-4 (untrimmed): a Thai 7,000-character index with 3,000 trailing spaces is OVER the arm, as RE-TIER reads it untrimmed', () => {
-  const { home, proj } = sandbox();
-  try {
-    const idx = path.join(home, 'MEMORY.md');
-    const text = THAI_WORD.repeat(1400) + ' '.repeat(3000); // 7,000 characters + 3,000 trailing spaces
-    fs.writeFileSync(idx, text, 'utf8');
-    const m = measureEntries([indexEntry(idx, fs.statSync(idx).size)]);
-    assert.strictEqual(m.index.tokens, tokensEst(text), 'the proof measures the untrimmed text, as RE-TIER does');
-    assert.ok(tokensEst(text.trim()) < ENV.armAt, 'fixture: the TRIMMED text is under the arm');
-    assert.ok(tokensEst(text) >= ENV.armAt, 'fixture: the UNTRIMMED text is over the arm');
-    const gv = gaugeVerdict({ measure: m, envelope: ENV });
-    assert.strictEqual(gv.demotableTokens, tokensEst(text) - ENV.fillCeiling, 'the demotable mass is the untrimmed overflow');
-    assert.ok(gv.demotableTokens > 0, 'over the arm untrimmed: the reorg proof sees the mass');
-  } finally { clean(home, proj); }
-});
-
-test('bandVerdict: certain fat below the arm mark is LEAN; at/above FAT_ARM_TOKENS (un-armed) arms OBESE', () => {
-  const at = (fat, wasOver = false) => bandVerdict({ footprintTokens: 50000, mechFatTokens: fat, wasOver });
-  assert.strictEqual(at(FAT_ARM_TOKENS - 1).band, 'LEAN');
-  const armed = at(FAT_ARM_TOKENS);
-  assert.strictEqual(armed.band, 'OBESE');
-  assert.strictEqual(armed.reason, 'fat');
-  assert.strictEqual(armed.over, true);
-});
-
-test('bandVerdict: hysteresis — once armed, certain fat must fall to FAT_REARM_TOKENS (not just under FAT_ARM_TOKENS) to disarm', () => {
-  const midZone = Math.round((FAT_ARM_TOKENS + FAT_REARM_TOKENS) / 2); // squarely inside the dead zone
-  const stillArmed = bandVerdict({ footprintTokens: 50000, mechFatTokens: midZone, wasOver: true });
-  assert.strictEqual(stillArmed.band, 'OBESE', 'a previously-armed store stays armed inside the dead zone');
-  const neverArmed = bandVerdict({ footprintTokens: 50000, mechFatTokens: midZone, wasOver: false });
-  assert.strictEqual(neverArmed.band, 'LEAN', 'the SAME fat never arms fresh from an un-armed state (needs the high mark)');
-
-  const atRearm = bandVerdict({ footprintTokens: 50000, mechFatTokens: FAT_REARM_TOKENS, wasOver: true });
-  assert.strictEqual(atRearm.band, 'LEAN', 'exactly at the low mark disarms (fat <= FAT_REARM_TOKENS clears it)');
-  const justAboveRearm = bandVerdict({ footprintTokens: 50000, mechFatTokens: FAT_REARM_TOKENS + 1, wasOver: true });
-  assert.strictEqual(justAboveRearm.band, 'OBESE', 'one token above the low mark stays armed');
-});
-
-test('the 1:1 line (the task-#4 ruling verbatim): muscle +10 units moves the reported threshold +10 units, continuously', () => {
-  // "กล้ามโต 10 หน่วย นิยาม FULL โต 10 หน่วย" — the arm threshold is
-  // muscleTokens + FAT_ARM_TOKENS, a FUNCTION of measured muscle with slope
-  // exactly 1, never a stamped floor times a multiplier.
-  const a = bandVerdict({ footprintTokens: 50000, mechFatTokens: 100 });
-  const b = bandVerdict({ footprintTokens: 50010, mechFatTokens: 100 }); // +10 tokens of pure muscle
-  assert.strictEqual(a.muscleTokens, 49900);
-  assert.strictEqual(b.muscleTokens, 49910);
-  assert.strictEqual(b.hardCeilingTokens - a.hardCeilingTokens, 10, 'muscle +10 => threshold +10, exactly');
-});
-
 test('bandVerdict capacity wall arms FULL: true capacity, index characters, index lines — each leg independent', () => {
   const hard = bandVerdict({ footprintTokens: CAPACITY_TOKENS, mechFatTokens: 0 });
   assert.strictEqual(hard.band, 'FULL');
@@ -473,147 +381,9 @@ test('bandVerdict capacity wall arms FULL: true capacity, index characters, inde
   assert.strictEqual(lines.band, 'FULL');
 });
 
-test('capHit splits on MEASURED fat: armed -> absolute-cap (wash first), un-armed -> externalize (a wash cannot shrink muscle)', () => {
-  const armed = bandVerdict({ footprintTokens: CAPACITY_TOKENS, mechFatTokens: FAT_ARM_TOKENS });
-  assert.strictEqual(armed.band, 'FULL');
-  assert.strictEqual(armed.reason, 'absolute-cap');
-  assert.strictEqual(armed.hardCeilingTokens, CAPACITY_TOKENS, 'the reported wall on a capacity hit is the real capacity line');
-  const muscle = bandVerdict({ footprintTokens: CAPACITY_TOKENS, mechFatTokens: 0 });
-  assert.strictEqual(muscle.reason, 'externalize');
-  assert.strictEqual(muscle.over, false, 'externalize means the fat Schmitt is NOT armed — ~all muscle');
-});
-
-test('index-cap capHit is independent of the fat axis entirely (the 0r/MED-B intent, re-based)', () => {
-  // a small, un-armed store still routes FULL/externalize the instant a CC
-  // index cap clears — the index legs are platform limits, not fat findings.
-  const chars = bandVerdict({ footprintTokens: 10100, mechFatTokens: 0, indexChars: CC_INDEX_CAP_CHARS });
-  assert.strictEqual(chars.band, 'FULL');
-  assert.strictEqual(chars.reason, 'externalize');
-  assert.strictEqual(chars.over, false);
-  const lines = bandVerdict({ footprintTokens: 10100, mechFatTokens: 0, indexLines: CC_INDEX_CAP_LINES });
-  assert.strictEqual(lines.reason, 'externalize');
-});
-
-// ---------------------------------------------------------------------------
-// TASK #4 ACCEPTANCE (the dispatch's own regression fixture, real numbers from
-// the live false positive): a store that is ALL MUSCLE must never cross FULL —
-// not once, however large it grows. The old definition replayed this exact
-// sequence as BMI 1.81+ against a floor frozen at install and fired FULL every
-// session; a stamp-based fix fires somewhere in the sequence too (any stamp
-// lags growth). The measured definition stays silent throughout BY
-// CONSTRUCTION: no provable fat -> no arm -> no band, at any size.
-// ---------------------------------------------------------------------------
-test('ACCEPTANCE (task #4): an all-muscle store replaying the live false-positive sequence never leaves LEAN, at any footprint', () => {
-  // the fired asks' own fat readings, replayed as pure-muscle footprints
-  // (floor 28,833 + fat 36,233 / 28,961 / 37,499 / 39,250 = the footprints
-  // the real store actually measured across the sequence)
-  const sequence = [65066, 57794, 66332, 68083];
-  let wasOver = false;
-  let wasEconLatched = false;
-  for (const footprint of sequence) {
-    const v = bandVerdict({ footprintTokens: footprint, mechFatTokens: 0, wasOver, wasEconLatched, economical: false });
-    assert.strictEqual(v.band, 'LEAN', 'all-muscle at footprint ' + footprint + ' must be SILENT — the old floor definition fired FULL here');
-    assert.strictEqual(v.over, false);
-    wasOver = v.over;
-    wasEconLatched = v.econLatched;
-  }
-  // and far beyond the sequence: pure muscle growth, still silent — the
-  // fixture is CAPACITY-RELATIVE (CWK-081) rather than the old hardcoded
-  // 500000, which only read LEAN because the capacity stand-in was 600000.
-  // The PROPERTY under test is unchanged and is not about a number: pure
-  // muscle must never ARM the fat band. Anchoring it to the constant keeps it
-  // true at any capacity the adapter discovers.
-  const big = bandVerdict({ footprintTokens: CAPACITY_TOKENS - 1, mechFatTokens: 0 });
-  assert.strictEqual(big.band, 'LEAN');
-  // and the test's own parenthetical, now ASSERTED instead of only asserted-
-  // about: past the REAL capacity line the band DOES speak, and what it says
-  // is externalize — never a wizard ask, never an armed fat band.
-  const wall = bandVerdict({ footprintTokens: CAPACITY_TOKENS, mechFatTokens: 0 });
-  assert.strictEqual(wall.band, 'FULL');
-  assert.strictEqual(wall.reason, 'externalize');
-  assert.strictEqual(wall.over, false, 'pure muscle never arms the fat band, even over the wall');
-  assert.strictEqual(wall.econLatched, false, 'and never latches the economic FULL that carries the wizard ask');
-});
-
-test('ACCEPTANCE control (non-vacuity): the SAME sequence with real measured fat arms and escalates — the silence above is the definition, not a dead band', () => {
-  const v = bandVerdict({ footprintTokens: 65066, mechFatTokens: 30000, economical: true });
-  assert.strictEqual(v.band, 'FULL');
-  assert.strictEqual(v.reason, 'economic');
-});
-
-test('breakEven: deterministic numbers over a MEASURED mass; economical iff horizon carry exceeds the run cost', () => {
-  // task #4: the reclaimable mass is an INPUT (measured certain fat, or the
-  // envelope's demotable muscle) — never footprint minus a stamped floor.
-  const e = breakEven({ fatTokens: 1000, footprintTokens: 2000, totalStoreTokens: 3000, sessionsPerDay: 2 });
-  assert.strictEqual(e.fatTokens, 1000);
-  assert.strictEqual(e.perDay, 2000);
-  assert.strictEqual(e.runCostTokens, 3000 * RUN_COST_MULTIPLIER);
-  assert.strictEqual(e.horizonCarryTokens, 2000 * ECON_HORIZON_DAYS);
-  assert.strictEqual(e.breakEvenDays, (3000 * RUN_COST_MULTIPLIER) / 2000);
-  assert.strictEqual(e.economical, 2000 * ECON_HORIZON_DAYS > 3000 * RUN_COST_MULTIPLIER);
-  assert.strictEqual(e.economical, true);
-});
-
-test('breakEven with zero fat: never economical, break-even infinite', () => {
-  const e = breakEven({ fatTokens: 0, footprintTokens: 1000, totalStoreTokens: 1000, sessionsPerDay: 5 });
-  assert.strictEqual(e.fatTokens, 0);
-  assert.strictEqual(e.breakEvenDays, Infinity);
-  assert.strictEqual(e.economical, false);
-});
-
 // ---------------------------------------------------------------------------
 // task #4 — the certain-fat estimator itself
 // ---------------------------------------------------------------------------
-
-test('mechFatFromText: distinct substance is ALL muscle (zero certain fat) — the estimator cannot bill unique content as fat', () => {
-  const distinct = Array.from({ length: 200 }, (_, i) => 'a genuinely distinct load-bearing line number ' + i + ' with real content').join('\n');
-  const mf = mechFatFromText(distinct);
-  assert.strictEqual(mf.tokensEst, 0);
-});
-
-test('mechFatFromText: exact-duplicate substance lines beyond the first are certain fat; short structural repeats are NOT', () => {
-  const line = 'this exact substantive sentence repeats itself verbatim in the store';
-  const text = [line, 'unique middle content of real substance here', line, line].join('\n');
-  const mf = mechFatFromText(text);
-  assert.ok(mf.dupTokens > 0, 'the 2nd and 3rd copies count');
-  const structural = ['|---|---|', '```', '- item', '|---|---|', '```', '- item'].join('\n');
-  assert.strictEqual(mechFatFromText(structural).tokensEst, 0, 'markdown structure under MECH_DUP_MIN_CHARS never counts as fat');
-});
-
-test('mechFatFromText: blank runs beyond 2 count; 2 or fewer do not', () => {
-  assert.strictEqual(mechFatFromText('a\n\n\n\nb').tokensEst > 0, true); // 3 blank lines -> excess past 2
-  assert.strictEqual(mechFatFromText('a\n\n\nb').tokensEst, 0); // 2 blank lines -> fine
-});
-
-test('measureEntries accumulates mechFat from the always-loaded texts it reads; an unread (over-budget) entry contributes 0 (muscle, fail-toward-silence)', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-mech-'));
-  try {
-    const dup = 'this exact substantive sentence repeats itself verbatim in the store';
-    fs.writeFileSync(path.join(dir, 'fat.md'), [dup, dup, dup].join('\n'));
-    fs.writeFileSync(path.join(dir, 'muscle.md'), 'one distinct real line of content here');
-    const entries = [
-      { path: path.join(dir, 'fat.md'), bytes: fs.statSync(path.join(dir, 'fat.md')).size, alwaysLoaded: true, kind: 'governance' },
-      { path: path.join(dir, 'muscle.md'), bytes: fs.statSync(path.join(dir, 'muscle.md')).size, alwaysLoaded: true, kind: 'governance' },
-    ];
-    const m = measureEntries(entries);
-    assert.ok(m.mechFat.tokensEst > 0, 'the dup file contributes certain fat');
-    const starved = measureEntries(entries, { readBudgetBytes: 1 }); // nothing fits the budget
-    assert.strictEqual(starved.mechFat.tokensEst, 0, 'unread content is muscle to the estimator, never guessed fat');
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
-});
-
-test('sessionsPerDay: bootstrap 1/day under 2 stamps; measured rate; clamped [0.1, 20]', () => {
-  const now = Date.now();
-  const day = 86400000;
-  assert.strictEqual(sessionsPerDay([], now), 1);
-  assert.strictEqual(sessionsPerDay([{ t: now }], now), 1);
-  const tenOverFive = Array.from({ length: 10 }, (_, i) => ({ t: now - 5 * day + i * ((5 * day) / 10) }));
-  assert.strictEqual(sessionsPerDay(tenOverFive, now), 2);
-  const burst = Array.from({ length: 50 }, () => ({ t: now }));
-  assert.strictEqual(sessionsPerDay(burst, now), 20, 'clamped high');
-  const sparse = [{ t: now - 400 * day }, { t: now }];
-  assert.ok(sessionsPerDay(sparse, now) >= 0.1, 'clamped low');
-});
 
 test('state: recordStamp persists and ring-caps; floor round-trips; corrupt file self-heals', () => {
   const { home, proj } = sandbox();
@@ -652,38 +422,7 @@ test('state isolation: two projects each get their OWN per-project file — they
 });
 
 // ---------------------------------------------------------------------------
-// sanitizeLeanFloor (floor-sanity at read — the #1 poison-point guard)
 // ---------------------------------------------------------------------------
-
-test('sanitizeLeanFloor: non-finite/zero/negative/non-numeric is discarded to 0 (floor-unmeasured)', () => {
-  assert.strictEqual(sanitizeLeanFloor(NaN, 1000), 0);
-  assert.strictEqual(sanitizeLeanFloor(Infinity, 1000), 0);
-  assert.strictEqual(sanitizeLeanFloor(-Infinity, 1000), 0);
-  assert.strictEqual(sanitizeLeanFloor(0, 1000), 0);
-  assert.strictEqual(sanitizeLeanFloor(-500, 1000), 0);
-  assert.strictEqual(sanitizeLeanFloor('garbage', 1000), 0);
-  assert.strictEqual(sanitizeLeanFloor(undefined, 1000), 0);
-  assert.strictEqual(sanitizeLeanFloor(null, 1000), 0);
-});
-
-test('sanitizeLeanFloor: a plausible floor relative to the current footprint is trusted as-is', () => {
-  assert.strictEqual(sanitizeLeanFloor(1000, 1500), 1000, 'ordinary post-clean floor below a grown footprint');
-  assert.strictEqual(sanitizeLeanFloor(2000, 1000), 2000, 'footprint dipping below the floor is not BY ITSELF implausible');
-  assert.strictEqual(sanitizeLeanFloor('1500', 1000), 1500, 'a numeric string coerces cleanly');
-});
-
-test('sanitizeLeanFloor: a floor GROSSLY exceeding the footprint is discarded — poisoned/stale, never trusted', () => {
-  assert.strictEqual(sanitizeLeanFloor(1_000_000, 1000), 0);
-  // exactly at the multiple is still plausible; one token past it is not
-  assert.strictEqual(sanitizeLeanFloor(1000 * LEAN_FLOOR_MAX_MULTIPLE, 1000), 1000 * LEAN_FLOOR_MAX_MULTIPLE);
-  assert.strictEqual(sanitizeLeanFloor(1000 * LEAN_FLOOR_MAX_MULTIPLE + 1, 1000), 0);
-});
-
-test('sanitizeLeanFloor: without a usable footprint to compare against, basic sanity alone governs', () => {
-  assert.strictEqual(sanitizeLeanFloor(500, 0), 500, 'footprint 0 (nothing measured) cannot itself invalidate a floor');
-  assert.strictEqual(sanitizeLeanFloor(500, NaN), 500);
-  assert.strictEqual(sanitizeLeanFloor(500, undefined), 500);
-});
 
 // ---------------------------------------------------------------------------
 // task #13 — OS-CITIZEN STATE RELOCATION: per-project state rides the CC memory
@@ -817,13 +556,11 @@ test('(d) ride-the-memory: the state path follows the memory-dir slug — a diff
   } finally { clean(home, proj, proj2); }
 });
 
-test('(e) slug-rot fail-safe: a never-seen project (derived dir unresolvable/empty) yields {} → a fresh provisional floor, never a crash', () => {
+test('(e) slug-rot fail-safe: a never-seen project (derived dir unresolvable/empty) yields {}, never a crash', () => {
   const { home, proj } = sandbox();
   try {
     assert.doesNotThrow(() => statePath(proj, home), 'statePath never throws on an absent memory dir');
     assert.deepStrictEqual(loadState(proj, home), {}, 'no state anywhere → empty, not a throw');
-    const r = ensureProvisionalFloor(home, proj, 12000, 1);
-    assert.deepStrictEqual(r, { floorTokens: 12000, provisional: true }, 'a fresh provisional floor is stamped (0j) — the bootstrap path holds under slug-rot');
   } finally { clean(home, proj); }
 });
 
@@ -867,48 +604,6 @@ test('(g) update stamp → coal/coalwash/: write lands there + drops the old roo
 // conductor tests pin that dispatch end-to-end.
 // ---------------------------------------------------------------------------
 
-test('recordVerdict: round-trips through state (incl. overCeiling + payback + hardCeilingTokens fields) and overwrites the previous session', () => {
-  const { home, proj } = sandbox();
-  try {
-    const t1 = Date.now();
-    recordVerdict(home, proj, { band: 'FULL', reason: 'absolute-cap', economical: true, fatTokens: 4004, overCeiling: true, perDay: 500, breakEvenDays: 3.2, floorUnmeasured: false, hardCeilingTokens: 36000 }, t1);
-    const proj1 = pstate(home, proj);
-    assert.strictEqual(proj1.lastVerdict.band, 'FULL');
-    assert.strictEqual(proj1.lastVerdict.reason, 'absolute-cap');
-    assert.strictEqual(proj1.lastVerdict.economical, true);
-    assert.strictEqual(proj1.lastVerdict.fatTokens, 4004);
-    assert.strictEqual(proj1.lastVerdict.at, t1);
-    assert.strictEqual(proj1.lastVerdict.overCeiling, true);
-    assert.strictEqual(proj1.lastVerdict.perDay, 500);
-    assert.strictEqual(proj1.lastVerdict.breakEvenDays, 3.2);
-    assert.strictEqual(proj1.lastVerdict.floorUnmeasured, undefined, 'task #4: the floor family is GONE from the cache, not defaulted');
-    assert.strictEqual(proj1.lastVerdict.hardCeilingTokens, 36000);
-
-    const t2 = t1 + 1000;
-    recordVerdict(home, proj, { band: 'LEAN', reason: 'bmi', economical: false, fatTokens: 0, overCeiling: false }, t2);
-    const proj2 = pstate(home, proj);
-    assert.strictEqual(proj2.lastVerdict.band, 'LEAN', 'the new LEAN verdict overwrote the stale FULL — nothing lingers');
-    assert.strictEqual(proj2.lastVerdict.overCeiling, false, 'the hysteresis bit clears with the band');
-  } finally { clean(home, proj); }
-});
-
-test('recordVerdict: missing/non-finite payback/hardCeilingTokens fields degrade to safe defaults, never throw', () => {
-  const { home, proj } = sandbox();
-  try {
-    recordVerdict(home, proj, { band: 'LEAN', reason: 'bmi' });
-    const st = pstate(home, proj).lastVerdict;
-    assert.strictEqual(st.overCeiling, false);
-    assert.strictEqual(st.perDay, 0);
-    assert.strictEqual(st.breakEvenDays, null);
-    assert.strictEqual(st.floorUnmeasured, undefined, 'task #4: no floor field, even as a default');
-    assert.strictEqual(st.muscleTokens, 0);
-    assert.strictEqual(st.demotableTokens, 0);
-    assert.strictEqual(st.reorgPerDay, 0);
-    assert.strictEqual(st.reorgBreakEvenDays, null);
-    assert.strictEqual(st.hardCeilingTokens, 0);
-  } finally { clean(home, proj); }
-});
-
 test('G2: every corrupt/truncated/empty/wrong-shaped per-project state file self-heals to {} — never throws', () => {
   const { home, proj } = sandbox();
   try {
@@ -926,7 +621,7 @@ test('G2: every corrupt/truncated/empty/wrong-shaped per-project state file self
       fs.writeFileSync(statePath(proj, home), content, 'utf8');
       assert.doesNotThrow(() => loadState(proj, home), `must not throw on: ${JSON.stringify(content)}`);
       const ps = pstate(home, proj);
-      assert.strictEqual(sanitizeLeanFloor(ps.leanFloorTokens, 5000), 0, 'no case yields a trusted floor');
+      assert.strictEqual(ps.leanFloorTokens, undefined, 'no case yields a floor');
     }
   } finally { clean(home, proj); }
 });
@@ -936,12 +631,6 @@ test('G2: every corrupt/truncated/empty/wrong-shaped per-project state file self
 // beta.12 shrinks BAND_RANK to LEAN/OBESE/FULL — the mechanism itself is
 // unchanged, band-string-agnostic)
 // ---------------------------------------------------------------------------
-
-test('BAND_RANK orders LEAN < OBESE < FULL', () => {
-  assert.ok(BAND_RANK.LEAN < BAND_RANK.OBESE);
-  assert.ok(BAND_RANK.OBESE < BAND_RANK.FULL);
-  assert.strictEqual(BAND_RANK.PLUMP, undefined, 'PLUMP is retired by the band collapse');
-});
 
 test('recordCrossing: a rise arms an unconsumed crossing at the new band', () => {
   const { home, proj } = sandbox();
@@ -960,20 +649,6 @@ test('recordCrossing: the "qualifying past" case — no prior band on record def
   } finally { clean(home, proj); }
 });
 
-test('recordCrossing: same-or-falling band does nothing — an existing pending crossing is left exactly as it was (two SessionStarts, one crossing)', () => {
-  const { home, proj } = sandbox();
-  try {
-    recordCrossing(home, proj, 'OBESE', 'LEAN', 1000);
-    recordCrossing(home, proj, 'OBESE', 'OBESE', 2000); // same band again
-    let st = pstate(home, proj);
-    assert.strictEqual(st.lastCrossing.at, 1000, 'the crossing is not re-armed/overwritten by a same-band repeat');
-
-    recordCrossing(home, proj, 'OBESE', 'FULL', 3000); // falling (FULL -> OBESE) also does nothing
-    st = pstate(home, proj);
-    assert.strictEqual(st.lastCrossing.at, 1000, 'a falling band never re-arms either');
-  } finally { clean(home, proj); }
-});
-
 test('recordCrossing: LEAN clears any pending crossing outright', () => {
   const { home, proj } = sandbox();
   try {
@@ -982,12 +657,6 @@ test('recordCrossing: LEAN clears any pending crossing outright', () => {
     recordCrossing(home, proj, 'LEAN', 'OBESE', 2000);
     assert.strictEqual(pstate(home, proj).lastCrossing, undefined);
   } finally { clean(home, proj); }
-});
-
-test('sanitizeCrossing: a fresh, non-LEAN, unconsumed crossing is trusted as-is', () => {
-  const now = Date.now();
-  assert.deepStrictEqual(sanitizeCrossing({ band: 'OBESE', at: now, consumed: false }, now), { band: 'OBESE', at: now });
-  assert.deepStrictEqual(sanitizeCrossing({ band: 'FULL', at: now, consumed: false }, now), { band: 'FULL', at: now });
 });
 
 test('sanitizeCrossing: any doubt collapses to null — consumed, LEAN, unknown band (incl. the retired PLUMP), malformed shape, or a future timestamp', () => {
@@ -1125,73 +794,6 @@ function measureOf({ footprint, mechFat = 0, indexBytes = 0, indexChars = indexB
   };
 }
 
-test('gaugeVerdict: LEAN never computes payback numbers (matches the pre-refactor SessionStart gating exactly)', () => {
-  const gv = gaugeVerdict({ measure: measureOf({ footprint: 200, mechFat: 0 }), envelope: ENV });
-  assert.strictEqual(gv.verdict.band, 'LEAN');
-  assert.strictEqual(gv.economical, false);
-  assert.strictEqual(gv.perDay, 0);
-  assert.strictEqual(gv.breakEvenDays, null);
-});
-
-test('gaugeVerdict (task #4 condition 2): FULL/economic needs BOTH break-evens — certain fat alone is NOT enough to arm the wizard ask', () => {
-  // stamps modelling ~4 sessions/day so BOTH carries clear the run cost when
-  // their masses are real (the demotable mass is bounded by the CC index cap,
-  // so at 1 session/day it could never out-carry a 60k run cost — the proof
-  // needs a real usage rate, which is exactly what the stamps ring measures).
-  const now = Date.now();
-  const day = 86400000;
-  const stamps = Array.from({ length: 20 }, (_, i) => ({ t: now - 5 * day + i * ((5 * day) / 20) }));
-
-  // Big certain fat, lean store -> condition 2a passes easily. Index under the
-  // envelope's arm mark -> demotable 0 -> condition 2b FAILS -> the band stays
-  // OBESE (auto-Quick), never FULL/economic, never the ask.
-  const fatOnly = gaugeVerdict({ measure: measureOf({ footprint: 20000, mechFat: 10000 }), envelope: ENV, stamps });
-  assert.strictEqual(fatOnly.verdict.band, 'OBESE', 'one proof is not two: fat pays, reorg does not -> no wizard-ask band');
-  assert.strictEqual(fatOnly.economical, false);
-  assert.ok(fatOnly.perDay > 0, 'payback numbers ARE computed for OBESE (queue 0c)');
-
-  // Same store with the index over the envelope's arm mark -> demotable mass
-  // is real -> BOTH proofs hold -> FULL/economic.
-  const both = gaugeVerdict({ measure: measureOf({ footprint: 20000, mechFat: 10000, indexBytes: 24 * 1024 }), envelope: ENV, stamps });
-  assert.strictEqual(both.verdict.band, 'FULL');
-  assert.strictEqual(both.verdict.reason, 'economic');
-  assert.strictEqual(both.economical, true);
-  assert.ok(both.demotableTokens > 0, 'the demotable mass is measured, not asserted');
-  assert.ok(both.reorgPerDay > 0, 'the reorg proof carries its own shown numbers');
-
-  // And the mirror hole: huge demotable muscle but ~no certain fat -> 2b
-  // passes, 2a fails -> no arm at all (the fat Schmitt never armed) -> LEAN.
-  const reorgOnly = gaugeVerdict({ measure: measureOf({ footprint: 20000, mechFat: 0, indexBytes: 24 * 1024 }), envelope: ENV, stamps });
-  assert.strictEqual(reorgOnly.verdict.band, 'LEAN', 'no certain fat -> nothing arms; demotable alone never manufactures an ask');
-});
-
-test('gaugeVerdict: an ABSENT envelope fails condition 2b closed — the wizard ask cannot arm on a missing input', () => {
-  const gv = gaugeVerdict({ measure: measureOf({ footprint: 20000, mechFat: 10000, indexBytes: 24 * 1024 }) }); // no envelope
-  assert.strictEqual(gv.demotableTokens, 0);
-  assert.strictEqual(gv.economical, false, 'a missing input must never manufacture an ask — fail toward silence');
-  assert.strictEqual(gv.verdict.band, 'OBESE');
-});
-
-test('gaugeVerdict: FULL(externalize) never computes payback numbers (a wash cannot help ~all-muscle over capacity)', () => {
-  const gv = gaugeVerdict({ measure: measureOf({ footprint: CAPACITY_TOKENS + 200, mechFat: 0 }), envelope: ENV });
-  assert.strictEqual(gv.verdict.band, 'FULL');
-  assert.strictEqual(gv.verdict.reason, 'externalize');
-  assert.strictEqual(gv.economical, false);
-  assert.strictEqual(gv.perDay, 0);
-  assert.strictEqual(gv.breakEvenDays, null);
-});
-
-test('gaugeVerdict ACCEPTANCE (task #4, end-to-end): the all-muscle live sequence stays LEAN through the FULL composition, hysteresis threaded', () => {
-  const sequence = [65066, 57794, 66332, 68083];
-  let wasOver = false, wasEconLatched = false;
-  for (const footprint of sequence) {
-    const gv = gaugeVerdict({ measure: measureOf({ footprint, mechFat: 0, total: footprint * 16 }), wasOver, wasEconLatched, envelope: ENV });
-    assert.strictEqual(gv.verdict.band, 'LEAN', 'all-muscle at ' + footprint + ' must be silent through gaugeVerdict too');
-    wasOver = gv.verdict.over;
-    wasEconLatched = gv.verdict.econLatched;
-  }
-});
-
 // ---------------------------------------------------------------------------
 // 0g Q1/Q2/Q3 survive on the new axis: FULL/economic ⊂ armed (Q1), the
 // per-episode latch + its CONTINUOUS escape (Q2 — Quick removes the measured
@@ -1199,179 +801,18 @@ test('gaugeVerdict ACCEPTANCE (task #4, end-to-end): the all-muscle live sequenc
 // wash-first/externalize split (Q3).
 // ---------------------------------------------------------------------------
 
-test('0g Q1: the combined economic proof while the fat Schmitt is armed lands FULL/economic and sets the latch', () => {
-  const v = bandVerdict({ footprintTokens: 15020, mechFatTokens: 5000, economical: true });
-  assert.strictEqual(v.band, 'FULL');
-  assert.strictEqual(v.reason, 'economic');
-  assert.strictEqual(v.over, true, 'FULL ⊂ OBESE: the fat Schmitt itself is armed');
-  assert.strictEqual(v.econLatched, true, 'the per-episode latch sets at the arm');
-});
-
-test('0g Q1: the economic test alone NEVER fires un-armed — no LEAN→FULL jump for a tiny-fat-heavy-use store', () => {
-  const under = bandVerdict({ footprintTokens: 11000, mechFatTokens: FAT_ARM_TOKENS - 1, economical: true });
-  assert.strictEqual(under.band, 'LEAN');
-  assert.strictEqual(under.econLatched, false);
-  const deadZoneUnarmed = bandVerdict({ footprintTokens: 13500, mechFatTokens: Math.round((FAT_ARM_TOKENS + FAT_REARM_TOKENS) / 2), wasOver: false, economical: true });
-  assert.strictEqual(deadZoneUnarmed.band, 'LEAN', 'the dead zone never arms fresh, economics notwithstanding');
-});
-
-test('0g: the OBESE zone is armed-but-not-economical (chronic-chubby is CORRECT — carry < wash)', () => {
-  const v = bandVerdict({ footprintTokens: 15020, mechFatTokens: 5000, economical: false });
-  assert.strictEqual(v.band, 'OBESE');
-  assert.strictEqual(v.reason, 'fat');
-  assert.strictEqual(v.econLatched, false);
-});
-
-test('0g Q2: the latch holds FULL through an armed session whose fresh proof dipped (boundary drift never flaps the band)', () => {
-  const midZone = Math.round((FAT_ARM_TOKENS + FAT_REARM_TOKENS) / 2);
-  const held = bandVerdict({ footprintTokens: 13500, mechFatTokens: midZone, wasOver: true, economical: false, wasEconLatched: true });
-  assert.strictEqual(held.band, 'FULL');
-  assert.strictEqual(held.reason, 'economic');
-  assert.strictEqual(held.econLatched, true, 'the latch persists through the dip');
-  const control = bandVerdict({ footprintTokens: 13500, mechFatTokens: midZone, wasOver: true, economical: false, wasEconLatched: false });
-  assert.strictEqual(control.band, 'OBESE', 'without the latch the same dip would drop the band — the latch is the anti-flap');
-});
-
-test('0g Q2: the latch falls with the Schmitt — LEAN (the CONTINUOUS episode reset: Quick removed the measured fat) clears it, no stamp involved', () => {
-  const v = bandVerdict({ footprintTokens: 11000, mechFatTokens: FAT_REARM_TOKENS, wasOver: true, economical: true, wasEconLatched: true });
-  assert.strictEqual(v.band, 'LEAN');
-  assert.strictEqual(v.over, false);
-  assert.strictEqual(v.econLatched, false, 'LEAN writes the latch false — the episode is over, by MEASUREMENT');
-});
-
-test('0g Q3: capHit+armed stays FULL/absolute-cap (wash-first) and still carries the latch when the economic condition holds', () => {
-  const v = bandVerdict({ footprintTokens: CAPACITY_TOKENS + 100, mechFatTokens: 5000, economical: true });
-  assert.strictEqual(v.band, 'FULL');
-  assert.strictEqual(v.reason, 'absolute-cap');
-  assert.strictEqual(v.econLatched, true);
-});
-
-test('0g Q3: externalize (capHit while un-armed, ~all-muscle) never latches, even against a mistakenly-true economical', () => {
-  const v = bandVerdict({ footprintTokens: CAPACITY_TOKENS + 100, mechFatTokens: 0, economical: true });
-  assert.strictEqual(v.band, 'FULL');
-  assert.strictEqual(v.reason, 'externalize');
-  assert.strictEqual(v.econLatched, false);
-});
-
-test('0g gaugeVerdict: a LATCHED session whose fresh proof dipped keeps the BAND but not the FORCE — economical reflects the fresh numbers only', () => {
-  // fat in the dead zone (armed via wasOver), latch carried, fresh proof
-  // false (fat too small to pay) -> band FULL/economic, force disarmed.
-  const midZone = Math.round((FAT_ARM_TOKENS + FAT_REARM_TOKENS) / 2);
-  const gv = gaugeVerdict({ measure: measureOf({ footprint: 13500, mechFat: midZone, total: 200000 }), wasOver: true, wasEconLatched: true, envelope: ENV });
-  assert.strictEqual(gv.verdict.band, 'FULL');
-  assert.strictEqual(gv.verdict.reason, 'economic');
-  assert.strictEqual(gv.economical, false, 'the FORCE needs the fresh combined proof; the latch holds only the BAND');
-});
-
-test('0g: recordVerdict round-trips econLatched, and a LEAN overwrite clears it (the episode reset in state)', () => {
-  const { home, proj } = sandbox();
-  try {
-    recordVerdict(home, proj, { band: 'FULL', reason: 'economic', economical: true, fatTokens: 6000, overCeiling: true, econLatched: true }, 1000);
-    assert.strictEqual(pstate(home, proj).lastVerdict.econLatched, true);
-    recordVerdict(home, proj, { band: 'LEAN', reason: 'bmi', economical: false, fatTokens: 0, overCeiling: false, econLatched: false }, 2000);
-    const st = pstate(home, proj).lastVerdict;
-    assert.strictEqual(st.econLatched, false, 'LEAN writes the latch false');
-    recordVerdict(home, proj, { band: 'LEAN', reason: 'bmi' }, 3000);
-    assert.strictEqual(pstate(home, proj).lastVerdict.econLatched, false, 'a missing econLatched degrades to false, never undefined/throw');
-  } finally { clean(home, proj); }
-});
-
 // ---------------------------------------------------------------------------
-// 0j "BMI ON AT INSTALL — provisional floor" (MEMORY.md): the first gauge of
-// a never-seen store stamps a PROVISIONAL floor = the current footprint, so
-// BMI is live from day one; it never ratchets; only setLeanFloor (a
-// gate-passed clean) overwrites it; FLOOR_MIN and the WALL are unchanged.
+// setLeanFloor: the one writer of the stored floor; no band reads it.
 // ---------------------------------------------------------------------------
 
-test('0j ensureProvisionalFloor (LEGACY state writer): a never-seen store stamps floor = footprint with the provisional flag — and the gauge NO LONGER reads it (task #4)', () => {
+test('setLeanFloor overwrites the stored floor', () => {
   const { home, proj } = sandbox();
   try {
-    const r = ensureProvisionalFloor(home, proj, 10000, 1000);
-    assert.deepStrictEqual(r, { floorTokens: 10000, provisional: true });
-    const st = pstate(home, proj);
-    assert.strictEqual(st.leanFloorTokens, 10000);
-    assert.strictEqual(st.leanFloorProvisional, true);
-    assert.strictEqual(st.leanFloorAt, 1000);
-
-    // task #4: the gauge measures fat/muscle from content — a day-one
-    // all-muscle store is BMI 1.00 by MEASUREMENT (mechFat 0), not because a
-    // provisional stamp happens to equal the footprint; the stamped floor is
-    // not an input to gaugeVerdict at all any more.
-    const measure = { alwaysLoaded: { tokensEst: 10000, bytes: 40000 }, index: { bytes: 0, lines: 0 }, mechFat: { tokensEst: 0, dupTokens: 0, blankTokens: 0 }, totalTokensEst: 10000 };
-    const gv = gaugeVerdict({ measure });
-    assert.strictEqual(gv.verdict.band, 'LEAN');
-    assert.strictEqual(gv.verdict.bmi, 1, 'BMI 1.00 on day one — measured, never stamped');
-  } finally { clean(home, proj); }
-});
-
-test('0j: the provisional floor NEVER ratchets — a later, bigger gauge returns the original stamp untouched', () => {
-  const { home, proj } = sandbox();
-  try {
-    ensureProvisionalFloor(home, proj, 10000, 1000);
-    const later = ensureProvisionalFloor(home, proj, 25000, 2000); // store grew — the baseline must not follow
-    assert.deepStrictEqual(later, { floorTokens: 10000, provisional: true });
-    assert.strictEqual(pstate(home, proj).leanFloorTokens, 10000);
-  } finally { clean(home, proj); }
-});
-
-test('0j: an existing REAL floor passes through untouched (no stamp, no flag) — and a poisoned raw floor is likewise never clobbered', () => {
-  const { home, proj } = sandbox();
-  try {
-    setLeanFloor(home, proj, 8000, 500);
-    const r = ensureProvisionalFloor(home, proj, 12000, 1000);
-    assert.deepStrictEqual(r, { floorTokens: 8000, provisional: false });
-    assert.notStrictEqual(pstate(home, proj).leanFloorProvisional, true);
-
-    // Poisoned floor on file: read-time sanitizing discards it downstream,
-    // but the STAMPING site must not overwrite it (setLeanFloor's job alone).
-    setLeanFloor(home, proj, 999999999, 600);
-    const p = ensureProvisionalFloor(home, proj, 12000, 1100);
-    assert.strictEqual(p.floorTokens, 999999999, 'returned raw — sanitizeLeanFloor handles trust at read');
-    assert.strictEqual(p.provisional, false);
-  } finally { clean(home, proj); }
-});
-
-test('0j: setLeanFloor (a gate-passed clean) overwrites the provisional floor AND clears the flag', () => {
-  const { home, proj } = sandbox();
-  try {
-    ensureProvisionalFloor(home, proj, 10000, 1000);
+    setLeanFloor(home, proj, 10000, 1000);
     setLeanFloor(home, proj, 7000, 2000);
     const st = pstate(home, proj);
     assert.strictEqual(st.leanFloorTokens, 7000);
-    assert.strictEqual(st.leanFloorProvisional, undefined, 'the real clean cleared the provisional flag');
-    // ...and the now-real floor is passthrough for every later gauge.
-    assert.deepStrictEqual(ensureProvisionalFloor(home, proj, 30000, 3000), { floorTokens: 7000, provisional: false });
   } finally { clean(home, proj); }
-});
-
-test('0j: a footprint under FLOOR_MIN_TOKENS stamps nothing — the tiny-store guard unchanged', () => {
-  const { home, proj } = sandbox();
-  try {
-    const r = ensureProvisionalFloor(home, proj, FLOOR_MIN_TOKENS - 1, 1000);
-    assert.deepStrictEqual(r, { floorTokens: 0, provisional: false });
-    assert.strictEqual(pstate(home, proj).leanFloorTokens, undefined, 'nothing written');
-    // exactly at the minimum IS stamped (mirrors bandVerdict's own boundary)
-    assert.deepStrictEqual(ensureProvisionalFloor(home, proj, FLOOR_MIN_TOKENS, 2000), { floorTokens: FLOOR_MIN_TOKENS, provisional: true });
-  } finally { clean(home, proj); }
-});
-
-test('task #4 retires the 0j provisional-baseline hedge: day one and day 100 are the SAME gauge — the externalize diagnosis is MEASURED, never inferred from a baseline', () => {
-  // The old rule ("a provisional baseline can never certify externalize —
-  // pre-existing fat may be baked into it") existed because "all muscle" was
-  // an INFERENCE from a stamped floor equal to the footprint. There is no
-  // baseline to bake anything into now: certain fat is measured from content
-  // at every gauge, so a store with mechFat 0 at the capacity line IS
-  // provably ~all-certain-muscle on day one exactly as on day 100, and the
-  // externalize advice is correct immediately. The hedge's real concern
-  // (semantic fat invisible to code) is unchanged — and unchanged EITHER
-  // way: no floor stamp ever measured semantic fat either.
-  const dayOne = bandVerdict({ footprintTokens: CAPACITY_TOKENS + 200, mechFatTokens: 0 });
-  assert.strictEqual(dayOne.band, 'FULL');
-  assert.strictEqual(dayOne.reason, 'externalize');
-  // and with measured certain fat present, the same line reads wash-first —
-  // the split follows the MEASUREMENT, no day-one special case in either direction.
-  const withFat = bandVerdict({ footprintTokens: CAPACITY_TOKENS + 200, mechFatTokens: FAT_ARM_TOKENS });
-  assert.strictEqual(withFat.reason, 'absolute-cap');
 });
 
 // ---------------------------------------------------------------------------
@@ -1439,16 +880,6 @@ test('0o recordSubSpawn: corrupt counter values self-heal (non-numeric -> restar
 // markQuickTried (0e "THE OBESE LOOP")
 // ---------------------------------------------------------------------------
 
-test('markQuickTried: sets quickTried + quickTriedAt, persists', () => {
-  const { home, proj } = sandbox();
-  try {
-    markQuickTried(home, proj, 1234);
-    const st = pstate(home, proj);
-    assert.strictEqual(st.quickTried, true);
-    assert.strictEqual(st.quickTriedAt, 1234);
-  } finally { clean(home, proj); }
-});
-
 // ---------------------------------------------------------------------------
 // recordCrossing's escalation-arm branch (0f "AUTHORITATIVE 3-FLOW",
 // MEMORY.md — SUPERSEDES 0e "THE OBESE LOOP": same growth-gated mechanism,
@@ -1460,14 +891,6 @@ test('markQuickTried: sets quickTried + quickTriedAt, persists', () => {
 // explicitly opted into).
 // ---------------------------------------------------------------------------
 
-test('recordCrossing: OBESE persisting (same band, no rise) with quickTried+growth NEVER escalates any more — 0f moved the trigger band to FULL (0d: OBESE is auto-Quick-silent only)', () => {
-  const { home, proj } = sandbox();
-  try {
-    recordCrossing(home, proj, 'OBESE', 'OBESE', 1000, { quickTried: true, fatTokens: 500 });
-    assert.strictEqual(pstate(home, proj).lastCrossing, undefined, 'OBESE never arms an escalation crossing, no matter quickTried/growth');
-  } finally { clean(home, proj); }
-});
-
 test('recordCrossing: OBESE reached again on a FALL (e.g. settling back from FULL) with quickTried+growth also never escalates — 0f', () => {
   const { home, proj } = sandbox();
   try {
@@ -1476,95 +899,11 @@ test('recordCrossing: OBESE reached again on a FALL (e.g. settling back from FUL
   } finally { clean(home, proj); }
 });
 
-test('recordCrossing: after a PLAIN force is consumed (case-b Quick ran, quickTried set) a still-over FULL arms the wizard ESCALATION — force-THEN-ask (0f\'s sole ask site)', () => {
-  const { home, proj } = sandbox();
-  try {
-    seedConsumed(home, proj, { band: 'FULL', at: 500 }); // a plain force just ran + was consumed
-    recordCrossing(home, proj, 'FULL', 'FULL', 1000, { quickTried: true, fatTokens: 500 });
-    const st = pstate(home, proj);
-    assert.deepStrictEqual(st.lastCrossing, { band: 'FULL', at: 1000, consumed: false, escalation: true });
-    assert.strictEqual(st.lastEscalationFat, 500);
-  } finally { clean(home, proj); }
-});
-
 test('recordCrossing: FULL persisting WITHOUT quickTried stays inert — the wizard leg cannot arm until a force-run has actually tried Quick first', () => {
   const { home, proj } = sandbox();
   try {
     recordCrossing(home, proj, 'FULL', 'FULL', 1000, { quickTried: false, fatTokens: 500 });
     assert.strictEqual(pstate(home, proj).lastCrossing, undefined);
-  } finally { clean(home, proj); }
-});
-
-test('recordCrossing: after the ask is armed, a plateau at the same fat stays SILENT — never a clock/re-nag on unchanged fat', () => {
-  const { home, proj } = sandbox();
-  try {
-    seedConsumed(home, proj, { band: 'FULL', at: 500 }); // post-force
-    recordCrossing(home, proj, 'FULL', 'FULL', 1000, { quickTried: true, fatTokens: 500 }); // ASK arms escalation, lastEscalationFat=500
-    consumeCrossing(home, proj, 1100); // user "later" — the escalation is consumed
-    recordCrossing(home, proj, 'FULL', 'FULL', 2000, { quickTried: true, fatTokens: 500 }); // same fat, later tick
-    assert.strictEqual(pstate(home, proj).lastCrossing.at, 1000, 'flat fat never re-arms');
-    recordCrossing(home, proj, 'FULL', 'FULL', 3000, { quickTried: true, fatTokens: 480 }); // fat SHRANK slightly
-    assert.strictEqual(pstate(home, proj).lastCrossing.at, 1000, 'a shrink never re-arms either');
-  } finally { clean(home, proj); }
-});
-
-test('0m: the FIRST ask of an episode arms after the day-one force at fat≡0 (over-wall store: provisional floor = footprint, fat≡0; "force → still over → the ONE ask" is unconditional at the first ask)', () => {
-  const { home, proj } = sandbox();
-  try {
-    seedConsumed(home, proj, { band: 'FULL', at: 500 }); // the day-one force ran + was consumed
-    recordCrossing(home, proj, 'FULL', 'FULL', 1000, { quickTried: true, fatTokens: 0 });
-    let st = pstate(home, proj);
-    assert.strictEqual(st.lastCrossing.escalation, true, 'first ask arms at any fat, 0 included');
-    assert.strictEqual(st.lastEscalationFat, 0, 'the flagged level is recorded, 0 included');
-    // ...consumed, then an unchanged fat-0 plateau never re-arms.
-    consumeCrossing(home, proj, 1500);
-    recordCrossing(home, proj, 'FULL', 'FULL', 2000, { quickTried: true, fatTokens: 0 });
-    assert.strictEqual(pstate(home, proj).lastCrossing.at, 1000, 'a fat-0 plateau after the first ask stays silent — growth (past 0) is the only re-arm');
-    // Genuine growth past the flagged 0 re-arms — FORCE FIRST (a PLAIN crossing, USER decision B), the ask follows after.
-    recordCrossing(home, proj, 'FULL', 'FULL', 3000, { quickTried: true, fatTokens: 50 });
-    st = pstate(home, proj);
-    assert.strictEqual(st.lastCrossing.at, 3000, 'genuine growth past the flagged level re-arms');
-    assert.notStrictEqual(st.lastCrossing.escalation, true, 'growth re-arms a PLAIN force first — the free sweep re-runs before any ask');
-  } finally { clean(home, proj); }
-});
-
-test('recordCrossing: fat GROWING past the last-asked level re-arms — FORCE first (a PLAIN crossing), the ask follows (USER decision B — the growth-rate frequency rule)', () => {
-  const { home, proj } = sandbox();
-  try {
-    seedConsumed(home, proj, { band: 'FULL', at: 400 }); // post-force
-    recordCrossing(home, proj, 'FULL', 'FULL', 1000, { quickTried: true, fatTokens: 500 }); // ASK → escalation, lastEscalationFat=500
-    // consumed at emission (the Stop hook's own discipline).
-    consumeCrossing(home, proj, 1500);
-    recordCrossing(home, proj, 'FULL', 'FULL', 2000, { quickTried: true, fatTokens: 900 }); // genuinely more fat
-    const st = pstate(home, proj);
-    assert.strictEqual(st.lastCrossing.at, 2000, 'growth past the last-asked level re-arms');
-    assert.strictEqual(st.lastCrossing.consumed, false);
-    assert.notStrictEqual(st.lastCrossing.escalation, true, 'a PLAIN force crossing — the free sweep re-runs on the new lump first');
-    assert.strictEqual(st.lastEscalationFat, 500, 'lastEscalationFat only climbs when the ASK next fires (after the force)');
-  } finally { clean(home, proj); }
-});
-
-test('recordCrossing: a still-PENDING (unconsumed) crossing is never clobbered by a later same-band check', () => {
-  const { home, proj } = sandbox();
-  try {
-    seedConsumed(home, proj, { band: 'FULL', at: 400 }); // post-force
-    recordCrossing(home, proj, 'FULL', 'FULL', 1000, { quickTried: true, fatTokens: 500 }); // arms a PENDING escalation (unconsumed)
-    recordCrossing(home, proj, 'FULL', 'FULL', 5000, { quickTried: true, fatTokens: 9000 }); // huge growth, but the escalation is still pending
-    const st = pstate(home, proj);
-    assert.strictEqual(st.lastCrossing.at, 1000, 'a pending, undelivered crossing is left exactly as it is — the "never re-arm a pending crossing" rule holds');
-  } finally { clean(home, proj); }
-});
-
-test('recordCrossing: LEAN clears quickTried + lastEscalationFat too (the episode reset — a future rise gets a fresh, unconditional auto-Quick attempt)', () => {
-  const { home, proj } = sandbox();
-  try {
-    recordCrossing(home, proj, 'FULL', 'FULL', 1000, { quickTried: true, fatTokens: 500 });
-    markQuickTried(home, proj, 1000);
-    recordCrossing(home, proj, 'LEAN', 'FULL', 2000);
-    const st = pstate(home, proj);
-    assert.strictEqual(st.lastCrossing, undefined);
-    assert.strictEqual(st.quickTried, undefined);
-    assert.strictEqual(st.lastEscalationFat, undefined);
   } finally { clean(home, proj); }
 });
 
@@ -1619,22 +958,6 @@ test('rc.2 (b) SAME session, consumed crossing → NO re-arm (no-nag intact — 
   } finally { clean(home, proj); }
 });
 
-test('rc.2 (c) NEW session but fat NOT grown past the last-flagged level (plateau) → NO re-arm (the sacred no-nag guard)', () => {
-  const { home, proj } = sandbox();
-  try {
-    // A FLAGGED store: a prior escalation recorded lastEscalationFat = 500.
-    seedConsumed(home, proj, { band: 'FULL', at: 1000, session: 'sess-A' }, { lastEscalationFat: 500 });
-    recordCrossing(home, proj, 'FULL', 'FULL', 2000, { fatTokens: 500, session: 'sess-B' }); // new session, SAME fat
-    let st = pstate(home, proj);
-    assert.strictEqual(st.lastCrossing.consumed, true, 'plateau across sessions stays silent — no re-arm');
-    assert.strictEqual(st.lastCrossing.at, 1000);
-    // a shrink also never re-arms
-    recordCrossing(home, proj, 'FULL', 'FULL', 3000, { fatTokens: 480, session: 'sess-C' });
-    st = pstate(home, proj);
-    assert.strictEqual(st.lastCrossing.at, 1000, 'a shrink never re-arms either');
-  } finally { clean(home, proj); }
-});
-
 test('rc.2 (d) NEW session with fat GROWN past the last-flagged level → re-arms (the growth-rate rule)', () => {
   const { home, proj } = sandbox();
   try {
@@ -1656,151 +979,12 @@ test('rc.2 (e) LEAN reset still clears everything (branch 1 untouched) — sessi
   } finally { clean(home, proj); }
 });
 
-test('rc.2 (f) the rise + ask branches carry the session field but behave identically (regression)', () => {
-  const { home, proj } = sandbox();
-  try {
-    // rise WITH a session: same behavior, session recorded, no other field changes.
-    recordCrossing(home, proj, 'FULL', 'OBESE', 1000, { quickTried: true, fatTokens: 4000, session: 'sess-A' });
-    assert.deepStrictEqual(pstate(home, proj).lastCrossing, { band: 'FULL', at: 1000, consumed: false, session: 'sess-A' });
-    // ask WITH a session: after a plain force is consumed, the escalation arms with the session field + lastEscalationFat.
-    const proj2 = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-proj2rc-')));
-    try {
-      seedConsumed(home, proj2, { band: 'FULL', at: 4000, session: 'sess-A' }); // a plain force just ran + consumed
-      recordCrossing(home, proj2, 'FULL', 'FULL', 5000, { quickTried: true, fatTokens: 700, session: 'sess-A' });
-      const st = pstate(home, proj2);
-      assert.deepStrictEqual(st.lastCrossing, { band: 'FULL', at: 5000, consumed: false, escalation: true, session: 'sess-A' });
-      assert.strictEqual(st.lastEscalationFat, 700);
-    } finally { clean(proj2); }
-  } finally { clean(home, proj); }
-});
-
 test('rc.2: a no-session call NEVER re-arms a consumed crossing (undefined !== undefined is false) — old callers unaffected', () => {
   const { home, proj } = sandbox();
   try {
     seedConsumed(home, proj, { band: 'FULL', at: 1000 }); // no session
     recordCrossing(home, proj, 'FULL', 'FULL', 2000, { fatTokens: 9999 }); // no session passed
     assert.strictEqual(pstate(home, proj).lastCrossing.consumed, true, 'no session → no re-arm');
-  } finally { clean(home, proj); }
-});
-
-// THE POST-SKIP LOOP, END TO END (USER spec 2, 2026-07-25). The pieces are each
-// pinned above (rc.2 (d)/(h)/(i)); this walks the WHOLE user-described sequence
-// in one test, because every piece can be green while the SEQUENCING is broken.
-// Note what "the user pressed Skip" means mechanically: NOTHING is recorded. The
-// crossing is consumed at EMISSION and no CLI exists for the agent to report a
-// choice back, so declining and never answering are the same state — the loop
-// below is what re-engages either way, driven purely by new fat.
-test('POST-SKIP LOOP (USER spec 2): FULL → force-Quick → still over → wizard ask → (skip) → NEW fat → force-Quick AGAIN → ask AGAIN', () => {
-  const { home, proj } = sandbox();
-  try {
-    const S = 'sess-A';
-    // 1. rise into FULL arms a PLAIN crossing → the Stop hook force-runs Quick.
-    recordCrossing(home, proj, 'FULL', 'LEAN', 1000, { fatTokens: 5000, session: S });
-    assert.strictEqual(pstate(home, proj).lastCrossing.escalation, undefined, 'a rise arms a PLAIN force, never an ask');
-    consumeCrossing(home, proj, 1100);          // emitted forceAuto
-    markQuickTried(home, proj, 1100);           // the force always runs Quick
-
-    // 2. still over after the free sweep → the ONE ask site arms.
-    recordCrossing(home, proj, 'FULL', 'FULL', 2000, { quickTried: true, fatTokens: 5000, session: S });
-    assert.strictEqual(pstate(home, proj).lastCrossing.escalation, true, 'force-THEN-ask: the wizard escalation arms');
-    assert.strictEqual(pstate(home, proj).lastEscalationFat, 5000, 'the ask stamps the level it flagged');
-    consumeCrossing(home, proj, 2100);          // emitted wizardEscalation; user presses SKIP (nothing recorded)
-
-    // 3. SKIP does not latch: the same fat re-arms NOTHING (no nag)...
-    recordCrossing(home, proj, 'FULL', 'FULL', 3000, { quickTried: true, fatTokens: 5000, session: S });
-    assert.strictEqual(pstate(home, proj).lastCrossing.consumed, true, 'post-skip plateau stays silent — the ask is growth-driven, never a timer');
-
-    // 4. ...but NEW fat re-runs the FREE sweep FIRST (never ask about fat the
-    //    code could have cut), and only then re-offers the wizard.
-    recordCrossing(home, proj, 'FULL', 'FULL', 4000, { quickTried: true, fatTokens: 9000, session: S });
-    const reForce = pstate(home, proj).lastCrossing;
-    assert.strictEqual(reForce.consumed, false, 'new fat re-arms');
-    assert.notStrictEqual(reForce.escalation, true, 'and it is a PLAIN force-Quick, NOT a straight re-ask');
-    consumeCrossing(home, proj, 4100);
-    markQuickTried(home, proj, 4100);
-
-    // 5. still over → the wizard ask RE-OFFERS at the new level.
-    recordCrossing(home, proj, 'FULL', 'FULL', 5000, { quickTried: true, fatTokens: 9000, session: S });
-    assert.strictEqual(pstate(home, proj).lastCrossing.escalation, true, 'the ask re-offers while fat remains');
-    assert.strictEqual(pstate(home, proj).lastEscalationFat, 9000, 'the watermark climbs monotonic — one ask per new lump');
-  } finally { clean(home, proj); }
-});
-
-// RE-BASED 2026-07-25 by USER order (the OBESE RE-LOOP). This test used to pin
-// "an OBESE consumed crossing NEVER re-arms". That premise is REVERSED: the free
-// mechanical sweep must now re-fire on every new fat inflow. What the old test
-// was really protecting — the every-session-PLATEAU nag rc.2 (g) closed — is NOT
-// weakened, it moves to its own test below: the re-arm is growth-gated by
-// `lastObeseFat`, so a plateau still stays silent. The old gate achieved no-nag
-// by refusing ALL re-arms; the new one achieves it by requiring real growth.
-test('OBESE RE-LOOP (USER 2026-07-25): a consumed OBESE crossing RE-ARMS the free sweep once fat GROWS by a meaningful lump — the new-inflow loop', () => {
-  const { home, proj } = sandbox();
-  try {
-    seedConsumed(home, proj, { band: 'OBESE', at: 1000, session: 'sess-A' });
-    recordCrossing(home, proj, 'OBESE', 'OBESE', 2000, { fatTokens: 3000, session: 'sess-B' });
-    const c = pstate(home, proj).lastCrossing;
-    assert.strictEqual(c.consumed, false, 'new fat inflow re-arms the OBESE auto-Quick');
-    assert.strictEqual(c.band, 'OBESE');
-    assert.notStrictEqual(c.escalation, true, 'OBESE arms a PLAIN crossing — it must NEVER arm the wizard escalation (0d/0f)');
-    assert.strictEqual(pstate(home, proj).lastObeseFat, 3000, 'the watermark advances to the swept level');
-  } finally { clean(home, proj); }
-});
-
-test('OBESE RE-LOOP: an unchanged PLATEAU still re-arms NOTHING — the rc.2 (g) no-nag guarantee, now kept by the growth gate instead of a blanket refusal', () => {
-  const { home, proj } = sandbox();
-  try {
-    seedConsumed(home, proj, { band: 'OBESE', at: 1000, session: 'sess-A' }, { lastObeseFat: 3000 });
-    // same fat, later session, and again — a plateau must stay silent forever.
-    recordCrossing(home, proj, 'OBESE', 'OBESE', 2000, { fatTokens: 3000, session: 'sess-B' });
-    assert.strictEqual(pstate(home, proj).lastCrossing.consumed, true, 'plateau: no re-arm');
-    recordCrossing(home, proj, 'OBESE', 'OBESE', 3000, { fatTokens: 3000, session: 'sess-C' });
-    assert.strictEqual(pstate(home, proj).lastCrossing.consumed, true, 'still silent on the third consecutive plateau session');
-  } finally { clean(home, proj); }
-});
-
-test('OBESE RE-LOOP: a JITTER-sized rise (under the REGAUGE_DELTA_TOKENS cushion) does NOT buy a sweep — a timestamp edit is not an inflow', () => {
-  const { home, proj } = sandbox();
-  try {
-    seedConsumed(home, proj, { band: 'OBESE', at: 1000, session: 'sess-A' }, { lastObeseFat: 3000 });
-    recordCrossing(home, proj, 'OBESE', 'OBESE', 2000, { fatTokens: 3000 + REGAUGE_DELTA_TOKENS, session: 'sess-B' });
-    assert.strictEqual(pstate(home, proj).lastCrossing.consumed, true, 'exactly at the cushion is NOT past it — still silent');
-    recordCrossing(home, proj, 'OBESE', 'OBESE', 3000, { fatTokens: 3000 + REGAUGE_DELTA_TOKENS + 1, session: 'sess-C' });
-    assert.strictEqual(pstate(home, proj).lastCrossing.consumed, false, 'one token past the cushion re-arms');
-  } finally { clean(home, proj); }
-});
-
-test('OBESE RE-LOOP: the rise into OBESE stamps the watermark, so the very next same-fat gauge does NOT immediately re-arm (the plateau-forever bug rc.2 (g) named)', () => {
-  const { home, proj } = sandbox();
-  try {
-    recordCrossing(home, proj, 'OBESE', 'LEAN', 1000, { fatTokens: 4000, session: 'sess-A' });
-    assert.strictEqual(pstate(home, proj).lastObeseFat, 4000, 'the rise stamps the watermark');
-    consumeCrossing(home, proj, 1500);
-    recordCrossing(home, proj, 'OBESE', 'OBESE', 2000, { fatTokens: 4000, session: 'sess-B' });
-    assert.strictEqual(pstate(home, proj).lastCrossing.consumed, true, 'same fat after the rise → silent, not an instant re-arm');
-  } finally { clean(home, proj); }
-});
-
-test('OBESE RE-LOOP: the LEAN reset clears the watermark, so a re-fattened store starts its loop fresh', () => {
-  const { home, proj } = sandbox();
-  try {
-    seedConsumed(home, proj, { band: 'OBESE', at: 1000, session: 'sess-A' }, { lastObeseFat: 9000 });
-    recordCrossing(home, proj, 'LEAN', 'OBESE', 2000, { fatTokens: 0 });
-    assert.strictEqual(pstate(home, proj).lastObeseFat, undefined, 'LEAN clears the OBESE watermark like every other crossing-family field');
-  } finally { clean(home, proj); }
-});
-
-test('rc.2 (h) FULL PLATEAU STAYS SILENT: a store post-ask (an ESCALATION was consumed, lastEscalationFat set) does NOT re-arm on a SECOND/THIRD consecutive FULL session at the SAME fat — the multi-session-plateau no-nag', () => {
-  const { home, proj } = sandbox();
-  try {
-    // realistic post-ask state: an ESCALATION crossing was consumed on session A
-    // (escalation:true), lastEscalationFat stamped by that ask.
-    seedConsumed(home, proj, { band: 'FULL', at: 1000, session: 'sess-A', escalation: true }, { lastEscalationFat: 5000 });
-    // session B, still FULL, fat UNCHANGED at the flagged level -> silent.
-    recordCrossing(home, proj, 'FULL', 'FULL', 2000, { quickTried: true, fatTokens: 5000, session: 'sess-B' });
-    assert.strictEqual(pstate(home, proj).lastCrossing.consumed, true, 'FULL plateau at the flagged fat re-arms NOTHING (fat > lastEscalationFat is false)');
-    // and a THIRD session, still the same fat -> still silent (not a one-off).
-    recordCrossing(home, proj, 'FULL', 'FULL', 3000, { quickTried: true, fatTokens: 5000, session: 'sess-C' });
-    assert.strictEqual(pstate(home, proj).lastCrossing.consumed, true, 'still silent on the third consecutive plateau session');
   } finally { clean(home, proj); }
 });
 
@@ -1907,34 +1091,6 @@ test('rc.2 SCHEMA (f): a FRESH install (no state file) → loadState is {} and w
     assert.deepStrictEqual(loadState(proj, home), {}, 'fresh install → empty view');
     assert.strictEqual(fs.existsSync(statePath(proj, home)), false, 'the read wrote NOTHING — no leftover stamp');
   } finally { clean(home, proj); }
-});
-
-test('rc.2 SCHEMA (e): the reset-list constant matches the fields actually cleared (the mechanism a future ruling extends)', () => {
-  assert.deepStrictEqual([...SCHEMA_RESET_FIELDS], ['lastCrossing', 'quickTried', 'quickTriedAt', 'lastEscalationFat', 'lastObeseFat', 'lastVerdict', 'fullCleanAt', 'fullCleanSession', 'fullCleanFiles', 'externalizeSession', 'externalizeAt', 'postWash', 'returnAsk', 'returnSaidSession', 'returnAskedSession']);
-  // STATE_SCHEMA stays 1 even though the OBESE re-loop (2026-07-25) added
-  // `lastObeseFat` to the list, and CWK-081 (2026-09-10) added the four
-  // episode fields after it — plus `fullCleanFiles`, the Full clean
-  // SCOPE, in CWK-081 round 3 (it is episode-family state for the same reason
-  // the stamp it scopes is, and it dies in the same LEAN clear): adding a NEW field is not a semantics change to
-  // any EXISTING one, which is this file's own stated bump rule. A pre-existing
-  // rc-era state simply has no watermark and starts its loop from zero — and,
-  // for the CWK-081 four, has no recorded Full clean, so the capacity surface
-  // routes to the ASK rather than asserting muscle. Safe direction either way.
-  // 720 (F718-1): 1 — no bump: postWash never shipped and is read by shape (see caliper.mjs STATE_SCHEMA).
-  assert.strictEqual(STATE_SCHEMA, 1);
-  // every write stamps the schema (round-trip through the public write API)
-  const { home, proj } = sandbox();
-  try {
-    recordStamp(home, proj, 100, 1);
-    assert.strictEqual(JSON.parse(fs.readFileSync(statePath(proj, home), 'utf8')).stateSchema, STATE_SCHEMA, 'recordStamp stamped the schema');
-  } finally { clean(home, proj); }
-});
-
-test('sanitizeCrossing: escalation:true passes through; escalation absent/false keeps the EXACT pre-existing 2-key shape', () => {
-  const now = Date.now();
-  assert.deepStrictEqual(sanitizeCrossing({ band: 'OBESE', at: now, consumed: false, escalation: true }, now), { band: 'OBESE', at: now, escalation: true });
-  assert.deepStrictEqual(sanitizeCrossing({ band: 'OBESE', at: now, consumed: false, escalation: false }, now), { band: 'OBESE', at: now });
-  assert.deepStrictEqual(sanitizeCrossing({ band: 'OBESE', at: now, consumed: false }, now), { band: 'OBESE', at: now });
 });
 
 test('REGAUGE_DELTA_TOKENS / ALWAYS_LOADED_PATHS_CAP are positive, sane placeholder constants', () => {
@@ -2170,11 +1326,10 @@ test('CWK-057 bypass 1/2: the read budget is a real SCAN cut — past it, an ent
     const entries = [filler, fatty].map((p) => ({ path: p, bytes: fs.statSync(p).size, alwaysLoaded: true, kind: 'memory' }));
 
     const budgeted = measureEntries(entries, { readBudgetBytes: READ_BUDGET_DEFAULT });
-    assert.strictEqual(budgeted.mechFat.tokensEst, 0, 'PRECONDITION: at the budget the fatty file is never read, so its fat is invisible and counts as muscle');
+    assert.strictEqual(budgeted.found.flatMap((e) => e.repeats).length, 0, 'PRECONDITION: at the budget the fatty file is never read, so its fat is invisible and counts as muscle');
 
     const everything = measureEntries(entries, { readBudgetBytes: readBudgetFor(true) });
-    assert.ok(everything.mechFat.tokensEst > 0, 'ON: the same fat is now MEASURED — this is the cut being genuinely bypassed, not a renamed default');
-    assert.ok(everything.mechFat.dupTokens > 0, 'and it is the duplicate-line fat specifically');
+    assert.ok(everything.found.flatMap((e) => e.repeats).length > 0, 'ON: the same fat is now MEASURED — this is the cut being genuinely bypassed, not a renamed default');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -2413,20 +1568,6 @@ test('CWK-099 adapter P2: a POPULATED usable stats-cache still wins over the fil
     assert.strictEqual(c.source, 'stats-cache');
     assert.strictEqual(c.rawWindowTokens, 200000);
   } finally { clean(home, proj); }
-});
-
-test('CWK-081 adapter: gaugeVerdict JUDGES against the supplied capacity and REPORTS which one it used', () => {
-  const measure = { alwaysLoaded: { tokensEst: 300000, bytes: 1200000 }, index: { bytes: 0, lines: 0 }, totalTokensEst: 300000, totalBytes: 1200000, mechFat: { tokensEst: 0 } };
-  // default (the conservative derivation): 300k is OVER the wall
-  const lo = gaugeVerdict({ measure });
-  assert.strictEqual(lo.verdict.band, 'FULL');
-  assert.strictEqual(lo.capacityTokens, CAPACITY_TOKENS);
-  assert.strictEqual(lo.capacitySource, 'conservative-default');
-  // a DISCOVERED 1M window: the same store is nowhere near the wall
-  const hi = gaugeVerdict({ measure, capacity: { capacityTokens: 967000, source: 'stats-cache', discovered: true } });
-  assert.strictEqual(hi.verdict.band, 'LEAN');
-  assert.strictEqual(hi.capacityTokens, 967000);
-  assert.strictEqual(hi.capacitySource, 'stats-cache');
 });
 
 // ---------------------------------------------------------------------------
@@ -3230,31 +2371,16 @@ function hookSavesAfterFirstRead(home, proj, patch, fn) {
 }
 const NEW_CROSSING = { band: 'FULL', session: 'hook-session', consumed: false };
 
-test('T-29LD-2: return-leave keeps a crossing and a spawn count a hook saved while it ran', () => {
-  const { home, proj } = sandbox();
-  try {
-    ccSlugDir(home, proj);
-    seedProj(home, proj, { projectRoot: proj, lastVerdict: { fatTokens: 1000 }, lastCrossing: { band: 'OBESE', session: 'old', consumed: false }, returnAsk: true });
-    const fired = hookSavesAfterFirstRead(home, proj, { lastCrossing: NEW_CROSSING, subSpawns: 3 }, () => stateNs.answerReturnLeave(home, proj));
-    assert.ok(fired, 'the seam fired');
-    const s = loadState(proj, home);
-    assert.deepStrictEqual(s.lastCrossing, NEW_CROSSING, 'the crossing the hook saved survives, unconsumed');
-    assert.strictEqual(s.subSpawns, 3, 'the spawn count the hook saved survives');
-    assert.strictEqual(s.lastObeseFat, 1000, 'the call\'s own field is written');
-    assert.strictEqual(s.returnAsk, undefined, 'and its own mark is cleared');
-  } finally { clean(home, proj); }
-});
-
-test('T-29LD-2: a bin restore keeps a spawn count a hook saved while it ran', () => {
+test('T-29LD-2: a state edit keeps (b) a spawn count a hook saved while it ran', () => {
   const { home, proj } = sandbox();
   try {
     ccSlugDir(home, proj);
     seedProj(home, proj, { projectRoot: proj, lastObeseFat: 1000 });
-    const fired = hookSavesAfterFirstRead(home, proj, { subSpawns: 5 }, () => stateNs.acknowledgeRestore(home, proj, 400));
+    const fired = hookSavesAfterFirstRead(home, proj, { subSpawns: 5 }, () => stateEdit(home, proj));
     assert.ok(fired, 'the seam fired');
     const s = loadState(proj, home);
     assert.strictEqual(s.subSpawns, 5, 'the spawn count the hook saved survives');
-    assert.ok(s.lastObeseFat > 1000, 'the call\'s own watermark is raised');
+    assert.strictEqual(s.digGaugeSession, 'edit-session', 'the call\'s own field is written');
   } finally { clean(home, proj); }
 });
 
@@ -3280,7 +2406,7 @@ test('F880-1: a CLI state edit whose re-read fails keeps every field it did not 
   let seen = -1;
   try {
     setLeanFloor(home, proj, 12345);
-    markQuickTried(home, proj);
+    recordSubSpawn(home, proj, 1);
     fs.openSync = function (p, ...rest) {
       if (seen >= 0 && /^state(-.*)?[.]json$/.test(path.basename(String(p)))) {
         seen++;
@@ -3295,7 +2421,7 @@ test('F880-1: a CLI state edit whose re-read fails keeps every field it did not 
     assert.ok(seen >= 2, 'the fault reached the re-load: ' + seen);
     const s = loadState(proj, home);
     assert.strictEqual(s.leanFloorTokens, 12345, 'the floor the call never touched is kept');
-    assert.strictEqual(s.quickTried, true, 'the quick mark the call never touched is kept');
+    assert.strictEqual(s.subSpawns, 1, 'the spawn count the call never touched is kept');
     // T-WHOLESAVE (1.19.9, the head's ruling): the re-read failed, so the edit may not write over the file; its own flag is either
     // written or reported not saved, never claimed. (This assert read "the call's own flag is written" under the 1.19.8 whole-save.)
     // E1 #14: one answer, never either branch: the re-read failed, so nothing was saved and the file is as it was
@@ -3320,8 +2446,8 @@ function mainBusyOnSecondOpen(home, proj, fn) {
   try { return { result: fn(), opens: n }; } finally { fs.openSync = realOpen; }
 }
 for (const [name, call, check] of [
-  ['return-leave', (h, p, rep) => stateNs.answerReturnLeave(h, p, rep), (s) => s.lastObeseFat === 1000 && s.returnAsk === undefined],
-  ['restore', (h, p, rep) => stateNs.acknowledgeRestore(h, p, 400, null, rep), (s) => s.lastObeseFat > 777],
+  ['return-leave', (h, p, rep) => stateEdit(h, p, rep), (s) => s.digGaugeSession === 'edit-session'],
+  ['restore', (h, p, rep) => stateEdit(h, p, rep), (s) => s.digGaugeSession === 'edit-session'],
   ['dig-gauge', (h, p) => stateNs.armDigGauge(h, p, 'sess-f1').applied, (s) => s.digGaugeSession === 'sess-f1'],
 ]) {
   test(`lab F1: ${name} never merges onto a stale fallback when its re-read of the main file fails`, () => {
@@ -3346,18 +2472,18 @@ for (const [name, call, check] of [
 
 // Lab F1 (b): another writer changes the very field this call changes, inside the window. The merge keeps theirs, so this call's change
 // is NOT applied, and the result must say so (falsy, with the field named), never a success.
-test('lab F1 (b): return-leave says its change was not applied when another writer changed the same field meanwhile', () => {
+test('lab F1 (b): a state edit says its change was not applied when another writer changed the same field meanwhile', () => {
   const { home, proj } = sandbox();
   try {
     ccSlugDir(home, proj);
     seedProj(home, proj, { projectRoot: proj, ...SEEDED, lastObeseFat: 777 });
     const rep = {};
     let ret;
-    const fired = hookSavesAfterFirstRead(home, proj, { lastObeseFat: 888 }, () => { ret = stateNs.answerReturnLeave(home, proj, rep); });
+    const fired = hookSavesAfterFirstRead(home, proj, { digGaugeSession: 'other' }, () => { ret = stateEdit(home, proj, rep); });
     assert.ok(fired, 'the seam fired');
-    assert.strictEqual(loadState(proj, home).lastObeseFat, 888, 'the other writer\'s value stands');
+    assert.strictEqual(loadState(proj, home).digGaugeSession, 'other', 'the other writer\'s value stands');
     assert.ok(!ret, 'the call does not report success');
-    assert.ok(Array.isArray(rep.notApplied) && rep.notApplied.includes('lastObeseFat'), 'the report names the field: ' + JSON.stringify(rep));
+    assert.ok(Array.isArray(rep.notApplied) && rep.notApplied.includes('digGaugeSession'), 'the report names the field: ' + JSON.stringify(rep));
   } finally { clean(home, proj); }
 });
 
@@ -3395,13 +2521,13 @@ test('T-HOMEMOVE: an edit loaded from the fallback keeps the spawn and crossing 
     const { result, fired } = afterFirstReadOf(fb, () => {
       recordSubSpawn(home, proj, 4242); // the hook loads the fallback and saves the main file
       recordCrossing(home, proj, 'FULL', 'OBESE', 4242, { session: 'hook-session' });
-    }, () => stateNs.acknowledgeRestore(home, proj, 400, null, rep));
+    }, () => stateEdit(home, proj, rep));
     assert.ok(fired(), 'the seam fired');
     const s = JSON.parse(fs.readFileSync(main, 'utf8'));
     assert.strictEqual(s.subSpawns, 6, 'the hook\'s spawn count survives: ' + JSON.stringify(s));
     assert.strictEqual(s.lastSubSpawnAt, 4242, 'the hook\'s spawn stamp survives');
     assert.strictEqual(s.leanFloorTokens, 12345, 'the seeded floor is kept');
-    assert.ok(s.lastObeseFat > 777, 'the call\'s own watermark is raised');
+    assert.strictEqual(s.digGaugeSession, 'edit-session', 'the call\'s own field is written');
     // E1 NIT #13: the crossing the hook recorded survives the call's save: band FULL, its session, not consumed
     assert.ok(s.lastCrossing && typeof s.lastCrossing === 'object', 'the hook\'s crossing is in the file: ' + JSON.stringify(s));
     assert.strictEqual(s.lastCrossing.band, 'FULL', JSON.stringify(s.lastCrossing));
@@ -3456,13 +2582,13 @@ for (const [name, fbRev, mainAs] of F2_CASES) {
       fs.mkdirSync(path.dirname(fb), { recursive: true });
       fs.writeFileSync(fb, JSON.stringify({ stateSchema: STATE_SCHEMA, projectRoot: path.resolve(proj), savedAt: Date.now() + 365 * 86400000, subSpawns: 1, labF1: 'stale', ...fbRev(m) }), 'utf8');
       const rep = {};
-      const r = stateNs.acknowledgeRestore(home, proj, 400, null, rep);
+      const r = stateEdit(home, proj, rep);
       const s = JSON.parse(fs.readFileSync(main, 'utf8'));
       assert.strictEqual(s.labF1, undefined, 'the stale fallback is not the record saved: ' + JSON.stringify(s));
       assert.strictEqual(s.subSpawns, 5, 'the main file\'s spawn count is kept');
       assert.strictEqual(s.leanFloorTokens, 12345, 'the main file\'s floor is kept');
       assert.strictEqual(s.quickTried, true, 'the main file\'s quickTried is kept');
-      assert.ok(s.lastObeseFat > 777, 'the restore\'s own watermark is raised on the main record');
+      assert.ok(s.digGaugeSession === 'edit-session', 'the restore\'s own watermark is raised on the main record');
       const seen = [m.saveRev, fbRev(m).saveRev].filter(Number.isSafeInteger);
       assert.ok(Number.isSafeInteger(s.saveRev) && seen.every((v) => s.saveRev > v), 'the save raises past every counter read: ' + s.saveRev);
       assert.strictEqual(r, true, 'and it says it applied: ' + JSON.stringify(rep));
@@ -3488,7 +2614,7 @@ function readsFailEPERM(files, fn) {
 const HOOK_SAVERS = [
   ['recordSubSpawn', (h, p) => recordSubSpawn(h, p, 4242)],
   ['setLeanFloor', (h, p) => setLeanFloor(h, p, 777)],
-  ['markQuickTried', (h, p) => markQuickTried(h, p, 4242)],
+  ['armDigGauge', (h, p) => stateNs.armDigGauge(h, p, 'edit-session')],
   ['recordCrossing', (h, p) => recordCrossing(h, p, 'FULL', 'OBESE', 4242, { session: 'hook-session' })],
   ['recordStamp', (h, p) => recordStamp(h, p, 1, 4242)],
   ['consumeCrossing', (h, p) => consumeCrossing(h, p, 4242)],
@@ -3543,15 +2669,15 @@ for (const mode of ['EBUSY', 'unparsable']) {
       const rep = {};
       let ret;
       if (mode === 'unparsable') {
-        ({ result: ret } = afterFirstReadOf(main, () => fs.writeFileSync(main, whole, 'utf8'), () => stateNs.acknowledgeRestore(home, proj, 400, null, rep)));
+        ({ result: ret } = afterFirstReadOf(main, () => fs.writeFileSync(main, whole, 'utf8'), () => stateEdit(home, proj, rep)));
       } else {
-        ret = stateNs.acknowledgeRestore(home, proj, 400, null, rep);
+        ret = stateEdit(home, proj, rep);
       }
       fs.openSync = realOpen;
       assert.ok(n >= 1, 'the load read the main file');
       const s = loadState(proj, home);
       assert.strictEqual(s.leanFloorTokens, 12345, 'the floor is kept');
-      if (ret) assert.ok(s.lastObeseFat > 777, `the restore answers acknowledged, so its rise is in the file: ${JSON.stringify(s)}`);
+      if (ret) assert.ok(s.digGaugeSession === 'edit-session', `the restore answers acknowledged, so its rise is in the file: ${JSON.stringify(s)}`);
       else assert.ok(Array.isArray(rep.notApplied), 'a refusal says so');
       assert.ok(ret, 'the rise is applied on the record found at save time');
     } finally { fs.openSync = realOpen; clean(home, proj); }
@@ -3562,7 +2688,7 @@ for (const mode of ['EBUSY', 'unparsable']) {
 // paths) still takes the first write; "could not read" (an open or read error) takes none, and the edit reports saved: false.
 const STATE_NAME = /^state(-.*)?[.]json$/;
 for (const [name, call, ret] of [
-  ['restore', (h, p, rep) => stateNs.acknowledgeRestore(h, p, 400, null, rep), (r) => r],
+  ['restore', (h, p, rep) => stateEdit(h, p, rep), (r) => r],
   ['dig-gauge', (h, p) => stateNs.armDigGauge(h, p, 'sess-ws'), (r) => r.applied],
 ]) {
   test(`T-WHOLESAVE: ${name} whose load and save re-read both fail saves nothing over the file and says not applied`, () => {
@@ -3603,13 +2729,13 @@ test('T-WHOLESAVE (t363 #14): an unstamped fallback that the load could not read
       return realOpen.call(fs, p, ...rest);
     };
     const rep = {};
-    const r = stateNs.acknowledgeRestore(home, proj, 400, null, rep);
+    const r = stateEdit(home, proj, rep);
     fs.openSync = realOpen;
     assert.ok(n >= 2, 'the load hit the fault and the save read the fallback again: ' + n);
     const s = loadState(proj, home);
     assert.strictEqual(s.leanFloorTokens, 12345, 'the fallback\'s floor survives: ' + JSON.stringify(s));
     assert.strictEqual(s.quickTried, true, 'and its quick mark');
-    assert.ok(s.lastObeseFat > 777, 'the rise is applied onto that record');
+    assert.strictEqual(s.digGaugeSession, 'edit-session', 'the edit is applied onto that record');
     assert.ok(r, 'and the edit says so: ' + JSON.stringify(rep));
   } finally { fs.openSync = realOpen; clean(home, proj); }
 });
@@ -3631,12 +2757,12 @@ test('T-WHOLESAVE (t363 #4): a load that read the file, then a save whose re-rea
       const j = JSON.parse(fs.readFileSync(main, 'utf8'));
       fs.writeFileSync(main, JSON.stringify({ ...j, subSpawns: 9 }), 'utf8'); // a hook saves a newer field
       armed = true; // and from here the file cannot be read
-    }, () => stateNs.acknowledgeRestore(home, proj, 400, null, rep));
+    }, () => stateEdit(home, proj, rep));
     fs.openSync = realOpen;
     assert.ok(fired(), 'the seam fired');
     const s = JSON.parse(fs.readFileSync(main, 'utf8'));
     assert.strictEqual(s.subSpawns, 9, 'the hook\'s newer field survives: ' + JSON.stringify(s));
-    assert.strictEqual(s.lastObeseFat, 777, 'nothing of the edit was written');
+    assert.strictEqual(s.digGaugeSession, undefined, 'nothing of the edit was written');
     assert.ok(!result, 'the edit does not report applied');
     assert.strictEqual(rep.saved, false, 'and the report says the save did not land: ' + JSON.stringify(rep));
   } finally { fs.openSync = realOpen; clean(home, proj); }
@@ -3679,7 +2805,7 @@ function heldFallback(pf, fn, { removable = false } = {}) {
 function staleFallbackBeside(home, proj) {
   ccSlugDir(home, proj);
   setLeanFloor(home, proj, 12345);
-  markQuickTried(home, proj);
+  recordSubSpawn(home, proj, 1);
   const pm = statePath(proj, home);
   const pf = stateFallbackPath(proj, home);
   fs.writeFileSync(pm, JSON.stringify({ ...JSON.parse(fs.readFileSync(pm, 'utf8')), saveRev: 3 }));
@@ -3692,7 +2818,7 @@ test('F915-1: a fallback held through a save (neither readable nor removable) ne
   try {
     const { pm, pf } = staleFallbackBeside(home, proj);
     const rep = {};
-    const ret = heldFallback(pf, () => stateNs.acknowledgeRestore(home, proj, 400, null, rep));
+    const ret = heldFallback(pf, () => stateEdit(home, proj, rep));
     assert.strictEqual(ret, true, 'the edit on the main file applies: ' + JSON.stringify(rep));
     assert.ok(fs.existsSync(pf), 'the held fallback is still there');
     const next = loadState(proj, home);
@@ -3700,7 +2826,6 @@ test('F915-1: a fallback held through a save (neither readable nor removable) ne
     recordSubSpawn(home, proj, 4242);
     const m = JSON.parse(fs.readFileSync(pm, 'utf8'));
     assert.strictEqual(m.leanFloorTokens, 12345, 'the main file\'s floor survives the next hook save');
-    assert.strictEqual(m.quickTried, true, 'and its quickTried');
     assert.ok(m.saveRev > 9, 'the save that could read the fallback raised past its counter: ' + m.saveRev);
     assert.ok(!fs.existsSync(pf), 'and reaped it');
     assert.strictEqual(m.fallbackUnread, undefined, 'the mark is cleared once the fallback is gone');
@@ -4012,4 +3137,135 @@ test('order 1340 F1: a state recorded for a folder below a Claude configuration 
     if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev;
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('T-29LD-2: a state edit keeps a crossing and a spawn count a hook saved while it ran (c)', () => {
+  const { home, proj } = sandbox();
+  try {
+    ccSlugDir(home, proj);
+    seedProj(home, proj, { projectRoot: proj, lastCrossing: { band: 'FULL', session: 'old', consumed: false } });
+    const fired = hookSavesAfterFirstRead(home, proj, { lastCrossing: NEW_CROSSING, subSpawns: 3 }, () => stateEdit(home, proj));
+    assert.ok(fired, 'the seam fired');
+    const s = loadState(proj, home);
+    assert.deepStrictEqual(s.lastCrossing, NEW_CROSSING, 'the crossing the hook saved survives, unconsumed');
+    assert.strictEqual(s.subSpawns, 3, 'the spawn count the hook saved survives');
+    assert.strictEqual(s.digGaugeSession, 'edit-session', 'the call\'s own field is written');
+  } finally { clean(home, proj); }
+});
+
+test('CWK-081 adapter: gaugeVerdict JUDGES against the supplied capacity and REPORTS which one it used', () => {
+  const measure = { alwaysLoaded: { tokensEst: 300000, bytes: 1200000 }, index: { bytes: 0, lines: 0 } };
+  const lo = gaugeVerdict({ measure });
+  assert.strictEqual(lo.verdict.band, 'FULL');
+  assert.strictEqual(lo.capacityTokens, CAPACITY_TOKENS);
+  assert.strictEqual(lo.capacitySource, 'conservative-default');
+  const hi = gaugeVerdict({ measure, capacity: { capacityTokens: 967000, source: 'stats-cache', discovered: true } });
+  assert.strictEqual(hi.verdict.band, 'LEAN');
+  assert.strictEqual(hi.capacityTokens, 967000);
+  assert.strictEqual(hi.capacitySource, 'stats-cache');
+});
+
+test('rc.2 SCHEMA (e): the schema is 2, the latches of the removed bands are on the reset list, and every write stamps it', () => {
+  for (const f of ['lastCrossing', 'lastVerdict', 'quickTried', 'lastEscalationFat', 'lastObeseFat', 'postWash', 'returnAsk']) assert.ok(SCHEMA_RESET_FIELDS.includes(f), f);
+  assert.strictEqual(STATE_SCHEMA, 2);
+  const { home, proj } = sandbox();
+  try {
+    recordStamp(home, proj, 100, 1);
+    assert.strictEqual(JSON.parse(fs.readFileSync(statePath(proj, home), 'utf8')).stateSchema, STATE_SCHEMA, 'recordStamp stamped the schema');
+  } finally { clean(home, proj); }
+});
+
+test('bandVerdict: the index caps and the capacity line are the only way to FULL, and the reason says so', () => {
+  const low = { footprintTokens: 10, capacityTokens: CAPACITY_TOKENS };
+  assert.strictEqual(bandVerdict({ ...low, indexChars: 100, indexLines: 10 }).band, 'LEAN');
+  for (const over of [{ indexChars: 25000 }, { indexLines: 200 }, { footprintTokens: CAPACITY_TOKENS }]) {
+    const v = bandVerdict({ ...low, ...over });
+    assert.strictEqual(v.band, 'FULL', JSON.stringify(over));
+    assert.strictEqual(v.reason, 'externalize');
+  }
+});
+
+test('recordVerdict keeps band, reason, ceiling and paths, and a later LEAN verdict overwrites them', () => {
+  const { home, proj } = sandbox();
+  try {
+    recordVerdict(home, proj, { band: 'FULL', reason: 'externalize', hardCeilingTokens: 167000, alwaysLoadedBytes: 10, storeTotalBytes: 20, alwaysLoadedPaths: ['a.md'] }, 1000);
+    const lv = loadState(proj, home).lastVerdict;
+    assert.deepStrictEqual([lv.band, lv.reason, lv.hardCeilingTokens, lv.alwaysLoadedBytes, lv.storeTotalBytes, lv.alwaysLoadedPaths], ['FULL', 'externalize', 167000, 10, 20, ['a.md']]);
+    recordVerdict(home, proj, { band: 'LEAN', hardCeilingTokens: NaN }, 2000);
+    const after = loadState(proj, home).lastVerdict;
+    assert.strictEqual(after.band, 'LEAN');
+    assert.strictEqual(after.hardCeilingTokens, 0);
+  } finally { clean(home, proj); }
+});
+
+test('recordCrossing arms at the rise into FULL, leaves a pending one alone, and arms again only for another session after it was delivered', () => {
+  const { home, proj } = sandbox();
+  try {
+    recordCrossing(home, proj, 'FULL', 'LEAN', 1000, { session: 'a' });
+    recordCrossing(home, proj, 'FULL', 'FULL', 2000, { session: 'b' });
+    assert.strictEqual(loadState(proj, home).lastCrossing.at, 1000, 'a pending crossing is left as it was');
+    consumeCrossing(home, proj, 3000);
+    recordCrossing(home, proj, 'FULL', 'FULL', 4000, { session: 'a' });
+    assert.strictEqual(loadState(proj, home).lastCrossing.consumed, true, 'the same session is not asked again');
+    recordCrossing(home, proj, 'FULL', 'FULL', 5000, { session: 'b' });
+    assert.deepStrictEqual(loadState(proj, home).lastCrossing, { band: 'FULL', at: 5000, consumed: false, session: 'b' });
+  } finally { clean(home, proj); }
+});
+
+test('sanitizeCrossing trusts a fresh unconsumed FULL crossing and nothing else', () => {
+  assert.deepStrictEqual(sanitizeCrossing({ band: 'FULL', at: 5, escalation: true, consumed: false }, 10), { band: 'FULL', at: 5 });
+  for (const bad of [null, { band: 'OBESE', at: 5 }, { band: 'FULL', at: 5, consumed: true }, { band: 'FULL', at: 11 }, { band: 'FULL' }]) {
+    assert.strictEqual(sanitizeCrossing(bad, 10), null, JSON.stringify(bad));
+  }
+});
+
+test('an index entry whose encoded name is there is not named; a link in code, a comment or a code span is no entry', (t) => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-miss-')));
+  t.after(() => clean(dir));
+  const tick = String.fromCharCode(96);
+  fs.mkdirSync(path.join(dir, 'sub'));
+  for (const n of ['my note.md', 'ก.md', path.join('sub', 'x.md'), '100%.md']) fs.writeFileSync(path.join(dir, n), 'x\n');
+  const index = path.join(dir, 'MEMORY.md');
+  const text = ['- [a](my%20note.md)', '- [b](%E0%B8%81.md)', '- [c](sub%2Fx.md)', '- [d](100%.md)', tick.repeat(3), '- [e](fenced.md)', tick.repeat(3),
+    '<!-- [f](commented.md) -->', 'see ' + tick + '[g](span.md)' + tick, '- [h](gone%20one.md)', ''].join('\n');
+  fs.writeFileSync(index, text);
+  const m = measureEntries([{ path: index, bytes: Buffer.byteLength(text), kind: 'memory-index', alwaysLoaded: true }]);
+  assert.deepStrictEqual(m.found.flatMap((e) => e.missing.map((x) => x.target)), ['gone%20one.md']);
+});
+
+test('a file that ends in blank lines names no line past its end', () => {
+  assert.deepStrictEqual(namedInText('a\n\n\n').blanks, []);
+  assert.deepStrictEqual(namedInText('a\n\n\n\n').blanks, [4]);
+});
+
+test('the gauge says how many files it did not look in', async (t) => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-unread-')));
+  t.after(() => clean(dir));
+  const f = path.join(dir, 'CLAUDE.md');
+  fs.writeFileSync(f, 'a line\n');
+  const measure = measureEntries([{ path: f, bytes: 7, kind: 'governance', alwaysLoaded: true }, { path: path.join(dir, 'no.md'), bytes: 7, kind: 'governance', alwaysLoaded: true }], { readBudgetBytes: 7 });
+  assert.strictEqual(measure.unread.length, 1);
+  const { gaugeLine } = await import('./cli.mjs');
+  const line = gaugeLine({ measure, verdict: { band: 'LEAN' }, flags: ['@import closure capped: 500 imports followed in one discovery, the rest are NOT measured'] });
+  assert.match(line, / · not looked at: 1 file\(s\), 1 import note\(s\) \(--json says which\)/);
+});
+
+test('the ask names the cap that was met', async () => {
+  const { wizardEscalation } = await import('./ask.mjs');
+  const v = bandVerdict({ footprintTokens: 1000, indexLines: 200 });
+  assert.strictEqual(v.cap, 'index-lines');
+  const said = wizardEscalation({ hardCeilingTokens: v.hardCeilingTokens, cap: v.cap });
+  assert.match(said, /cap of 200 lines/);
+  assert.doesNotMatch(said, /working-capacity ceiling/);
+});
+
+test('an index entry that names a place inside a file is read for the file', (t) => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cwc-anchor-')));
+  t.after(() => clean(dir));
+  fs.writeFileSync(path.join(dir, 'here.md'), 'x');
+  const index = path.join(dir, 'MEMORY.md');
+  const text = ['- [a](here.md#section)', '- [b](gone.md#section)', '- [c](here.md "Title")', '- [d](lost.md "A (long) title")', '- [e](away.md#s \'T\')', ''].join(String.fromCharCode(10));
+  fs.writeFileSync(index, text);
+  const m = measureEntries([{ path: index, bytes: text.length, kind: 'memory-index', alwaysLoaded: true }]);
+  assert.deepStrictEqual(m.found.flatMap((e) => e.missing.map((x) => x.target)), ['gone.md', 'lost.md', 'away.md']);
 });

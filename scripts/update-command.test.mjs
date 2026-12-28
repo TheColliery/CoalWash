@@ -23,15 +23,17 @@ const STEP_1 = [
   "1. **Check.** Read the newest published version at `https://api.github.com/repos/TheColliery/CoalWash/releases/latest` (its `tag_name`), with your web-fetch tool, or with `curl` where you have none. Run no `git` for this check, from any folder. If that address gives no answer, step 1 has no answer.",
   "   Compare the newest `vX.Y.Z` with the `version` in the installed plugin's own `.claude-plugin/plugin.json` (the plugin's folder, never the project's).",
 ].join('\n');
-const HOOK_FIRST = '[CoalWash] [self-update due] Offer the update check; on a yes, do steps 1 and 2 of the /coalwash:update command (`commands/update.md` in the plugin\'s folder) as they are written there, and check in no other way. With no network, or no answer from step 1, say so and name the update of step 2 for later (the command, or on a file-copy install the copy), without asking for it now. The hook only scheduled this.';
+const DESCRIPTION = 'description: Answers any question about whether CoalWash is current, up to date or the newest version, checks for a newer one and offers it, or sets how updates are handled.';
+const HOOK_FIRST ='[CoalWash] [self-update due] Offer the update check; on a yes, do steps 1 and 2 of the /coalwash:update command (`commands/update.md` in the plugin\'s folder) as they are written there, and check in no other way. With no network, or no answer from step 1, say so and name the update of step 2 for later (the command, or on a file-copy install the copy), without asking for it now. The hook only scheduled this.';
 
 for (const rel of [path.join('commands', 'update.md'), path.join('plugin', 'commands', 'update.md')]) {
   test(`${rel} holds the opening from "With no network" on and step 1 whole, letter for letter`, () => {
     const text = fs.readFileSync(path.join(REPO, rel), 'utf8').replace(/\r\n/g, '\n');
     assert.ok(text.includes(OPENING), 'the opening paragraph from "With no network" on');
     assert.ok(text.includes(STEP_1), 'step 1, its "Check." sentence and its "Compare" line');
-    // The opening and step 1 as printed: the word git stands once, in "Run no `git` for this check".
-    const printed = [OPENING, STEP_1].join('\n');
+    assert.ok(text.includes(DESCRIPTION + '\n'), 'the description line of the command');
+    // Cut out of the file itself, from the opening to the end of step 1's lines: the word git stands once, in "Run no `git` for this check".
+    const printed = text.slice(text.indexOf(OPENING), text.indexOf('\n2. ', text.indexOf(STEP_1)));
     assert.deepStrictEqual(printed.match(/\bgit\b/g), ['git'], 'the word git once, in the Check sentence');
     assert.ok(printed.includes('Run no `git` for this check'), 'the Check sentence says run no git');
   });
