@@ -11,8 +11,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { gauge, gaugeLine, measureOnly } from './cli.mjs';
-import { FAT_BIN_NAME, STORE_OLD_NAME, recordBinItem, listBin } from './tailings.mjs';
+import { gauge, gaugeLine, measureOnly, recover, recoverLine } from './cli.mjs';
+import { FAT_BIN_NAME, STORE_OLD_NAME, recordBinItem } from './tailings.mjs';
 import { snapshotOnFirstWrite } from './writeguard.mjs';
 import { stateFallbackPath, loadState } from './caliper.mjs';
 
@@ -422,23 +422,6 @@ test('config-status --json: the raw resolution + ignored shape, machine-readable
   } finally { clean(home, proj); }
 });
 
-test('gauge --json: one call returns recover + platform + measure + verdict + breakEven, exit 0', () => {
-  const { home, proj } = sandbox();
-  try {
-    const r = run(proj, home, ['gauge', '--json']);
-    assert.strictEqual(r.status, 0, r.stderr);
-    const g = JSON.parse(r.stdout);
-    assert.strictEqual(g.recover.recovered, 'none');
-    assert.strictEqual(g.platform, 'claude-code');
-    assert.ok(g.measure.alwaysLoaded.tokensEst > 0, 'the seeded CLAUDE.md was measured');
-    assert.ok(['LEAN', 'OBESE', 'FULL'].includes(g.verdict.band));
-    assert.strictEqual(typeof g.breakEven.economical, 'boolean');
-    assert.ok(Number.isFinite(g.breakEven.fatTokens), 'the MEASURED certain fat rides the breakEven block (task #4)');
-    assert.ok(Number.isFinite(g.breakEven.muscleTokens), 'measured muscle reported beside it');
-    assert.strictEqual(g.breakEven.floorUnmeasured, undefined, 'the floor family is GONE from the gauge output, not defaulted');
-  } finally { clean(home, proj); }
-});
-
 test('gauge --json: roleMemories is PER-STORE in the output (per method.md §0) — a role-memory store must be visible from the door every caller uses, not just inside discoverClassB', () => {
   const { home, proj } = sandbox();
   try {
@@ -536,7 +519,7 @@ test('restore: a missing id argument is a usage error — exit 1, usage on stder
   try {
     const r = run(proj, home, ['restore']);
     assert.strictEqual(r.status, 1);
-    assert.match(r.stderr, /usage: cli\.mjs <command>, run by its full path from the project's folder\. Commands: gauge \[--json\] \| restore --from <file> --to-temp \| restore <id>/);
+    assert.match(r.stderr, /usage: cli\.mjs <command>, run by its full path from the project's folder\. Commands: gauge \[--json\] \| recover \[--json\] \[--platform antigravity\] \| restore --from <file> --to-temp \| restore <id>/);
   } finally { clean(home, proj); }
 });
 
@@ -552,34 +535,6 @@ test('F1: a traversal-shaped id via the CLI is a clean not-found — exit 1, emp
       assert.ok(r.stderr.includes('not found'), r.stderr);
     }
   } finally { clean(home, proj); }
-});
-
-test('gauge() direct call: honors an explicit home/cwd — and a poisoned stored floor changes NOTHING (task #4: no floor is ever read)', () => {
-  const { home, proj } = sandbox();
-  // claudeBaseDir consults CLAUDE_CONFIG_DIR before the home argument — clear
-  // it for the in-process call so the sandbox home stays hermetic.
-  const savedEnv = process.env.CLAUDE_CONFIG_DIR;
-  delete process.env.CLAUDE_CONFIG_DIR;
-  try {
-    // A poisoned (grossly-implausible) stored floor is INERT: task #4 measures
-    // fat and muscle from content, so no stored floor is consulted at all.
-    const sp = projStatePath(home, proj);
-    fs.mkdirSync(path.dirname(sp), { recursive: true });
-    fs.writeFileSync(sp, JSON.stringify({ leanFloorTokens: 10 ** 9 }), 'utf8');
-    const g = gauge({ cwd: proj, home });
-    assert.ok(['LEAN', 'OBESE', 'FULL'].includes(g.verdict.band), 'the gauge ran on the explicit home/cwd');
-    assert.strictEqual(g.breakEven.floorUnmeasured, undefined, 'no floor is consulted, poisoned or not');
-    // The fat figure is a LOWER BOUND and the line must say so in EITHER
-    // shape — `certain fat ~N tok (lower bound)` when something was proven,
-    // or `no provable fat (lower bound — ...)` when nothing was. Pinning the
-    // bound label rather than one phrasing is stricter than the old
-    // `/certain fat ~\d+ tok/`: that regex passed on a line making a bare
-    // clean-bill claim, which is the defect this wording fixes.
-    assert.match(gaugeLine(g), /\(lower bound/);
-  } finally {
-    if (savedEnv !== undefined) process.env.CLAUDE_CONFIG_DIR = savedEnv;
-    clean(home, proj);
-  }
 });
 
 // measureOnly — the recovery-free entry an unattended runner (CI/Action) needs.
@@ -628,14 +583,17 @@ test('measureOnly: writes NOTHING even with a dangling journal present — the t
     assert.strictEqual(treeSnapshot(proj), beforeProj, 'PROJECT tree byte-identical: no restore, no journal deletion, no state write');
     assert.strictEqual(treeSnapshot(home), beforeHome, 'HOME tree byte-identical: no state/stamp written either');
 
-    // and the control: gauge() on the SAME input DOES act, which is what makes
-    // the assertion above meaningful rather than vacuous.
-    gauge({ cwd: proj, home });
-    assert.notStrictEqual(treeSnapshot(proj), beforeProj, 'gauge() DOES touch the tree — so measureOnly leaving it untouched is a real difference');
+    assert.deepStrictEqual(gauge({ cwd: proj, home }).cutOff, { command: 'cli.mjs recover' }, 'the gauge names the cut-off run and its undo');
+    assert.strictEqual(treeSnapshot(proj), beforeProj, 'and touches nothing');
+
+    // and the control: recover() on the SAME input DOES act, which is what makes
+    // the assertions above meaningful rather than vacuous.
+    recover({ cwd: proj, home });
+    assert.notStrictEqual(treeSnapshot(proj), beforeProj, 'recover() DOES touch the tree');
   } finally { clean(home, proj); }
 });
 
-test('measureOnly and gauge agree on every measurement field — the split changed nothing but the preflight', () => {
+test('measureOnly and gauge agree on every measurement field — the gauge adds only whether a run was cut off', () => {
   const { home, proj } = sandbox();
   try {
     const m = measureOnly({ cwd: proj, home });
@@ -643,7 +601,7 @@ test('measureOnly and gauge agree on every measurement field — the split chang
     for (const k of ['projectRoot', 'platform']) assert.deepStrictEqual(g[k], m[k], k);
     assert.deepStrictEqual(g.verdict, m.verdict, 'same verdict');
     assert.deepStrictEqual(g.measure.alwaysLoaded.tokensEst, m.measure.alwaysLoaded.tokensEst, 'same footprint');
-    assert.ok('recover' in g && !('recover' in m), 'the ONLY difference is the recover key');
+    assert.ok('cutOff' in g && !('cutOff' in m), 'the ONLY difference is the cutOff key');
   } finally { clean(home, proj); }
 });
 
@@ -683,7 +641,7 @@ function nested({ umbrellaBytes, roomBytes }) {
 
 test('NESTED-HABITAT: a room FALSE-FULLed by its inherited umbrella now reads LEAN — the cap is computed on room-owned only', () => {
   // Umbrella far over any plausible ceiling; the room itself is trivial.
-  const { home, room } = nested({ umbrellaBytes: 400_000, roomBytes: 4_000 });
+  const { home, room } = nested({ umbrellaBytes: 800_000, roomBytes: 4_000 });
   try {
     const g = measureOnly({ cwd: room, home });
     assert.strictEqual(g.verdict.band, 'LEAN', `the room's OWN content is ~1k tok — it must not be FULL (got ${g.verdict.band}/${g.verdict.reason})`);
@@ -716,7 +674,7 @@ test('NESTED-HABITAT CONTROL: a room over its OWN cap still reads FULL — the w
     seedRoomFatAndCapIndex(home, room);
     const g = measureOnly({ cwd: room, home });
     assert.strictEqual(g.verdict.band, 'FULL', 'room-owned fat over the ceiling must still hit the wall');
-    assert.strictEqual(g.verdict.reason, 'absolute-cap');
+    assert.strictEqual(g.verdict.reason, 'externalize');
   } finally { clean(home); }
 });
 
@@ -729,50 +687,16 @@ test('NESTED-HABITAT CONTROL 2: the umbrella is excluded, the room\'s own fat is
   } finally { clean(home); }
 });
 
-// ---------------------------------------------------------------------------
-// STATION-4 finding, answered in CODE: every recovery REFUSAL returns
-// recovered:'none' + an error, so the terse line dropped all of them and a
-// poisoned journal in a fresh checkout produced byte-identical output to no
-// journal at all. 'none' WITHOUT an error still stays silent — that is the
-// common path and it is genuinely nothing.
-// ---------------------------------------------------------------------------
-test('gaugeLine SURFACES a refused recovery, and stays silent when there was simply nothing to do', () => {
-  const base = { verdict: { band: 'LEAN', bmi: 0 }, measure: { alwaysLoaded: { tokensEst: 1000 } } };
-  const quiet = gaugeLine({ ...base, recover: { recovered: 'none' } });
-  assert.ok(!/REFUSED|recovered dangling/.test(quiet), `no journal = no clause (got: ${quiet})`);
-  const refused = gaugeLine({ ...base, recover: { recovered: 'none', error: 'containment: the derived project anchor (/x) is the home directory or an ancestor of it — refusing fail-closed' } });
-  assert.match(refused, /dangling run REFUSED/, 'a refusal must be VISIBLE at the front door, not only under --json');
-  assert.match(refused, /--json/, 'and it must point at where the reason lives');
-  assert.ok(refused.length < quiet.length + 90, 'the terse line stays terse — the long reason belongs in --json');
-  const done = gaugeLine({ ...base, recover: { recovered: 'rolled-back', restored: 2 } });
-  assert.match(done, /recovered dangling run: rolled-back/, 'the success clause is unchanged');
+test('gaugeLine names a cut-off run with the command that undoes it, and says nothing when none stands', () => {
+  const base = { verdict: { band: 'LEAN' }, measure: { alwaysLoaded: { tokensEst: 1000 } } };
+  assert.doesNotMatch(gaugeLine({ ...base, cutOff: null }), /cut off|recover/);
+  assert.match(gaugeLine({ ...base, cutOff: { command: 'cli.mjs recover' } }), /an earlier paid run was cut off; cli\.mjs recover undoes it/);
 });
 
-// grad9 R8-F6 (carried from round 8, never routed until now): the assertion
-// this test used to make — that 'partial' reads as "recovered dangling run:
-// partial", the SAME shape as a clean success — WAS THE BUG, encoded as an
-// expected value. `recoverDangling` sets `error` alongside
-// `recovered:'partial'` specifically because SOME restore failed or was
-// refused (journal + snapshot kept, a mixed on-disk state) — the one outcome
-// that most needs the reader's attention read exactly like full success and
-// `rec.error` was never surfaced. RED-FIRST: swap cli.mjs to HEAD (pre-fix),
-// this must fail (the old 'recovered dangling run: partial' text, no mention
-// of the failure/refusal or that anything needs a look).
-test('RED-FIRST/R8-F6: gaugeLine gives a PARTIAL recovery its own visible clause, distinct from a clean success', () => {
-  const base = { verdict: { band: 'LEAN', bmi: 0 }, measure: { alwaysLoaded: { tokensEst: 1000 } } };
-  const partial = gaugeLine({ ...base, recover: { recovered: 'partial', restored: 1, error: 'x' } });
-  assert.match(partial, /PARTIALLY recovered/i, `a partial recovery must be visibly distinct from a clean one (got: ${partial})`);
-  assert.doesNotMatch(partial, /recovered dangling run: partial/, 'must not read as the generic success clause');
-  assert.match(partial, /--json/, 'must point at where the failure/refusal detail lives');
-});
-
-test('RED-FIRST/R8-F6 control: a clean success (rolled-back/cleaned/no-mutation) still reports as itself, unaffected by the partial-specific clause', () => {
-  const base = { verdict: { band: 'LEAN', bmi: 0 }, measure: { alwaysLoaded: { tokensEst: 1000 } } };
-  for (const recovered of ['rolled-back', 'cleaned', 'no-mutation']) {
-    const line = gaugeLine({ ...base, recover: { recovered } });
-    assert.match(line, new RegExp(`recovered dangling run: ${recovered}`), `${recovered} must still read as a plain success`);
-    assert.doesNotMatch(line, /PARTIALLY/i);
-  }
+test('recoverLine says what the undo did: a refusal with its reason, a partial one apart from a clean one', () => {
+  assert.match(recoverLine({ recovered: 'none', error: 'containment: refusing fail-closed' }), /recover: none · containment: refusing fail-closed/);
+  assert.match(recoverLine({ recovered: 'partial', restored: 1, error: 'x' }), /recover: partial · some item\(s\) failed or were refused; the journal and snapshot are kept · x/);
+  for (const recovered of ['rolled-back', 'cleaned', 'no-mutation', 'none']) assert.strictEqual(recoverLine({ recovered }), `[CoalWash] recover: ${recovered}`);
 });
 
 
@@ -1200,35 +1124,6 @@ function seedState(home, proj, st) {
   fs.writeFileSync(sp, JSON.stringify({ projectRoot: fs.realpathSync.native(proj), stateSchema: 1, ...st }), 'utf8');
   return sp;
 }
-for (const [label, patch] of [['the save fails', null], ['another writer changed the field and the save fails', { lastObeseFat: 999 }]]) {
-  test(`L887-1: restore says its state record was NOT updated when ${label}, never "(the rest was applied)", and still hands back the bytes`, () => {
-    const { home, proj } = sandbox();
-    try {
-      const sp = seedState(home, proj, { lastObeseFat: 1000 });
-      const content = 'restored lines\n';
-      const rec = recordBinItem(proj, FAT_BIN_NAME, { content: Buffer.from(content), original: path.join(proj, 'MEMORY.md'), origin: 'program-cut', now: Date.now() });
-      const id = (rec && rec.id) || (listBin(proj, FAT_BIN_NAME)[0] || {}).id;
-      assert.ok(id, 'a bin item to restore');
-      const r = runPreloaded(proj, home, saveFailsPreload(proj), ['restore', id], { CW891_STATE: sp, CW891_PATCH: patch ? JSON.stringify(patch) : '', CW891_AT: '1' });
-      assert.strictEqual(r.stdout, content, 'the restored bytes are on stdout: ' + r.stderr);
-      assert.match(r.stderr, /NOT updated \(the state file could not be saved\)/, 'the failed save is named: ' + r.stderr);
-      assert.doesNotMatch(r.stderr, /the rest was applied/, 'nothing was saved, so nothing else was applied: ' + r.stderr);
-      assert.strictEqual(r.status, 0, 'exit 0: the bytes are restored, and a re-run would raise the watermark twice: ' + r.stderr);
-    } finally { clean(home, proj); }
-  });
-}
-test('L887-1: return-leave whose save fails after another writer changed its field says NOT applied, never "(the rest was applied)"', () => {
-  const { home, proj } = sandbox();
-  try {
-    const sp = seedState(home, proj, { returnAsk: true, lastVerdict: { fatTokens: 1000 }, lastObeseFat: 777 });
-    // the CLI's own returnAsk check is the first read; the edit's load is the second
-    const r = runPreloaded(proj, home, saveFailsPreload(proj), ['return-leave'], { CW891_STATE: sp, CW891_PATCH: JSON.stringify({ lastObeseFat: 888 }), CW891_AT: '2' });
-    assert.match(r.stderr, /NOT applied: the state file could not be saved/, 'the failed save is named: ' + r.stderr);
-    assert.doesNotMatch(r.stderr, /the rest was applied/, 'nothing was saved: ' + r.stderr);
-    assert.strictEqual(r.status, 1, 'and it exits 1: ' + r.stderr);
-  } finally { clean(home, proj); }
-});
-
 // N880-5: a write into the created --out file fails, and right after the code looks at the name, another file takes it. The cleanup
 // must never remove the file now at the name; it empties the created file through its own handle and leaves it in place.
 test('N880-5: writeguard-restore --out whose write fails never removes a file that took the name, and empties its own file through the handle', () => {
@@ -1286,38 +1181,6 @@ function fbEnv(home, proj, sp) {
   try { delete process.env.CLAUDE_CONFIG_DIR; fb = stateFallbackPath(fs.realpathSync.native(proj), home); } finally { if (had) process.env.CLAUDE_CONFIG_DIR = was; }
   return { CW938_STATE: sp, CW938_FB: fb, CW938_REC: JSON.stringify({ projectRoot: fs.realpathSync.native(proj), stateSchema: 1, lastObeseFat: 4242, saveRev: 3 }) };
 }
-test('M3a: return-leave whose state record changes beside state.json during the save says it was left as it is, plus a note, and exits 0', () => {
-  const { home, proj } = sandbox();
-  try {
-    const sp = seedState(home, proj, { returnAsk: true, lastVerdict: { fatTokens: 1000 }, lastObeseFat: 777 });
-    const env = fbEnv(home, proj, sp);
-    const r = runPreloaded(proj, home, fallbackDuringRenamePreload(proj), ['return-leave'], env);
-    const st = JSON.parse(fs.readFileSync(sp, 'utf8'));
-    assert.strictEqual(st.returnAsk, undefined, 'the edit is on disk: ' + JSON.stringify(st));
-    assert.doesNotMatch(r.stderr, /could not be saved|re-run it/, 'a save that landed is never called failed: ' + r.stderr);
-    assert.match(r.stderr, /return left as it is/, r.stderr);
-    assert.match(r.stderr, /a state record beside it changed during the save and was kept unread; the next load keeps the record with the higher save counter \(this save's on a tie\) and drops the other record's changes/, 'the note: ' + r.stderr);
-    assert.ok(fs.existsSync(env.CW938_FB), 'the changed record is kept');
-    assert.strictEqual(r.status, 0, 'exit 0: ' + r.stderr);
-  } finally { clean(home, proj); }
-});
-test('M3a: restore whose state record changes beside state.json during the save says the record was saved, plus a note, never NOT updated', () => {
-  const { home, proj } = sandbox();
-  try {
-    const sp = seedState(home, proj, { lastObeseFat: 1000 });
-    const content = 'restored lines\n';
-    const rec = recordBinItem(proj, FAT_BIN_NAME, { content: Buffer.from(content), original: path.join(proj, 'MEMORY.md'), origin: 'program-cut', now: Date.now() });
-    const id = (rec && rec.id) || (listBin(proj, FAT_BIN_NAME)[0] || {}).id;
-    assert.ok(id, 'a bin item to restore');
-    const r = runPreloaded(proj, home, fallbackDuringRenamePreload(proj), ['restore', id], fbEnv(home, proj, sp));
-    assert.strictEqual(r.stdout, content, r.stderr);
-    assert.ok(JSON.parse(fs.readFileSync(sp, 'utf8')).lastObeseFat > 1000, 'the watermark rose on disk');
-    assert.doesNotMatch(r.stderr, /NOT updated/, 'a save that landed is never called failed: ' + r.stderr);
-    assert.match(r.stderr, /state record was saved; a state record beside it changed during the save and was kept unread; the next load keeps the record with the higher save counter \(this save's on a tie\) and drops the other record's changes/, r.stderr);
-    assert.strictEqual(r.status, 0, r.stderr);
-  } finally { clean(home, proj); }
-});
-
 // E1 t401 #2 (29oy fire 947): the M3a note said "the next save reconciles it". What follows is decided by the next LOAD: it keeps the
 // record with the higher save counter (main on a tie, fallbackNewer) and drops the other record's changes; no later save brings them
 // back (merging two writers' records would re-open lab F1). Both arms through dig-gauge: this save writes counter 6 while a record
@@ -1471,4 +1334,36 @@ test('restore --to-temp prints the real path of the file when the temp folder is
   assert.strictEqual(p, fs.realpathSync.native(p), 'the printed path is already the real path');
   assert.ok(p.startsWith(fs.realpathSync.native(real) + path.sep), `the printed path is inside the real folder: ${p}`);
   assert.ok(Buffer.compare(fs.readFileSync(p), f.body) === 0, 'the item, byte for byte');
+});
+
+test('gauge --json: one call returns recover + platform + measure + verdict, what was named per file, and no payback block, exit 0', () => {
+  const { home, proj } = sandbox();
+  try {
+    const r = run(proj, home, ['gauge', '--json']);
+    assert.strictEqual(r.status, 0, r.stderr);
+    const g = JSON.parse(r.stdout);
+    assert.strictEqual(g.cutOff, null);
+    assert.strictEqual(g.platform, 'claude-code');
+    assert.ok(g.measure.alwaysLoaded.tokensEst > 0, 'the seeded CLAUDE.md was measured');
+    assert.ok(['LEAN', 'FULL'].includes(g.verdict.band));
+    assert.ok(Array.isArray(g.measure.found), 'what was named rides the measure');
+    assert.strictEqual(g.breakEven, undefined);
+  } finally { clean(home, proj); }
+});
+
+test('gauge() direct call: honors an explicit home/cwd, and a poisoned stored floor changes nothing', () => {
+  const { home, proj } = sandbox();
+  const savedEnv = process.env.CLAUDE_CONFIG_DIR;
+  delete process.env.CLAUDE_CONFIG_DIR;
+  try {
+    const sp = projStatePath(home, proj);
+    fs.mkdirSync(path.dirname(sp), { recursive: true });
+    fs.writeFileSync(sp, JSON.stringify({ leanFloorTokens: 10 ** 9 }), 'utf8');
+    const g = gauge({ cwd: proj, home });
+    assert.strictEqual(g.verdict.band, 'LEAN', 'the gauge ran on the explicit home/cwd');
+    assert.doesNotMatch(gaugeLine(g), /certain fat|break-even/);
+  } finally {
+    if (savedEnv !== undefined) process.env.CLAUDE_CONFIG_DIR = savedEnv;
+    clean(home, proj);
+  }
 });

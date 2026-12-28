@@ -35,8 +35,8 @@
 // than it occupied is a drop too (occurrence collapse — `878`x3 -> x1 passed
 // the old set diff silently). Removing an EXACT-duplicate line stays free BY
 // CONSTRUCTION: occurrences are counted once per distinct line, which is the
-// mechanical broom's own dup-cut spec (an identical line survives, so the
-// removal is information-free).
+// exact-duplicate rule (an identical line survives, so no token is lost);
+// the paid pass still asks a name for that line (lineDrops).
 //
 // Class 9 — number-precision (beta.12, twice-justified: M29 "exact 44,192
 // survives only as rounded 44k" + M12 "exact 64.6%" -> ~65%): a dropped exact
@@ -65,6 +65,8 @@
 //
 // Semantic prose fidelity (is this lesson load-bearing?) is the PAID layer
 // (outsider/insider/human) — deliberately NOT this module's job.
+
+import { codeMask } from './code-mask.mjs';
 
 const WIKILINK_RE = /\[\[([^[\]]+)\]\]/g;
 const ISO_DATE_RE = /\b\d{4}-\d{2}-\d{2}\b/g;
@@ -130,9 +132,8 @@ const FENCE_LINE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 // interruption + list/blockquote-indent context this line-local fence state
 // machine doesn't track — a wrong heuristic risks mis-classifying real
 // nested-list prose as "protected code" and masking a genuine drop, which is
-// worse than the current honest gap. (The broom's empty-table cut was retired
-// to flag-only 2026-07-24, so there is NO broom-side mitigation to lean on —
-// a standalone gate gap, not an asymmetry with a broom counterpart.)
+// worse than the current honest gap. (Nothing else in the engine cuts a table,
+// so this is a standalone gate gap.)
 export function fencedLines(text) {
   const out = new Set();
   let fence = null; // { char, len } while inside a fence
@@ -1129,4 +1130,40 @@ export function gateFiles(pairs) {
     for (const d of r.drops) drops.push({ path: p, ...d });
   }
   return { pass: drops.length === 0, files, drops };
+}
+
+// THE PAID PASS'S LINE. A line that stood more than once in the texts a plan rewrites and ends with fewer copies must be
+// named by the plan; a line that stood once is the plan's own matter. Copies in code, front matter and comments are
+// counted apart from copies in the text, and there a blank line is a line. A line is compared without its end and end
+// spaces. A delete action names its own lines, so its text is not in `origs`.
+//   repeated: [{ key, lost, before, after }]   single: lines that stood once and are gone
+export function lineDrops(origs, nexts) {
+  const count = (texts) => {
+    const out = new Map(); // key -> [copies in the text, copies in code]
+    for (const text of texts) {
+      const { lines, mask } = codeMask(text);
+      if (lines.length && lines[lines.length - 1] === '') lines.pop();
+      lines.forEach((line, i) => {
+        const key = (i === 0 && line.charCodeAt(0) === 0xfeff ? line.slice(1) : line).replace(/[ \t\r]+$/, '');
+        const zone = mask[i] ? 1 : 0;
+        if (!key && !zone) return;
+        const c = out.get(key) || [0, 0];
+        c[zone]++;
+        out.set(key, c);
+      });
+    }
+    return out;
+  };
+  const before = count(origs);
+  const after = count(nexts);
+  const repeated = [];
+  let single = 0;
+  for (const [key, c] of before) {
+    const a = after.get(key) || [0, 0];
+    const lost = Math.max(0, c[0] - a[0]) + Math.max(0, c[1] - a[1]);
+    if (!lost) continue;
+    if (c[0] + c[1] < 2) single += lost;
+    else repeated.push({ key, lost, before: c[0] + c[1], after: a[0] + a[1] });
+  }
+  return { repeated, single };
 }

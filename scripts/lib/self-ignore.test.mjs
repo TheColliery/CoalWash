@@ -9,7 +9,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { gitEnv } from './git-env.mjs';
-import { applyPlan } from './apply.mjs';
+import { applyPlan as rawApplyPlan } from './apply.mjs';
+// Every plan of these tests is one of the paid pass (a plan with no origin is the free pass, which writes nothing).
+const applyPlan = (plan, opts) => rawApplyPlan(plan && typeof plan === 'object' && plan.origin === undefined ? { ...plan, origin: 'wizard-cut' } : plan, opts);
 import { ensureCatchAllIgnore, SELF_IGNORE_BODY } from './repo-fs.mjs';
 import { snapshotOnFirstWrite } from './writeguard.mjs';
 import { removeTree } from './test-plan.mjs';

@@ -9,10 +9,12 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { applyPlan } from './apply.mjs';
+import { applyPlan as rawApplyPlan } from './apply.mjs';
+// Every plan of these tests is one of the paid pass (a plan with no origin is the free pass, which writes nothing).
+const applyPlan = (plan, opts) => rawApplyPlan(plan && typeof plan === 'object' && plan.origin === undefined ? { ...plan, origin: 'wizard-cut' } : plan, opts);
 import { runEstate } from './estate-archive.mjs';
 import { runRetier } from './retier.mjs';
-import { gauge } from './cli.mjs';
+import { recover } from './cli.mjs';
 import { globalConfigPath, loadMergedConfigReport } from './config-load.mjs';
 import { offRefusal, offRefusalLines, offRefusalPrint } from './off-gate.mjs';
 import { ccProjectSlug } from './class-b.mjs';
@@ -226,7 +228,7 @@ test('CLI estate under "off" (a /coalwash:stats read): exit 0, the report prints
 
 // --- the stats path stays allowed (T-29TC-3) -------------------------------------------------------------------------
 
-test('the stats gauge under "off" still rolls back a dangling run (the owner kept /coalwash:stats and its recovery allowed)', () => {
+test('recover under "off" still rolls back a cut-off run: undoing is not a wash', () => {
   const { home, proj } = sandbox();
   try {
     setGlobal(home, { coalwashMode: 'off' });
@@ -242,8 +244,8 @@ test('the stats gauge under "off" still rolls back a dangling run (the owner kep
       version: 1, status: 'applying', snapDir, roots: [proj],
       steps: [{ i: 0, type: 'rewrite', path: target, status: 'done', post: crypto.createHash('sha256').update('HALF-WRITTEN BY AN INTERRUPTED RUN').digest('hex') }], // post: T-36B-L1
     }));
-    const g = gauge({ cwd: proj, home });
-    assert.strictEqual(g.recover.recovered, 'rolled-back', JSON.stringify(g.recover));
+    const r = recover({ cwd: proj, home });
+    assert.strictEqual(r.recovered, 'rolled-back', JSON.stringify(r));
     assert.strictEqual(fs.readFileSync(target, 'utf8'), 'THE ORIGINAL', 'the snapshot was restored');
   } finally { removeTree(home); removeTree(proj); }
 });

@@ -134,14 +134,16 @@ row(2, 'collectMdFiles (applyPlan dead-link scan)', async (T, mode) => {
   const H = homeOf(T); const P = projOf(T);
   const at = path.join(P, 'docs');
   const watch = top(T, mode, at, (d) => { mk(path.join(d, 'zq968a.md'), '# a'); mk(path.join(d, 'b.md'), 'see zq968a.md'); });
-  const { applyPlan } = await lib('apply.mjs');
+  const { applyPlan: rawApplyPlan } = await lib('apply.mjs');
+  const applyPlan = (plan, opts) => rawApplyPlan({ origin: 'wizard-cut', ...plan }, opts);
   return { watch, tokens: ['b.md'], run: () => applyPlan({ roots: [at], actions: [{ type: 'delete', path: path.join(at, 'zq968a.md') }] }, { projectRoot: P, home: H }) };
 });
 // ---- row 3: apply.mjs sweepSnapshots, top <project>/.claude/coalwash ----
 row(3, 'sweepSnapshots (applyPlan)', async (T, mode) => {
   const H = homeOf(T); const P = projOf(T); mk(path.join(P, 'a.md'), '# a');
   const watch = top(T, mode, path.join(P, '.claude', 'coalwash'), (d) => { for (const n of [1, 2, 3, 4]) mk(path.join(d, `snap-${n}`, 'snap.complete'), ''); });
-  const { applyPlan } = await lib('apply.mjs');
+  const { applyPlan: rawApplyPlan } = await lib('apply.mjs');
+  const applyPlan = (plan, opts) => rawApplyPlan({ origin: 'wizard-cut', ...plan }, opts);
   return { watch, tokens: ['snap-1'], run: () => applyPlan({ roots: [P], actions: [{ type: 'rewrite', path: path.join(P, 'a.md'), content: '# a2' }] }, { projectRoot: P, home: H, keepSnapshots: 1 }) };
 });
 // ---- rows 4, 5: caliper.mjs pruneStrayStateDirs and deadProjectStateFiles, through recordStamp ----

@@ -4,10 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
-import {
-  neutralScan, estimateBill, billLine, PARTITION_FILES, PARTITION_KB, MINUTES_PER_PARTITION, TOKEN_RATE_PER_KB,
-  wizardContract, wizardHandshake, manualTierCounts, handoffVerdict, HANDOFF_KNEE_TOK, HANDOFF_FLOOR_FILES,
-} from './wizard.mjs';
+import { neutralScan, estimateBill, billLine, PARTITION_FILES, PARTITION_KB, MINUTES_PER_PARTITION, TOKEN_RATE_PER_KB, wizardContract, wizardHandshake, manualTierCounts, handoffVerdict, HANDOFF_KNEE_TOK, HANDOFF_FLOOR_FILES } from './wizard.mjs';
 import { ccProjectSlug } from './class-b.mjs';
 
 delete process.env.CLAUDE_CONFIG_DIR;
@@ -101,12 +98,12 @@ test('estimateBill: the exported rate constants are positive numbers (sanity —
 // billLine — the program-side fixed template (agent never composes it).
 // ---------------------------------------------------------------------------
 
-test('billLine: one line, shows files/fat/time-band/cost-band, labels the estimate as a band not a quote', () => {
+test('billLine: one line, shows files/time-band/cost-band, labels the estimate as a band not a quote', () => {
   const bill = estimateBill({ files: 12, totalBytes: 50 * 1024 });
   const line = billLine({ files: 12, fatTokens: 3456, bill });
   assert.strictEqual(line.split('\n').length, 1);
   assert.ok(line.includes('scanned 12 file(s)'), line);
-  assert.ok(line.includes('fat found ~3456 tok'), line);
+  assert.ok(!line.includes('fat found'), 'the line states no fat figure: ' + line);
   assert.ok(line.includes(`${bill.timeMinutes.low}-${bill.timeMinutes.high} min`), line);
   assert.ok(line.includes(`${bill.tokensEst.low}-${bill.tokensEst.high} tok`), line);
   assert.ok(line.includes('rough band'), 'never claims fake precision');
@@ -282,7 +279,7 @@ test('CWK-057 F1: an explicit { scanEverything: true } opt CANNOT widen past a g
     writeGlobalCfg(home, { scanEverything: false });
     seedOverBudgetStore(home, proj);
     const s = neutralScan({ projectRoot: proj, home, scanEverything: true });
-    assert.strictEqual(s.measure.mechFat.tokensEst, 0, 'the budget still applies: a project-side true must not defeat a global false (pre-fix the raw opt lifted it)');
+    assert.strictEqual(s.measure.found.flatMap((e) => e.repeats).length, 0, 'the budget still applies: a project-side true must not defeat a global false (pre-fix the raw opt lifted it)');
   } finally { clean(home, proj); }
 });
 
@@ -291,7 +288,7 @@ test('CWK-057 F1: the same explicit opt against an ABSENT global is likewise ref
   try {
     seedOverBudgetStore(home, proj); // no global config written at all
     const s = neutralScan({ projectRoot: proj, home, scanEverything: true });
-    assert.strictEqual(s.measure.mechFat.tokensEst, 0, 'no global config is the COMMON case, and it must not be a free escalation');
+    assert.strictEqual(s.measure.found.flatMap((e) => e.repeats).length, 0, 'no global config is the COMMON case, and it must not be a free escalation');
   } finally { clean(home, proj); }
 });
 
@@ -301,9 +298,9 @@ test('CWK-057 F1 (seam still works, both directions): a global true + the opt om
     writeGlobalCfg(home, { scanEverything: true });
     seedOverBudgetStore(home, proj);
     const on = neutralScan({ projectRoot: proj, home });
-    assert.ok(on.measure.mechFat.tokensEst > 0, 'a legitimate global ON does lift the budget — otherwise these tests prove nothing');
+    assert.ok(on.measure.found.flatMap((e) => e.repeats).length > 0, 'a legitimate global ON does lift the budget — otherwise these tests prove nothing');
     const quietened = neutralScan({ projectRoot: proj, home, scanEverything: false });
-    assert.strictEqual(quietened.measure.mechFat.tokensEst, 0, 'quietening through the seam is always allowed');
+    assert.strictEqual(quietened.measure.found.flatMap((e) => e.repeats).length, 0, 'quietening through the seam is always allowed');
   } finally { clean(home, proj); }
 });
 

@@ -9,7 +9,6 @@ const BASE = {
   alwaysBeforeTokens: 10300,
   alwaysAfterTokens: 7000,
   oneTimeCostTokens: 12000,
-  breakEvenSessions: 3.7,
   removed: 3,
   trimmed: 5,
   kept: 42,
@@ -22,7 +21,7 @@ test('receipt is terse plain text: deterministic KB, ~est-labelled tokens, no bo
   assert.ok(r.includes('226.0 KB -> 150.0 KB'));
   assert.ok(r.includes('(~est)'), 'token numbers must be labelled ~est');
   assert.ok(r.includes('saves ~3.3k tok/session'));
-  assert.ok(r.includes('break-even: ~4 session(s)'));
+  assert.ok(!r.includes('break-even'));
   assert.ok(r.includes('removed 3 · trimmed 5 · kept 42 · flagged-kept 2'));
   // CWK2-062: the PASS line now names what the gate checked (it proves no
   // STRUCTURED-token drop, not "0 facts lost"). This assertion was proven
@@ -69,11 +68,8 @@ test('dry-run is labelled and zero-saving/edge inputs stay well-formed', () => {
   assert.ok(!r.includes('Infinity'));
 });
 
-test('break-even n/a when not finite; one-time line absent when cost not given', () => {
-  const r1 = buildReceipt({ ...BASE, breakEvenSessions: Infinity });
-  assert.ok(r1.includes('break-even: n/a'));
-  const r2 = buildReceipt({ ...BASE, oneTimeCostTokens: undefined, breakEvenSessions: undefined });
-  assert.ok(!r2.includes('one-time cost'));
+test('the one-time line is absent when no cost is given', () => {
+  assert.ok(!buildReceipt({ ...BASE, oneTimeCostTokens: undefined }).includes('one-time cost'));
 });
 
 test('a receipt built with missing gate fields degrades to "unknown" — never a false FAIL without data', () => {

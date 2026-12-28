@@ -28,7 +28,6 @@ const TESTS = [
   'scripts/lib/off-gate.test.mjs',
   'scripts/lib/safety-values.test.mjs',
   'scripts/lib/clone-reach.test.mjs', // 1058 (T-35A-L1, M2, M1, T-36A-L2): a cloned config or folder name reaches no decision and no raw print
-  'scripts/lib/postwash-look.test.mjs',
   'scripts/lib/printed-fields.test.mjs',
   'scripts/lib/fidelity-gate.test.mjs',
   'scripts/lib/apply.test.mjs',
@@ -42,10 +41,10 @@ const TESTS = [
   'scripts/lib/classa-no-auto.test.mjs',
   'scripts/lib/receipt.test.mjs',
   'scripts/lib/conductor.test.mjs',
+  'scripts/lib/free-pass.test.mjs',
   'scripts/lib/node-notice.test.mjs', // order 1346: the CVE-2026-143945 notice, the table and the four shipped conductor copies
   'scripts/lib/ask.test.mjs',
   'scripts/lib/tailings.test.mjs',
-  'scripts/lib/broom.test.mjs',
   'scripts/lib/wizard.test.mjs',
   'scripts/lib/parcel.test.mjs',
   'scripts/lib/writeguard.test.mjs',

@@ -142,7 +142,7 @@ test('the slot scan passes a restore line that takes its value from a file (clea
 // and a printed line names a CoalWash command by its verb, with no file name for the reader to complete.
 const PROGRAM_START = /(?<![\w.\/\\-])(?:node|npm|npx|sh|bash|pwsh|powershell|python3?)(?:\.exe)?[ \t]+(?:-{1,2}[\w-]+(?:=\S+)?[ \t]+)*["'`]?([^\s`'",;)|]+\.(?:mjs|cjs|js|sh|ps1|cmd|bat|py))(?![\w])/g;
 const FULL_OR_PLACEHOLDER = /^(?:[A-Za-z]:[\\\/]|[\/%~<\[]|\$)/;
-const VERBS = 'gauge|restore|return-leave|writeguard-list|writeguard-restore|anchor-diff|estate|estate-scan|estate-run|estate-search|estate-restore|retier-scan|retier-run|dig-gauge|estate-evidence|config-status';
+const VERBS = 'gauge|restore|writeguard-list|writeguard-restore|anchor-diff|estate|estate-scan|estate-run|estate-search|estate-restore|retier-scan|retier-run|dig-gauge|estate-evidence|config-status';
 const BARE_CLI = new RegExp(`(?<![\\w.\\/\\\\-])cli\\.mjs["']?[ \\t]+(?:${VERBS})(?![\\w-])`, 'g');
 // Exempt by name, with the reason.
 const EXEMPT = [

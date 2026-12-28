@@ -18,7 +18,7 @@ import {
   moveVerify, rollbackFromSnapshot, retierScan, retierScanLines,
   runRetier, runRetierReport,
 } from './retier.mjs';
-import { tokensEst } from './caliper.mjs';
+import { tokensEst, loadState } from './caliper.mjs';
 import { restoreSession, ESTATE_INDEX_NAME } from './estate-archive.mjs';
 import { acquireLock, globalLockPath, txDirFor, LOCK_STALE_MS, __testHooks as applyHooks } from './apply.mjs';
 import { ccProjectSlug } from './class-b.mjs';
@@ -2666,4 +2666,21 @@ test('a run that stops at its move check after a copy was written says which arc
     assert.strictEqual(gz.length, 1, 'the copy stays');
     assert.ok(res.error.includes('kept the archive copy of 1 topic(s) that do not stand in the store as copied: ') && res.error.includes(gz[0]), res.error);
   } finally { clean(home, proj); }
+});
+
+test('RE-TIER moves entries that stand twice, into an overflow file whose fence is left open', (t) => {
+  const { home, proj } = sandbox();
+  t.after(() => clean(home, proj));
+  const dir = memDir(home, proj);
+  const twice = bigIndex().split('\n').flatMap((l) => (l.startsWith('- [[') ? [l, l] : [l])).join('\n');
+  seedMainStore(home, proj, { index: twice });
+  write(path.join(dir, OVERFLOW_BASENAME), '# Overflow\n\n' + String.fromCharCode(96).repeat(3) + '\nleft open\n');
+  const res = runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home), now: Date.now() });
+  assert.strictEqual(res.ok, true, runRetierReport(res));
+  assert.strictEqual(loadState(proj, home).fullCleanAt, undefined, 'a re-tier records no Full pass');
+  assert.ok(res.stores[0].movedLines > 0, 'lines moved');
+  const linesOf = (text) => text.split('\n').filter((l) => l.startsWith('- '));
+  const both = linesOf([path.join(dir, 'MEMORY.md'), path.join(dir, OVERFLOW_BASENAME)].map((f) => fs.readFileSync(f, 'utf8')).join('\n'));
+  const before = linesOf(twice);
+  for (const e of new Set(before)) assert.strictEqual(both.filter((l) => l === e).length, before.filter((l) => l === e).length, e);
 });

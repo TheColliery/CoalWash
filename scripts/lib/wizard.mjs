@@ -108,7 +108,7 @@ export function neutralScan(opts) {
 
 // The bill (2): a time band + a token-cost band from the scan's own counts.
 // `heavy` = หนัก (fat+muscle, the wizard-only tier that also runs the
-// นอกมิติ diff); false = เบา (fat-only, broom + main, no outsider).
+// นอกมิติ diff); false = เบา (fat-only, main alone, no outsider).
 export function estimateBill(opts) {
   const { files, totalBytes, heavy = false } = opts || {};
   const f = Math.max(0, Number(files) || 0);
@@ -206,16 +206,11 @@ export function handoffVerdict(opts) {
 }
 
 // The bill line — plain text, program-side template (matching ask.mjs's own
-// "code builds it, agent never composes" discipline). `fatTokens` is a
-// pass-through DISPLAY figure from the caller's own gauge/scan, never
-// computed here (the bill estimates RUN COST, not fat — two different
-// numbers the wizard shows side by side).
+// "code builds it, agent never composes" discipline). The bill estimates RUN COST only.
 export function billLine(opts) {
-  const { files, fatTokens, bill } = opts || {};
+  const { files, bill } = opts || {};
   const b = bill || {};
   const t = b.timeMinutes || { low: 0, high: 0 };
   const c = b.tokensEst || { low: 0, high: 0 };
-  const fat = Number.isFinite(fatTokens) ? Math.round(fatTokens) : null;
-  const fatPart = fat == null ? '' : ` · fat found ~${fat} tok`;
-  return `[CoalWash] scanned ${Number(files) || 0} file(s)${fatPart} · est. time ${t.low}-${t.high} min · est. token cost ${c.low}-${c.high} tok (~est, a rough band, not a precise quote)`;
+  return `[CoalWash] scanned ${Number(files) || 0} file(s) · est. time ${t.low}-${t.high} min · est. token cost ${c.low}-${c.high} tok (~est, a rough band, not a precise quote)`;
 }

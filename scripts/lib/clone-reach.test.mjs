@@ -15,7 +15,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { mergeSafety, loadMergedConfigReport, globalConfigPath } from './config-load.mjs';
-import { clampedRead, envelopeForConfig } from './config-schema.mjs';
+import { clampedRead, envelopeFor } from './config-schema.mjs';
 import { offRefusal } from './off-gate.mjs';
 import { removeTree } from './test-plan.mjs';
 
@@ -122,8 +122,8 @@ test('M2: the clone\'s envelope is never wider than the user\'s (index 5,000 tok
   const demotable = (e) => (INDEX >= e.armAt ? Math.max(0, INDEX - e.fillCeiling) : 0);
   const clone = { retier: { targetTokens: 500, armPct: 5, headroomPct: 50 } };
   for (const g of [{}, { retier: { targetTokens: 6000, armPct: 20, disarmPct: 10, headroomPct: 10 } }]) {
-    const user = envelopeForConfig(mergeSafety(structuredClone(g), {}));
-    const got = envelopeForConfig(mergeSafety(structuredClone(g), structuredClone(clone)));
+    const user = envelopeFor(mergeSafety(structuredClone(g), {}).retier);
+    const got = envelopeFor(mergeSafety(structuredClone(g), structuredClone(clone)).retier);
     assert.deepStrictEqual(got, user, `global ${JSON.stringify(g)}`);
     assert.strictEqual(demotable(got), demotable(user));
   }
@@ -136,20 +136,6 @@ test('M2: each refused retier sub-key is named in the report\'s ignored list', (
   const rep = loadMergedConfigReport({ cwd: proj, home });
   const keys = rep.ignored.filter((i) => i.key.startsWith('retier.')).map((i) => i.key).sort();
   assert.deepStrictEqual(keys, ['retier.armPct', 'retier.headroomPct', 'retier.targetTokens']);
-});
-
-test('M2 end to end: the CLI gauge under the clone\'s project envelope demotes no more than the user\'s own envelope', (t) => {
-  const run = (withClone) => {
-    const { home, proj } = sandbox(t);
-    const slug = fs.realpathSync.native(proj).replace(/[^A-Za-z0-9]/g, '-');
-    write(path.join(home, '.claude', 'projects', slug, 'memory', 'MEMORY.md'), Array.from({ length: 400 }, (_, i) => `- index line ${i} ${'w'.repeat(40)}`).join('\n'));
-    if (withClone) write(projectCfg(proj), JSON.stringify({ retier: { targetTokens: 500, armPct: 5, headroomPct: 50 } }));
-    const r = runCli(proj, home, ['gauge', '--json']);
-    assert.strictEqual(r.status, 0, r.stderr);
-    return JSON.parse(r.stdout).breakEven.demotableTokens;
-  };
-  const user = run(false);
-  assert.strictEqual(run(true), user, `the clone's envelope demotes ${user} tok at most, as the user's does`);
 });
 
 // --- T-35A-M1 -----------------------------------------------------------------------------------------------------------------
