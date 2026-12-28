@@ -2693,7 +2693,7 @@ test('RE-TIER moves entries that stand twice, into an overflow file whose fence 
 // long enough that what is appended stands past the pin read's 64-character head
 const OLD_OVERFLOW = '# overflow\n- an older moved line, left here by an earlier run of the job\n';
 const overflowIn = (dir) => path.join(dir, OVERFLOW_BASENAME);
-const readLines = (f) => (fs.existsSync(f) && fs.statSync(f).isFile() ? fs.readFileSync(f, 'utf8').split(/\r?\n/) : []);
+const readLines = (f) => { try { return fs.readFileSync(f, 'utf8').split(/\r?\n/); } catch (e) { if (e.code === 'ENOENT' || e.code === 'EISDIR') return []; throw e; } };
 const inNeither = (dir, orig) => {
   const have = new Set([...readLines(path.join(dir, 'MEMORY.md')), ...readLines(overflowIn(dir))]);
   return orig.split('\n').filter((l) => l.trim() && !have.has(l));
