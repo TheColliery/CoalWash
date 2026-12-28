@@ -65,9 +65,11 @@ Report ONE line only when `drift` (onlyInParcel) is non-empty — "parcel drift:
 
 Mechanical only; each op follows a fixed rule and needs no judgment call — but **every row below is something YOU, the agent, compute and edit by hand.** No code in this engine dedups, collapses whitespace, or rebuilds an index. The only CODE presence in this tier is `mechFatFromText` (`caliper.mjs`, §0 above): it MEASURES exact-duplicate lines and excess blank runs to drive the band verdict, and it never edits a file. Broom.mjs once carried two real text-mutators (an exact-residue sweep, an empty-table strip); both were retired to flag-only 2026-07-24, safety-over-yield — a false auto-cut was judged worse than no auto-cut, and no replacement cutter was built. Compute the new text per file yourself, then gate + apply (below) exactly as if the wizard's insider had proposed it.
 
+**What stands inside a code block is never a repeat, and no row below cuts or edits it, whatever the number says.**
+
 | Op | Run by | Definition |
 |---|---|---|
-| exact-dedup | agent | Byte-identical repeated paragraph/block within one file → keep the first occurrence. NOT near-duplicates (that is Full). `mechFatFromText` already told you the token count if this is why the band armed — cut to that number, don't re-count by eye. |
+| exact-dedup | agent | Byte-identical repeated paragraph/block within one file → keep the first occurrence. Never inside a code block. NOT near-duplicates (that is Full). `mechFatFromText` already told you the token count if this is why the band armed — cut to that number, don't re-count by eye. |
 | dead-link fix | agent (flag), code (post-delete advisory) | A `[[target]]` whose target file no longer exists in the store → FLAG it. A repoint (changing the link value) mechanically registers as a wikilink-drop at the gate — carry it in the plan's `approvedDrops` as a named drop; never silently drop or rewrite a link. `apply.mjs`'s `deadLinkLine` additionally surfaces a receipt advisory automatically whenever your plan deletes a topic file another survivor still references — that one line is real code, everything else in this row is you. |
 | whitespace | agent | Collapse 3+ blank lines to 2; strip trailing spaces. Never touch content lines. |
 | index rebuild | agent | Regenerate the memory index's entry list to match the files actually present (missing entry → add; entry for a deleted file → remove). Keep the index's own prose untouched. |

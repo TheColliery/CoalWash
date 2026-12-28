@@ -2,6 +2,16 @@
 
 All notable changes to CoalWash are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/) (the version lives in `.claude-plugin/plugin.json`).
 
+## [1.23.8] - 2026-12-28
+
+Smaller changes to the update check and the README.
+
+### Changed
+
+- The update check reads the releases address and runs no git.
+- The README says what the Quick pass rewrites and what it only flags.
+- The steps of the Quick pass are worded more exactly.
+
 ## [1.23.7] - 2026-12-28
 
 A security fix: update now, on every system
