@@ -8,8 +8,8 @@
 // trailing blanks trimmed (MOVETRIM), A5 W1 duplicate line (DUPMOVE), A5 W1 common line (COMMONC).
 // Cells built, order 1225 (the written step): the kept journal's snapshotOnly field, the preflight sentence, the replay refusal and
 // the partial result, gauge --json through recoverDangling, and the note builder.
-// Cells built, order 1229: R2 W1 RTMIDS (RE-TIER stopped between its index write and its overflow write, the index saved by another
-// program: every demoted line named), and the generated matrix: rows A3, A4g, A4r, A5 by columns W0, W1, W2, W3, W4, W6, each with a
+// Cells built, order 1229: R2 W1 RTMIDS (RE-TIER stopped after its index write, the index saved and the overflow file removed by
+// another program: every demoted line named), and the generated matrix: rows A3, A4g, A4r, A5 by columns W0, W1, W2, W3, W4, W6, each with a
 // created and an existing receiver (48 cells). Each matrix cell asserts (a) after the rollback and after the replay where the journal
 // is kept, (b) a named target is never reported as created by this run when it was an existing receiver, and (c) the W0 column is clean.
 // Cells built, order 1232 (CW-157 fixback of lane INSPECT 1228): the keep-all naming (F-1228-1: a carrier whose snapshot cannot be read does not
@@ -328,7 +328,7 @@ test('the note builder prints nothing for no lines and ignores a malformed entry
 
 const RE_TIER_OPTS = (home, proj) => ({ projectRoot: proj, home, retier: { targetTokens: 500, armPct: 20, disarmPct: 10, headroomPct: 10 }, estate: { compressAfterDays: 14, purgeAfterDays: 180, deleteCold: false, archiveDir: path.join(home, 'archive'), indexEnabled: true }, now: Date.now() });
 
-// B1, RTMIDS (R2 W1): RE-TIER stops after its index write and before its overflow write, and another program saves the index. The
+// B1, RTMIDS (R2 W1): RE-TIER stops after its index write, and another program saves the index and removes the overflow file. The
 // demoted index lines are carried out of MEMORY.md and no live file holds them: each must be NAMED. Red on 81d5f92 (no name).
 // ORDER 1250: the RE-TIER fixture of RTMIDS, shared with the post-commit cells (C5, C6): a memory index of 24 demotable lines, a referenced
 // topic and two topics. Returns the memory folder, the index path, its pre-run text and the lines the envelope demotes.
@@ -348,10 +348,19 @@ function retierFixture(t) {
   return { s, mem, memPath, preIndexText, preIndexLines: idx.filter((l) => /uniq-/.test(l)) };
 }
 
-test('carried R2 W1 RTMIDS: RE-TIER stopped between its index write and its overflow write, index saved by another program: every demoted line is named', (t) => {
+// RE-TIER writes its overflow file first, so a demoted line stands in no live file only once the index is written AND another program has
+// removed the overflow file. The stop is at the index's own journal record.
+const INDEX_RECORD = /^the journal record of step \d+ of \d+ \(rewrite .*MEMORY\.md\)/;
+function removeOverflow(mem) {
+  const overflow = path.join(mem, retierLib.OVERFLOW_BASENAME);
+  assert.ok(fs.existsSync(overflow), 'the fixture: the overflow file stands when the index is written');
+  fs.rmSync(overflow);
+}
+
+test('carried R2 W1 RTMIDS: RE-TIER stopped after its index write, the index saved and the overflow file removed by another program: every demoted line is named', (t) => {
   const { s, mem, memPath, preIndexLines } = retierFixture(t);
   applyLib.__testHooks.onFence = (w) => {
-    if (/^the journal record of step 1 of/.test(w)) { fs.appendFileSync(memPath, '\n' + SAVE + '\n'); throw new Error('LAB ABORT (RTMIDS) after step 1'); }
+    if (INDEX_RECORD.test(w)) { fs.appendFileSync(memPath, '\n' + SAVE + '\n'); removeOverflow(mem); throw new Error('LAB ABORT (RTMIDS) after the index write'); }
   };
   let r;
   try { r = retierLib.runRetier(RE_TIER_OPTS(s.home, s.proj)); } finally { applyLib.__testHooks.onFence = null; }
@@ -1102,9 +1111,9 @@ test('carried CW-161 WR-FOLDER: a wash snapshot folder swapped for a junction ou
   assert.strictEqual(fs.readFileSync(s.f('a.md'), 'utf8'), c.postA, 'the wash restore never reads a copy whose snapshot folder leaves the tx folder: a.md keeps the run text');
 });
 
-// ---- CW-161 (ORDER 1279), RE-TIER: the index's snapshot copy is faulted in its own entry at the journal's step 1 of 2 (the RTMIDS stop,
-// in-process), then the run's rollback judges it. RE-TIER keeps every file as it wrote it: the overflow is not written yet, the demoted lines
-// are in no live file, and the kept journal records each by its line number in MEMORY.md. It names MEMORY.md with the copy's cause; it
+// ---- CW-161 (ORDER 1279), RE-TIER: the index's snapshot copy is faulted in its own entry at the index's journal record (the RTMIDS stop,
+// in-process), then the run's rollback judges it. The index stays as RE-TIER wrote it and another program has removed the overflow file, so the
+// demoted lines are in no live file, and the kept journal records each by its line number in MEMORY.md. It names MEMORY.md with the copy's cause; it
 // never restores the faulted copy's text.
 function retierFaultCell(t, { fault, cause }) {
   const { s, mem, preIndexText } = retierFixture(t);
@@ -1112,7 +1121,7 @@ function retierFaultCell(t, { fault, cause }) {
   let copy = null;
   const user = os.userInfo().username;
   applyLib.__testHooks.onFence = (w) => {
-    if (copy || !/^the journal record of step 1 of/.test(w)) return;
+    if (copy || !INDEX_RECORD.test(w)) return;
     copy = walkFiles(s.proj).concat(walkFiles(s.home)).find((p) => /snap-/.test(p) && fs.readFileSync(p, 'utf8') === preIndexText) ?? null;
     if (!copy) return;
     const snapDir = path.dirname(copy);
@@ -1129,6 +1138,7 @@ function retierFaultCell(t, { fault, cause }) {
       if (process.platform === 'win32') fs.symlinkSync(outside, copy, 'junction');
       else linkTo(path.join(s.home, 'outside-file.txt'), 'file');
     } else if (fault === 'file-link-inside') linkTo(manifest, 'file');
+    removeOverflow(mem);
     throw new Error('LAB ABORT (RE-TIER CW-161)');
   };
   let r;
@@ -1137,14 +1147,14 @@ function retierFaultCell(t, { fault, cause }) {
   assert.ok(copy, 'the fixture: the index snapshot copy was found at the fence');
   assert.strictEqual(r.rolledBack, 'partial', `RE-TIER keeps every file as it wrote it when its copy is ${fault}: rolledBack=${r.rolledBack} error=${String(r.error).slice(0,300)} leftFiles=${JSON.stringify(r.leftFiles ?? [])}`);
   assert.ok((r.leftFiles ?? []).some((f) => /MEMORY\.md$/.test(f.path ?? '') && new RegExp(cause).test(f.reason ?? '')), `RE-TIER names MEMORY.md with the copy's cause (${cause}): ${JSON.stringify(r.leftFiles ?? [])}`);
-  // (a) RE-TIER stopped before its overflow write, so no overflow file stands. (c) the fixture makes at least one demoted line that is in no
+  // (a) another program removed the overflow file, and the rollback brings none back. (c) the fixture makes at least one demoted line that is in no
   // live file, so (b) is not vacuous. (b) the kept journal stands for the partial rollback, and records each such line for MEMORY.md by the
   // line it had in the index as it stood (carriedRecord: { path, snapshot, line, d }, written before the first write).
   const preLines = preIndexText.split('\n');
   const demoted = preLines.filter((l) => /uniq-/.test(l));
   const liveLines = fs.readdirSync(mem).map((n) => fs.readFileSync(path.join(mem, n), 'utf8')).join('\n').split('\n');
   const lost = demoted.filter((l) => !liveLines.includes(l));
-  assert.strictEqual(fs.existsSync(path.join(mem, retierLib.OVERFLOW_BASENAME)), false, 'RE-TIER stopped before its overflow write, so no overflow file stands');
+  assert.strictEqual(fs.existsSync(path.join(mem, retierLib.OVERFLOW_BASENAME)), false, 'the removal stands: the rollback brings no overflow file back');
   assert.ok(lost.length > 0, 'the fixture: at least one demoted line is in no live file, so the record check below is not vacuous');
   assert.ok(fs.existsSync(JOURNAL(s)), 'the kept journal stands: the rollback is partial, so no record was closed');
   const recorded = JSON.parse(fs.readFileSync(JOURNAL(s), 'utf8')).carriedRecord ?? [];

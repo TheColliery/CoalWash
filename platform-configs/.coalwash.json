@@ -122,8 +122,8 @@
   //   two = the dead zone — no action, no re-trigger flap.
   // headroomPct: a run refills the index only to target*(1-headroomPct/100)
   //   (never TO target — the over-provisioning analog).
-  // Overflow DEMOTES down the ladder losslessly (index line -> topic file ->
-  // estate archive); RE-TIER never summarizes or deletes content.
+  // Overflow DEMOTES down the ladder (index line -> overflow file; a topic file that nothing
+  // else in its store names -> estate archive); RE-TIER never summarizes.
   "retier": { "targetTokens": 4125, "armPct": 20, "disarmPct": 10, "headroomPct": 10 },
 
   // 0p WRITE-PATH SEATBELT + AIRBAG — the gate follows every hand, not just
