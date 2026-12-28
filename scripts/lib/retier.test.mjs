@@ -18,6 +18,7 @@ import {
   moveVerify, rollbackFromSnapshot, retierScan, retierScanLines,
   runRetier, runRetierReport,
 } from './retier.mjs';
+import { recordKeep } from './keeps.mjs';
 import { tokensEst, loadState } from './caliper.mjs';
 import { restoreSession, ESTATE_INDEX_NAME } from './estate-archive.mjs';
 import { acquireLock, globalLockPath, txDirFor, LOCK_STALE_MS, __testHooks as applyHooks } from './apply.mjs';
@@ -2684,3 +2685,438 @@ test('RE-TIER moves entries that stand twice, into an overflow file whose fence 
   const before = linesOf(twice);
   for (const e of new Set(before)) assert.strictEqual(both.filter((l) => l === e).length, before.filter((l) => l === e).length, e);
 });
+
+// ---------------------------------------------------------------------------
+// RE-TIER takes its whole plan or nothing, and says what it counted
+// ---------------------------------------------------------------------------
+
+// long enough that what is appended stands past the pin read's 64-character head
+const OLD_OVERFLOW = '# overflow\n- an older moved line, left here by an earlier run of the job\n';
+const overflowIn = (dir) => path.join(dir, OVERFLOW_BASENAME);
+const readLines = (f) => (fs.existsSync(f) && fs.statSync(f).isFile() ? fs.readFileSync(f, 'utf8').split(/\r?\n/) : []);
+const inNeither = (dir, orig) => {
+  const have = new Set([...readLines(path.join(dir, 'MEMORY.md')), ...readLines(overflowIn(dir))]);
+  return orig.split('\n').filter((l) => l.trim() && !have.has(l));
+};
+const bytesOf = (dir) => fs.readdirSync(dir).sort().map((n) => [n, fs.statSync(path.join(dir, n)).isFile() ? fs.readFileSync(path.join(dir, n)).toString('base64') : 'folder']);
+const runIn = (proj, home, extra = {}) => runRetier({ projectRoot: proj, home, retier: R, estate: estateCfg(home), now: 1_000_000, ...extra });
+const nulBytes = Buffer.from('- appended by another program \0\n');
+const badBytes = Buffer.from([0x2d, 0x20, 0x63, 0xe9, 0x0a]);
+const openFrontmatter = '---\nname: never closed\n';
+
+// a sandbox with one main store; `body` gets its folder, and everything is removed afterwards
+function inStore(body, opts) {
+  const { home, proj } = sandbox();
+  try { body({ home, proj, dir: seedMainStore(home, proj, opts) }); } finally { clean(home, proj); }
+}
+// a gzip that first changes a file of the store: the change lands after the plan and before the write
+const changing = (change) => (buf) => { change(); return zlib.gzipSync(buf); };
+
+function assertRefusedWhole(res, dir, before, words) {
+  assert.strictEqual(res.ok, false, runRetierReport(res));
+  assert.strictEqual(res.rolledBack, undefined, 'refused before the first write, not put back after it');
+  assert.deepStrictEqual(bytesOf(dir), before, 'no file of the store changed');
+  const said = runRetierReport(res);
+  assert.match(said, /Nothing was changed/);
+  assert.match(said, words);
+  assert.ok(!/convert the file|remove the keep|re-adjudicate/i.test(said), said);
+}
+
+for (const [name, file, bytes, words] of [
+  ['a NUL byte in the overflow file', OVERFLOW_BASENAME, nulBytes, /Line 3 of retier-overflow\.md in the main memory store holds a NUL byte\./],
+  ['two NUL lines in the overflow file, both named', OVERFLOW_BASENAME, Buffer.concat([nulBytes, nulBytes]), /Lines 3 and 4 of retier-overflow\.md in the main memory store hold a NUL byte \(2 in all\)\./],
+  ['a NUL byte in the index', 'MEMORY.md', nulBytes, /of MEMORY\.md in the main memory store holds a NUL byte\./],
+]) {
+  test(`RE-TIER writes nothing and names the line: ${name}`, () => inStore(({ home, proj, dir }) => {
+    write(overflowIn(dir), OLD_OVERFLOW);
+    fs.appendFileSync(path.join(dir, file), bytes);
+    const before = bytesOf(dir);
+    assertRefusedWhole(runIn(proj, home), dir, before, words);
+  }));
+}
+
+for (const [name, file, bytes, words] of [
+  ['bytes that are not UTF-8 arrive in the overflow file', OVERFLOW_BASENAME, badBytes, /Line 3 of retier-overflow\.md in the main memory store cannot be read as UTF-8\./],
+  ['bytes that are not UTF-8 arrive in the index', 'MEMORY.md', badBytes, /of MEMORY\.md in the main memory store cannot be read as UTF-8\./],
+]) {
+  test(`RE-TIER writes nothing and names the line: ${name} after the plan`, () => inStore(({ home, proj, dir }) => {
+    write(overflowIn(dir), OLD_OVERFLOW);
+    let before = null;
+    const res = runIn(proj, home, { gzip: changing(() => { fs.appendFileSync(path.join(dir, file), bytes); before = bytesOf(dir); }) });
+    assertRefusedWhole(res, dir, before, words);
+  }));
+}
+
+for (const [name, file] of [['the overflow file', OVERFLOW_BASENAME], ['the index', 'MEMORY.md'], ['a topic', 'zeta-old.md']]) {
+  test(`RE-TIER writes nothing when the front matter of ${name} stops being readable after the plan`, () => inStore(({ home, proj, dir }) => {
+    write(overflowIn(dir), OLD_OVERFLOW);
+    let before = null;
+    const res = runIn(proj, home, { gzip: changing(() => { fs.writeFileSync(path.join(dir, file), openFrontmatter); before = bytesOf(dir); }) });
+    assertRefusedWhole(res, dir, before, new RegExp(`front matter at the top of ${file.replace('.', '\\.')} in the main memory store cannot be read`));
+  }));
+}
+
+test('RE-TIER writes nothing when a rewrite would absorb a topic it may not delete (merge pair)', () => inStore(({ home, proj, dir }) => {
+  write(overflowIn(dir), `${OLD_OVERFLOW}\n${openFrontmatter}`);
+  let before = null;
+  const res = runIn(proj, home, { gzip: changing(() => { fs.writeFileSync(path.join(dir, 'zeta-old.md'), openFrontmatter); before = bytesOf(dir); }) });
+  assertRefusedWhole(res, dir, before, /retier-overflow\.md in the main memory store cannot be written by this run: it holds the text of a file that cannot be moved\./);
+}));
+
+for (const [name, file] of [['the overflow file', OVERFLOW_BASENAME], ['the index', 'MEMORY.md']]) {
+  test(`RE-TIER writes nothing when a kept sentence of ${name} would no longer stand, and says whose call it is`, () => inStore(({ home, proj, dir }) => {
+    write(overflowIn(dir), OLD_OVERFLOW);
+    assert.strictEqual(recordKeep(proj, { target: `${file}:kept`, reason: 'user-adjudicated', anchor: 'words that were since changed', anchorFile: path.join(dir, file) }).ok, true);
+    const before = bytesOf(dir);
+    assertRefusedWhole(runIn(proj, home), dir, before, /Ask the person whose keep it is; do not remove it to let this run\./);
+  }));
+}
+
+for (const [name, seed] of [
+  ['under a keep', (proj, topic) => assert.strictEqual(recordKeep(proj, { target: 'zeta-old.md:k', reason: 'user-adjudicated', anchor: 'ZETA-ORIGINAL-BYTES', anchorFile: topic }).ok, true)],
+  ['under a keep whose words were since changed', (proj, topic) => assert.strictEqual(recordKeep(proj, { target: 'zeta-old.md:k', reason: 'user-adjudicated', anchor: 'words that are gone', anchorFile: topic }).ok, true)],
+  ['not whole UTF-8 at its very top', (proj, topic) => fs.writeFileSync(topic, Buffer.concat([badBytes, fs.readFileSync(topic)]))],
+  ['not whole UTF-8 near its top', (proj, topic) => fs.appendFileSync(topic, badBytes)],
+  ['not whole UTF-8 far down', (proj, topic) => fs.appendFileSync(topic, Buffer.concat([Buffer.from(`${'x'.repeat(70_000)}\n`), badBytes]))],
+]) {
+  test(`a topic ${name} is not offered, is still read for what it links, and the run goes on`, () => inStore(({ home, proj, dir }) => {
+    const topic = path.join(dir, 'zeta-old.md');
+    const linked = path.join(dir, 'linked-only-there.md');
+    write(linked, 'a topic that only the held topic links\n');
+    fs.appendFileSync(topic, 'see [there](linked-only-there.md)\n');
+    seed(proj, topic);
+    const held = fs.readFileSync(topic);
+    const res = runIn(proj, home);
+    assert.strictEqual(res.ok, true, runRetierReport(res));
+    assert.ok(held.equals(fs.readFileSync(topic)), 'the topic stands byte for byte');
+    assert.ok(fs.existsSync(linked), 'what only it links stands too');
+    assert.strictEqual(res.stores[0].topicsArchived, 0);
+  }));
+}
+
+test('the overflow file is written before the index', () => inStore(({ home, proj }) => {
+  const steps = [];
+  applyHooks.onFence = (where) => { if (where.startsWith('step ')) steps.push(where); };
+  try { assert.strictEqual(runIn(proj, home).ok, true); } finally { applyHooks.onFence = null; }
+  assert.match(steps[0], /\(create .*retier-overflow\.md\)$/);
+  assert.match(steps[1], /\(rewrite .*MEMORY\.md\)$/);
+}));
+
+// the first rename onto the index is the run's own write; every later one is refused, as while another program holds the file
+function holdingIndex(dir, body) {
+  const real = fs.renameSync;
+  const index = path.join(dir, 'MEMORY.md');
+  let landed = 0;
+  fs.renameSync = (from, to) => {
+    if (path.resolve(String(to)) === index && ++landed > 1) throw Object.assign(new Error('held'), { code: 'EPERM' });
+    return real(from, to);
+  };
+  try { return body(); } finally { fs.renameSync = real; }
+}
+
+for (const stood of [true, false]) {
+  const which = stood ? 'stood before the run' : 'was made by the run';
+  test(`the index cannot be put back after a failed step: no entry is in neither file, and both are named (overflow file ${which})`, () => inStore(({ home, proj, dir }) => {
+    if (stood) write(overflowIn(dir), OLD_OVERFLOW);
+    const orig = fs.readFileSync(path.join(dir, 'MEMORY.md'), 'utf8');
+    const topic = path.join(dir, 'zeta-old.md');
+    const realRm = fs.rmSync;
+    fs.rmSync = (p, o) => { if (path.resolve(String(p)) === topic) throw Object.assign(new Error('held'), { code: 'EPERM' }); return realRm(p, o); };
+    let res;
+    try { res = holdingIndex(dir, () => runIn(proj, home)); } finally { fs.rmSync = realRm; }
+    assert.strictEqual(res.rolledBack, 'partial', runRetierReport(res));
+    assert.deepStrictEqual(inNeither(dir, orig), []);
+    const named = res.leftFiles.map((f) => path.basename(f.path)).sort();
+    assert.deepStrictEqual(named, ['MEMORY.md', OVERFLOW_BASENAME]);
+  }));
+
+  test(`the index cannot be put back after a missed probe: no entry is in neither file, and both are named (overflow file ${which})`, () => inStore(({ home, proj, dir }) => {
+    if (stood) write(overflowIn(dir), OLD_OVERFLOW);
+    const orig = fs.readFileSync(path.join(dir, 'MEMORY.md'), 'utf8');
+    RT616.__testHooks.forceProbeMiss = true;
+    let res;
+    try { res = holdingIndex(dir, () => runIn(proj, home)); } finally { RT616.__testHooks.forceProbeMiss = false; }
+    assert.strictEqual(res.rolledBack, 'partial', runRetierReport(res));
+    assert.deepStrictEqual(inNeither(dir, orig), []);
+    assert.match(res.error, /left as they are: .*MEMORY\.md/);
+    assert.match(res.error, /retier-overflow\.md/);
+  }));
+}
+
+// plants a change between the write and the count
+function planting(plant, body) {
+  applyHooks.onFence = (where) => { if (where === 'the bin recovery copies') plant(); };
+  try { return body(); } finally { applyHooks.onFence = null; }
+}
+const edit = (file, change) => fs.writeFileSync(file, change(fs.readFileSync(file, 'utf8')));
+const TWIN = '- the same long entry twice over, with enough prose around it to be worth moving when the envelope arms the store for good, said once more so that it is the longest line here\x2e';
+const twinned = () => `${bigIndex()}${TWIN}\n${TWIN}\n`;
+
+for (const [name, change, index] of [
+  ['a line lost', (t) => t.replace(/^- \[\[uniq-.*\n/m, ''), bigIndex()],
+  ['one copy of a twin lost', (t) => t.replace(`${TWIN}\n`, ''), twinned()],
+  ['a byte too many inside a line', (t) => t.replace(']] bullet', ']]  bullet'), bigIndex()],
+]) {
+  test(`the count after the write does not close on ${name}, and no word of success follows`, () => inStore(({ home, proj, dir }) => {
+    let planted = false;
+    const res = planting(() => edit(overflowIn(dir), (t) => { const next = change(t); planted = next !== t; return next; }), () => runIn(proj, home));
+    assert.ok(planted, 'the change landed');
+    assert.strictEqual(res.ok, false, runRetierReport(res));
+    assert.strictEqual(res.short, 1);
+    assert.match(res.error, /1 line\(s\) could not be counted back/);
+    assert.ok(!/counted back on disk/.test(runRetierReport(res)));
+  }, { index }));
+}
+
+test('the count closes when another program only adds a line', () => inStore(({ home, proj, dir }) => {
+  const res = planting(() => fs.appendFileSync(path.join(dir, 'MEMORY.md'), '- a line another session added\n'), () => runIn(proj, home));
+  assert.strictEqual(res.ok, true, runRetierReport(res));
+}));
+
+test('the count is of each store by itself: a line lost in one and standing twice in another does not close', () => inStore(({ home, proj, dir }) => {
+  const role = path.join(proj, '.claude', 'agent-memory', 'coder');
+  write(path.join(role, 'MEMORY.md'), bigIndex().replaceAll('uniq-', 'role-'));
+  let lost = '';
+  const res = planting(() => {
+    edit(overflowIn(dir), (t) => t.replace(/^- \[\[uniq-.*\n/m, (line) => { lost = line; return ''; }));
+    fs.appendFileSync(overflowIn(role), lost + lost);
+  }, () => runIn(proj, home));
+  assert.ok(lost, 'the change landed');
+  assert.strictEqual(res.short, 1, runRetierReport(res));
+}));
+
+test('one file that cannot be written stops every store, and the others are named as not at fault', () => inStore(({ home, proj, dir }) => {
+  const role = path.join(proj, '.claude', 'agent-memory', 'coder', 'MEMORY.md');
+  write(role, bigIndex().replaceAll('uniq-', 'role-'));
+  write(overflowIn(dir), OLD_OVERFLOW);
+  fs.appendFileSync(overflowIn(dir), nulBytes);
+  const roleBefore = fs.readFileSync(role);
+  const before = bytesOf(dir);
+  assertRefusedWhole(runIn(proj, home), dir, before, /The other stores are not at fault: they wait for retier-overflow\.md of the main memory store\./);
+  assert.ok(roleBefore.equals(fs.readFileSync(role)));
+}));
+
+test('an index that cannot be read near its top moves no entry, and the run says which file and why', () => inStore(({ home, proj, dir }) => {
+  const index = path.join(dir, 'MEMORY.md');
+  fs.writeFileSync(index, Buffer.concat([badBytes, fs.readFileSync(index)]));
+  fs.rmSync(path.join(dir, 'zeta-old.md'));
+  const res = runIn(proj, home);
+  assert.strictEqual(res.refused, true, runRetierReport(res));
+  assert.match(res.reason, /no entry is moved\. Line 1 of MEMORY\.md in the main memory store cannot be read as UTF-8\./);
+}));
+
+test('a pinned index moves no entry, and the run says so', () => inStore(({ home, proj, dir }) => {
+  const index = path.join(dir, 'MEMORY.md');
+  fs.writeFileSync(index, `---\npinned: true\n---\n${fs.readFileSync(index, 'utf8')}`);
+  fs.rmSync(path.join(dir, 'zeta-old.md'));
+  assert.match(runIn(proj, home).reason, /MEMORY\.md in the main memory store is pinned \(pinned: true\)\./);
+}));
+
+test('an overflow name that is a folder moves no entry, and the run says which and why', () => inStore(({ home, proj, dir }) => {
+  fs.mkdirSync(overflowIn(dir));
+  const before = bytesOf(dir);
+  const res = runIn(proj, home);
+  assert.strictEqual(res.refused, true, runRetierReport(res));
+  assert.match(res.reason, /retier-overflow\.md stands but cannot be read/);
+  assert.deepStrictEqual(bytesOf(dir), before);
+}));
+
+test('the report and the two written texts claim only what was counted', () => inStore(({ home, proj, dir }) => {
+  const res = runIn(proj, home);
+  const said = runRetierReport(res);
+  assert.match(said, /index line\(s\) moved to retier-overflow\.md, counted back on disk/);
+  const written = fs.readFileSync(overflowIn(dir), 'utf8') + fs.readFileSync(path.join(dir, 'MEMORY.md'), 'utf8');
+  assert.ok(!/lossless|nothing deleted|nothing here was|byte-identical lines/i.test(said + written), said);
+}));
+
+test('linesShort: trailing space, tab and CR do not count, a repeated line is counted, a blank line is not', () => {
+  assert.deepStrictEqual(RT616.linesShort(['a \t\r\nb\n\n  \n'], ['a\nb']), []);
+  assert.deepStrictEqual(RT616.linesShort(['a\na'], ['a']), ['a']);
+  assert.deepStrictEqual(RT616.linesShort(['a', 'a'], ['a\na']), []);
+});
+
+for (const stood of [true, false]) {
+  test(`another program saves the index before the run reads it back: no entry is in neither file (overflow file ${stood ? 'stood before the run' : 'was made by the run'})`, () => inStore(({ home, proj, dir }) => {
+    if (stood) write(overflowIn(dir), OLD_OVERFLOW);
+    const index = path.join(dir, 'MEMORY.md');
+    const orig = fs.readFileSync(index, 'utf8');
+    const real = fs.renameSync;
+    let saved = false;
+    fs.renameSync = (from, to) => {
+      real(from, to);
+      if (!saved && path.resolve(String(to)) === index) { saved = true; fs.appendFileSync(index, '- a line another session added\n'); }
+    };
+    let res;
+    try { res = runIn(proj, home); } finally { fs.renameSync = real; }
+    assert.ok(saved, 'the other save landed');
+    assert.strictEqual(res.ok, false, runRetierReport(res));
+    assert.deepStrictEqual(inNeither(dir, orig), []);
+    assert.ok(res.leftFiles.some((f) => path.basename(f.path) === OVERFLOW_BASENAME), runRetierReport(res));
+  }));
+}
+
+// ---- the words of a refusal ----
+import { recordGlobalKeep } from './keeps.mjs';
+import { applyPlan as applyPlan1572 } from './apply.mjs';
+
+const coderDir = (proj) => path.join(proj, '.claude', 'agent-memory', 'coder');
+const prepend = (file, text) => fs.writeFileSync(file, text + fs.readFileSync(file, 'utf8'));
+const re = (s) => new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+// one file reads as a cloud file that is not downloaded: size, and no block (win32 has no such reading)
+function asCloudFile(file, body) {
+  const real = fs.lstatSync;
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  fs.lstatSync = (p, o) => { const st = real(p, o); const named = path.basename(String(p)) === path.basename(file) && path.basename(path.dirname(String(p))) === path.basename(path.dirname(file));
+    st.blocks = named ? 0 : 8; // a small NTFS file reports no block of its own
+    return st; };
+  Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+  try { return body(); } finally { fs.lstatSync = real; Object.defineProperty(process, 'platform', platform); }
+}
+
+// Each reason: what is done to the store that holds the others back (before the run), how the run is made, and the words owed.
+const REASONS = {
+  bytes: {
+    run: ({ dir, proj, home }) => { fs.appendFileSync(overflowIn(dir), nulBytes); return runIn(proj, home); },
+    words: (store) => [`Line 3 of retier-overflow.md in ${store} holds a NUL byte. Copy the file first, then type that one line again; do not convert the whole file.`],
+    files: [OVERFLOW_BASENAME],
+  },
+  pin: {
+    run: ({ dir, proj, home }) => runIn(proj, home, { gzip: changing(() => prepend(overflowIn(dir), openFrontmatter)) }),
+    words: (store) => [`The front matter at the top of retier-overflow.md in ${store} cannot be read. Copy the file first, then correct those lines only.`],
+    files: [OVERFLOW_BASENAME],
+  },
+  keep: {
+    run: ({ dir, proj, home }) => { assert.strictEqual(recordKeep(proj, { target: 'MEMORY.md:kept', reason: 'user-adjudicated', anchor: 'words that were since changed', anchorFile: path.join(dir, 'MEMORY.md') }).ok, true); return runIn(proj, home); },
+    words: (store) => [`MEMORY.md in ${store}: a sentence you asked to keep would no longer stand. Ask the person whose keep it is; do not remove it to let this run.`],
+    files: ['MEMORY.md'],
+  },
+  placeholder: {
+    run: ({ dir, proj, home }) => asCloudFile(overflowIn(dir), () => runIn(proj, home)),
+    words: (store) => [`retier-overflow.md in ${store} cannot be written by this run. Open it once so it downloads.`],
+    files: [OVERFLOW_BASENAME],
+  },
+  merge: {
+    before: ({ dir }) => write(path.join(dir, 'gone-topic.md'), '# gone\n- a topic nothing links\n'),
+    run: ({ dir, proj, home }) => { fs.appendFileSync(overflowIn(dir), openFrontmatter); return runIn(proj, home, { gzip: changing(() => fs.writeFileSync(path.join(dir, 'gone-topic.md'), openFrontmatter)) }); },
+    words: (store) => [`retier-overflow.md in ${store} cannot be written by this run: it holds the text of a file that cannot be moved. Correct that file, named here too, and run again.`, `The front matter at the top of gone-topic.md in ${store} cannot be read.`],
+    files: ['gone-topic.md', OVERFLOW_BASENAME],
+  },
+};
+
+for (const [reason, r] of Object.entries(REASONS)) {
+  for (const [label, two, holder] of [['one store', false, 'main'], ['two stores', true, 'main'], ['two stores, held by the agent store', true, 'coder']]) {
+    test(`a refusal (${reason}, ${label}) names the file, whose store, what to do, and what holds the others back`, (t) => inStore(({ home, proj, dir: main }) => {
+      write(overflowIn(main), OLD_OVERFLOW);
+      if (two) {
+        write(path.join(coderDir(proj), 'MEMORY.md'), bigIndex().replaceAll('uniq-', 'role-'));
+        write(overflowIn(coderDir(proj)), OLD_OVERFLOW);
+      }
+      const dir = holder === 'main' ? main : coderDir(proj);
+      const store = holder === 'main' ? 'the main memory store' : 'the memory store of agent coder';
+      r.before?.({ dir });
+      const res = r.run({ dir, proj, home });
+      const said = runRetierReport(res);
+      t.diagnostic(said);
+      assert.strictEqual(res.ok, false, said);
+      for (const w of r.words(store)) assert.match(said, re(w));
+      assert.deepStrictEqual(res.flagged.map((f) => path.basename(f.path)).sort(), r.files);
+      if (two) assert.match(said, /The other stores are not at fault: they wait for /);
+      else assert.ok(!/other stores/i.test(said), said);
+      if (two) for (const f of r.files) assert.match(said.split('they wait for ')[1].split('\n')[0], re(`${f} of ${store}`));
+    }));
+  }
+}
+
+test('the note on a held index names whose store it stands in', () => inStore(({ home, proj, dir }) => {
+  prepend(path.join(dir, 'MEMORY.md'), '---\npinned: true\n---\n');
+  const res = runIn(proj, home);
+  assert.match(runRetierReport(res), /no entry is moved\. MEMORY\.md in the main memory store is pinned \(pinned: true\)\./);
+}));
+
+for (const [n, words] of [
+  [10, /Lines 3, 4, 5, 6, 7, 8, 9, 10, 11 and 12 of retier-overflow\.md in the main memory store hold a NUL byte \(10 in all\)\./],
+  [11, /11 lines of retier-overflow\.md in the main memory store hold a NUL byte: the first is line 3, the last line 13\./],
+]) {
+  test(`${n} unreadable lines are ${n > 10 ? 'counted, with the first and the last' : 'each named'}`, () => inStore(({ home, proj, dir }) => {
+    write(overflowIn(dir), OLD_OVERFLOW);
+    fs.appendFileSync(overflowIn(dir), Buffer.concat(Array(n).fill(nulBytes)));
+    assert.match(runRetierReport(runIn(proj, home)), words);
+  }));
+}
+
+for (const [name, bytes] of [
+  ['saved as UTF-16', (t) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(t, 'utf16le')])],
+  ['with no line that is UTF-8', (t) => Buffer.concat(t.split('\n').filter(Boolean).map((l) => Buffer.concat([Buffer.from([0xe9]), Buffer.from(`${l}\n`)])))],
+]) {
+  test(`an index ${name} is said to be so as a whole, with the way on that fits`, () => inStore(({ home, proj, dir }) => {
+    const index = path.join(dir, 'MEMORY.md');
+    fs.writeFileSync(index, bytes(fs.readFileSync(index, 'utf8')));
+    const said = runRetierReport(runIn(proj, home));
+    assert.match(said, /MEMORY\.md in the main memory store: This file is not UTF-8 as a whole\. Copy it first, then save it again as UTF-8 from the editor that shows it rightly\./);
+    assert.ok(!/type th|Lines? \d/.test(said), said);
+  }));
+}
+
+test('a file the put-back cannot restore is named itself, not only inside another file\'s reason', () => inStore(({ home, proj, dir }) => {
+  write(overflowIn(dir), OLD_OVERFLOW);
+  RT616.__testHooks.forceProbeMiss = true;
+  let res;
+  try { res = holdingIndex(dir, () => runIn(proj, home)); } finally { RT616.__testHooks.forceProbeMiss = false; }
+  assert.deepStrictEqual(res.leftFiles.map((f) => path.basename(f.path)).sort(), ['MEMORY.md', OVERFLOW_BASENAME]);
+}));
+
+test('a file that cannot be read at the count does not close it', () => inStore(({ home, proj, dir }) => {
+  write(overflowIn(dir), OLD_OVERFLOW);
+  const res = planting(() => fs.rmSync(overflowIn(dir)), () => runIn(proj, home));
+  assert.strictEqual(res.ok, false, runRetierReport(res));
+  assert.ok(res.short > 0);
+}));
+
+test('an index saved over by another program and unreadable at the put-back has lost its lines', () => inStore(({ home, proj, dir }) => {
+  write(overflowIn(dir), OLD_OVERFLOW);
+  const index = path.join(dir, 'MEMORY.md');
+  const orig = fs.readFileSync(index, 'utf8');
+  const real = fs.renameSync;
+  let saved = false;
+  fs.renameSync = (from, to) => { real(from, to); if (!saved && path.resolve(String(to)) === index) { saved = true; fs.appendFileSync(index, `${'x'.repeat(99)}\n`.repeat(43_000)); } };
+  try { assert.strictEqual(runIn(proj, home).ok, false); } finally { fs.renameSync = real; }
+  assert.ok(saved, 'the other save landed');
+  assert.deepStrictEqual(inNeither(dir, orig), []);
+}));
+
+test('a topic under a keep of the user\'s own store is not offered', () => inStore(({ home, proj, dir }) => {
+  const topic = path.join(dir, 'zeta-old.md');
+  assert.strictEqual(recordGlobalKeep(home, { target: 'zeta-old.md:k', reason: 'user-adjudicated', anchor: 'ZETA-ORIGINAL-BYTES', anchorFile: topic }).ok, true);
+  const res = runIn(proj, home);
+  assert.strictEqual(res.ok, true, runRetierReport(res));
+  assert.ok(fs.existsSync(topic), 'the topic stands');
+}));
+
+test('the move check refuses one copy of a twin line that reached neither file', () => {
+  const origIndex = '# index\n- the same words\n- the same words\n';
+  assert.strictEqual(RT616.moveVerify({ origIndex, indexNew: '# index\n', overflowText: '- the same words\n- the same words\n' }).ok, true);
+  assert.strictEqual(RT616.moveVerify({ origIndex, indexNew: '# index\n', overflowText: '- the same words\n' }).ok, false);
+});
+
+test('a lock taken before a count that does not close: the run takes nothing back', () => inStore(({ home, proj, dir }) => {
+  write(overflowIn(dir), OLD_OVERFLOW);
+  let left = null;
+  const res = planting(() => { edit(overflowIn(dir), (t) => t.replace(/^- \[\[uniq-.*\n/m, '')); left = bytesOf(dir); stealAt(globalLockPath(home)); }, () => runIn(proj, home));
+  assert.strictEqual(res.robbed, 'global', runRetierReport(res));
+  assert.deepStrictEqual(bytesOf(dir), left, 'nothing was written after the lock was lost');
+}));
+
+test('a whole plan whose every action is left out says so', () => inStore(({ home, proj, dir }) => {
+  const file = path.join(dir, 'topic.md');
+  fs.writeFileSync(file, nulBytes);
+  const r = applyPlan1572({ projectRoot: proj, roots: [dir], actions: [{ type: 'rewrite', path: file, content: '# topic\n' }], sessionId: 'w1572', origin: 'wizard-cut', approvedDrops: [], fullPass: false }, { home, now: 1_000_000, projectRoot: proj, whole: true });
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.leftOut, true, r.error);
+}));
+
+test('a run that moved no line says no word of a count', () => inStore(({ home, proj, dir }) => {
+  prepend(path.join(dir, 'MEMORY.md'), '---\npinned: true\n---\n');
+  const said = runRetierReport(runIn(proj, home));
+  assert.match(said, /0 index line\(s\) moved to retier-overflow\.md \+ 1 unreferenced/);
+  assert.ok(!/counted back/.test(said), said);
+}));

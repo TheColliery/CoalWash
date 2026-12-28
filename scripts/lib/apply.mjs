@@ -1451,6 +1451,37 @@ export function carriedLineKeepDetail(seeds, undos) {
   }
   return { keep, carriers, carried, origin, complete, unreadable };
 }
+
+// One file, however two spellings name it: the physical paths, case-folded where the volume folds case.
+// #36 demand 10: this compare also decides whether a pinned keep BINDS the action
+// about to delete or rewrite the file it names, and it used to fold case on
+// `process.platform === 'win32'` — the exact defect the #36 pair retires
+// (node/runtime.md §4: case-insensitivity is a property of the VOLUME).
+//
+// POLARITY, because the direction is what makes the `true` passed below
+// correct here: a MATCH makes the keep bind, which EXCLUDES the action — protective.
+// A MISS makes the keep silently fail to bind and the delete/rewrite proceeds.
+// So folding MORE refuses more (safe) and folding LESS is the bypass, which is
+// REFUSE-polarity — passed EXPLICITLY below (`foldOnMiss` is a required
+// argument of `volumeCaseFolds`, no default; CoalBoard ruling 2026-08-01
+// replaced the text-scanning reach guard that used to police this). The live
+// bug being closed: on macOS APFS (case-INSENSITIVE and not win32) a keep
+// recorded as `Memory.md` did not bind an action on `memory.md`, so a user's
+// pinned keep quietly protected nothing.
+//
+// PAIRWISE, not a unary fold, and deliberately so: Windows sets case
+// sensitivity PER DIRECTORY, so the two sides can legitimately disagree. A
+// unary `foldPath` applied to each side independently would fold one and not
+// the other and turn a genuine match into a miss — the bypass again, by a
+// different route. Folding when EITHER side's directory folds is the
+// over-folding (safe) resolution of that disagreement.
+export function samePath(a, b) {
+  const pa = physicalOrNull(a) || path.resolve(String(a));
+  const pb = physicalOrNull(b) || path.resolve(String(b));
+  if (pa === pb) return true;
+  return (volumeCaseFolds(pa, true) || volumeCaseFolds(pb, true)) && pa.toLowerCase() === pb.toLowerCase();
+}
+
 export function applyPlan(plan, opts = {}) {
   const now = opts.now || Date.now();
   const home = opts.home || os.homedir();
@@ -1553,7 +1584,7 @@ export function applyPlan(plan, opts = {}) {
       // the file hydrates + syncs up — fail-closed (flag + skip, file untouched),
       // the estate WARM path's sibling guard (never a content read).
       if (a.type === 'rewrite' && isPlaceholder(a.phys)) {
-        flagged.push({ path: a.phys, reason: 'cloud placeholder (dehydrated — 0 blocks, size>0): a plain read returns a stub, rewriting would clobber the real content on hydration — flagged, not rewritten (#57d)' });
+        flagged.push({ path: a.phys, kind: 'placeholder', reason: 'cloud placeholder (dehydrated — 0 blocks, size>0): a plain read returns a stub, rewriting would clobber the real content on hydration — flagged, not rewritten (#57d)' });
         continue;
       }
       // CWK-137: bounded + kind-gated, and the ONE read that admits a plan target (the re-reads below see a file this
@@ -1566,14 +1597,14 @@ export function applyPlan(plan, opts = {}) {
       if (stagedBytes > STAGED_BYTES_MAX) return { ok: false, error: `the plan's staged bytes exceed ${STAGED_BYTES_MAX} in total (fail-closed: split the plan, nothing was applied)` };
       if (a.type === 'rewrite') {
         const why = sniffUnrewritable(origBuf);
-        if (why) { flagged.push({ path: a.phys, reason: why }); continue; }
+        if (why) { flagged.push({ path: a.phys, kind: 'bytes', reason: why }); continue; }
       }
       // External-writer baseline: the caller's scan-time content when provided
       // (covers any wait before the mutation), else the bytes staged just now.
       actionable.push({ ...a, origBuf, baseBuf: typeof a.expectedOrig === 'string' ? Buffer.from(a.expectedOrig, 'utf8') : origBuf });
     }
     if (!actionable.length) {
-      return { ok: false, flagged, error: `every action was flagged as un-rewritable — nothing applied: ${flagged.map((f) => f.path).join(', ')}` };
+      return { ok: false, leftOut: true, flagged, error: `every action was flagged as un-rewritable — nothing applied: ${flagged.map((f) => f.path).join(', ')}` };
     }
 
     // ---- code-enforced outer gates ----
@@ -1600,6 +1631,7 @@ export function applyPlan(plan, opts = {}) {
       unprovable.add(a);
       flagged.push({
         path: a.phys,
+        kind: 'pin',
         reason: `${v.why}: CoalWash cannot prove this file is safe to touch — ${a.type} refused, file left untouched (fix the frontmatter and CoalWash will handle it normally)`,
       });
     }
@@ -1641,6 +1673,7 @@ export function applyPlan(plan, opts = {}) {
             pairedOut.add(a);
             flagged.push({
               path: a.phys,
+              kind: 'merge',
               reason: 'merge-pair exclusion: this rewrite absorbs a file the plan could not safely delete (frontmatter-unprovable) — both halves of the merge are excluded together so the source is never left duplicated',
             });
           }
@@ -1649,7 +1682,7 @@ export function applyPlan(plan, opts = {}) {
       }
     }
     if (!actionable.length) {
-      return { ok: false, flagged, error: `every action was refused (un-rewritable or frontmatter-unprovable) — nothing applied: ${flagged.map((f) => f.path).join(', ')}` };
+      return { ok: false, leftOut: true, flagged, error: `every action was refused (un-rewritable or frontmatter-unprovable) — nothing applied: ${flagged.map((f) => f.path).join(', ')}` };
     }
 
     // ---- KEEPS-GATE (beta.12 — closes the r3 "laundering channel": an
@@ -1671,34 +1704,6 @@ export function applyPlan(plan, opts = {}) {
     // loud `{ ok: false }`. A caller-supplied opts.txDir is the caller's own.
     const txDir = opts.txDir || ownSandboxDir(projectRoot, '.claude', 'coalwash');
     {
-      // #36 demand 10: this compare decides whether a pinned keep BINDS the action
-      // about to delete or rewrite the file it names, and it used to fold case on
-      // `process.platform === 'win32'` — the exact defect the #36 pair retires
-      // (node/runtime.md §4: case-insensitivity is a property of the VOLUME).
-      //
-      // POLARITY, because the direction is what makes the `true` passed below
-      // correct here: a MATCH makes the keep bind, which EXCLUDES the action — protective.
-      // A MISS makes the keep silently fail to bind and the delete/rewrite proceeds.
-      // So folding MORE refuses more (safe) and folding LESS is the bypass, which is
-      // REFUSE-polarity — passed EXPLICITLY below (`foldOnMiss` is a required
-      // argument of `volumeCaseFolds`, no default; CoalBoard ruling 2026-08-01
-      // replaced the text-scanning reach guard that used to police this). The live
-      // bug being closed: on macOS APFS (case-INSENSITIVE and not win32) a keep
-      // recorded as `Memory.md` did not bind an action on `memory.md`, so a user's
-      // pinned keep quietly protected nothing.
-      //
-      // PAIRWISE, not a unary fold, and deliberately so: Windows sets case
-      // sensitivity PER DIRECTORY, so the two sides can legitimately disagree. A
-      // unary `foldPath` applied to each side independently would fold one and not
-      // the other and turn a genuine match into a miss — the bypass again, by a
-      // different route. Folding when EITHER side's directory folds is the
-      // over-folding (safe) resolution of that disagreement.
-      const physOf = (p) => physicalOrNull(p) || path.resolve(String(p));
-      const samePathForKeep = (a, b) => {
-        const pa = physOf(a), pb = physOf(b);
-        if (pa === pb) return true;
-        return (volumeCaseFolds(pa, true) || volumeCaseFolds(pb, true)) && pa.toLowerCase() === pb.toLowerCase();
-      };
       // 4b (main's ruling): either store (project or global) that exists but cannot be read, or cannot be parsed, STOPS the wash
       // here, before the snapshot and the first write, with one named error: a protection that could not be read is never read as
       // "nothing to protect". Absent (ENOENT) stays "no keeps". Every cut reaches this line: every wash runs through
@@ -1748,7 +1753,7 @@ export function applyPlan(plan, opts = {}) {
           const kf = k.anchorFile;
           for (const a of actionable) {
             if (a.type === 'create' || excluded.has(a)) continue; // a create is never "the keep's file"
-            if (!samePathForKeep(a.phys, kf)) continue;
+            if (!samePath(a.phys, kf)) continue;
             // The own-file structural branch that stood here (triedOwnFile +
             // survivesOwnFile) was the anchor-check cluster's production call site.
             // r33 ASCENT, main's ruling: the cluster does not ascend, so the gate
@@ -1760,6 +1765,7 @@ export function applyPlan(plan, opts = {}) {
             const snip = k.anchor.length > 80 ? `${k.anchor.slice(0, 77)}...` : k.anchor;
             flagged.push({
               path: a.phys,
+              kind: 'keep',
               reason: `keep enforcement: adjudicated keep "${snip}" (${k.date || 'undated'}${k.reason ? ` — ${k.reason}` : ''}) is missing from the plan's post-edit content — ${a.type} excluded, file left untouched; fix the rewrite or re-adjudicate the keep`,
             });
           }
@@ -1768,8 +1774,11 @@ export function applyPlan(plan, opts = {}) {
         actionable = actionable.filter((a) => !excluded.has(a));
       }
       if (!actionable.length) {
-        return { ok: false, flagged, error: `every action was excluded (unrewritable or keep-protected) — nothing applied: ${flagged.map((f) => f.path).join(', ')}` };
+        return { ok: false, leftOut: true, flagged, error: `every action was excluded (unrewritable or keep-protected) — nothing applied: ${flagged.map((f) => f.path).join(', ')}` };
       }
+    }
+    if (opts.whole && actionable.length !== resolved.length) {
+      return { ok: false, leftOut: true, flagged, error: `this plan is one move and ${resolved.length - actionable.length} of its actions cannot be carried out, so nothing was applied` };
     }
 
     // ---- FIDELITY INTERLOCK (the flagship gate, code-enforced at the mutation
@@ -2072,7 +2081,9 @@ export function applyPlan(plan, opts = {}) {
             leftFiles.push({ path: m.original, reason: !copyNow ? `its snapshot copy is ${copyRes.missing}` : (now === null ? 'it cannot be read at the rollback' : why), snapshot: snapPath });
             failed++;
             // ORDER 1232, F-1228-4: a step whose write never landed did not write this target, so it carries nothing out (its post is its snapshot).
-            seeds.push({ key: m.original, snapText, postText: landedSteps.has(step.i) ? (postTextOf.get(m.original) ?? '') : (snapText ?? ''), snapPath });
+            // a whole plan: a write not yet read back may have landed and been saved over, so what the file lost is read from the file as it stands
+            const unread = () => (opts.whole ? (repoReadOutcome(m.original, null, MAX_DOC_BYTES).buf?.toString('utf8') ?? '') : (snapText ?? ''));
+            seeds.push({ key: m.original, snapText, postText: landedSteps.has(step.i) ? (postTextOf.get(m.original) ?? '') : unread(), snapPath });
             continue;
           }
           undos.push({ key: m.original, kind: step.type, snapPath, snapText, postText: postTextOf.get(m.original) ?? '' });
@@ -2118,7 +2129,8 @@ export function applyPlan(plan, opts = {}) {
           }
         };
         judgeKeep();
-        for (const u of undos) {
+        // a whole plan is put back from the last write to the first, so what a later write depends on still stands while it is not back
+        for (const u of opts.whole ? [...undos].reverse() : undos) {
           if (keep.has(u.key)) continue;
           fence(`restoring ${u.key} (the rollback after: ${cause})`, midway());
           tried++;
@@ -2410,8 +2422,8 @@ export function applyPlan(plan, opts = {}) {
       //   RECEIVED FROM THE PLAN (method.md's documented shape + approvedDrops) — 6:
       //     origin · sessionId · roots · actions · approvedDrops   READ by this code
       //     projectRoot                                            RECEIVED AND NEVER READ
-      //   RECEIVED FROM THE CALLER (opts) — 8, all read (29h F415-1 added platform: it narrows the trusted outer gate to the project root):
-      //     cwd · home · isPlaceholder · keepSnapshots · now · platform · projectRoot · txDir
+      //   RECEIVED FROM THE CALLER (opts) — 9, all read (29h F415-1 added platform: it narrows the trusted outer gate to the project root; whole only refuses more):
+      //     cwd · home · isPlaceholder · keepSnapshots · now · platform · projectRoot · txDir · whole
       //   AMBIENT — 3:  Date.now() · os.homedir() · process.cwd()
       //
       // THE ONE-FIELD CORRECTION IS LOAD-BEARING, not bookkeeping. INSPECT first
@@ -2419,8 +2431,8 @@ export function applyPlan(plan, opts = {}) {
       // this function ONLY inside comments. 29h F415-1 then added opts.platform: on
       // the AG route it narrows the trusted outer gate to the project root and moves
       // the anchor to the .git root (findAgProjectRoot). The derived-anchor home-swallow
-      // guard holds on the moved anchor (INSPECT 432 H1). The count is 14 CODE-READ
-      // named inputs (6 plan + 8 opts, all read; plan.fullPass only keeps a run from
+      // guard holds on the moved anchor (INSPECT 432 H1). The count is 15 CODE-READ
+      // named inputs (6 plan + 9 opts, all read; plan.fullPass only keeps a run from
       // being recorded as a Full pass) plus plan.projectRoot, named and never
       // read: the trust anchor above derives the root from `opts.projectRoot ||
       // projectRootFor(...)`, and plan.projectRoot never reaches it.
@@ -2443,7 +2455,7 @@ export function applyPlan(plan, opts = {}) {
       //   (3) THIS FUNCTION'S BODY ONLY. Grepping the file sweeps sibling
       //       functions' `opts` and produces a census as wrong as the one it checks.
       //
-      // THE VERDICT, unchanged, resting on all sixteen received channels: NONE is
+      // THE VERDICT, unchanged, resting on all seventeen received channels: NONE is
       // both outside the forger's control AND able to distinguish a genuine wizard
       // pass. Every plan field is payload the forger types. Every opts field comes
       // from the CALLER, and on the file-driven path (method.md:

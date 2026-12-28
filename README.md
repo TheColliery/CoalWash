@@ -64,6 +64,8 @@ One standing gauge sits at the chokepoint — memory loads every session, so a s
 
 A keep's own `anchor`/`anchorFile`-based structural re-check — verifying the anchor text still sits where it was recorded before honoring an old keep — is **lab-only**, declared 2026-08-04, and not wired into any shipped write path: nothing in the engine currently produces an anchor-bearing keep record, so every live keep is the plain form above. The file-level `pinned: true` gate (Apply, above) is a separate, wired, fully-exercised mechanism, unaffected.
 
+**About size, the tool speaks by itself** once a session, at the end of an answer, when a memory index is past the platform's own limit or what loads together is past the working capacity (`coalwashMode: "auto"`). Beside that it says, at a start, that an update check is due or that something about its settings needs you, and, after an edit, that a memory or governance file lost a link, a number or a quote. Everything else, sizes, repeats, blank runs and missing entries, it tells when you ask (`/coalwash`, `gauge`, `/coalwash:stats`).
+
 **The hook asks for one reason only: the store is over the capacity line** — the platform's true context capacity, or the CC index character/line caps (25,000 characters of the trimmed index, 200 lines). A machine limit, with no config knob. Nothing the free pass names moves it, and no pass runs by itself. **To have something cut:** type `/coalwash`, choose the Full pass, and agree to it. *Footprint means what this project owns:* governance inherited from a parent directory above it — an umbrella repo's own `CLAUDE.md` and the files it imports — is measured and reported as its own figure but never counted into the band, because a project can neither wash nor externalize a file that isn't its to touch. A stat-only `Stop`-turn recheck (last gauge's known paths, no directory walk or content read) catches a within-session spike before the next `SessionStart`; full re-measure only re-runs on real drift.
 
 | Band | Behavior |
@@ -136,7 +138,7 @@ On Claude Code the plugin ships the three `/coalwash…` commands; a file-copy i
 
 | Command | What it does |
 |---|---|
-| `/coalwash` | The wizard — the manual door, openable on any store: four choices (report only · fat + reorganize muscle · ULTRA · ULTRA + RE-TIER), a cost estimate, then start or cancel |
+| `/coalwash` | The wizard — the manual door, openable on any store: four choices (report only · fat + reorganize muscle · ULTRA · ULTRA + RE-TIER), a cost estimate, then start or cancel. RE-TIER moves index entries to an overflow file and topic files that nothing else in the same memory folder names to the archive, as one move: where one file of it cannot be written, none is changed and the run says why; if it has to stop halfway and cannot put a file back, it says so and names the snapshot that holds the old text. Entries are said to have moved only after they are counted back from the disk |
 | `/coalwash:stats` | This project's band, what the free pass names, lean floor, pending ask, sub-spawn bill and last run, plus the read-only class-A estate report. Measures, changes no memory file |
 | `/coalwash:update` | Checks for a newer CoalWash and offers the update command — never applies one itself |
 | `node "<plugin>/scripts/lib/cli.mjs" gauge` | The one-shot gauge behind `/coalwash:stats` — discover, measure, band verdict, what the free pass names. `--json` for the raw record |
