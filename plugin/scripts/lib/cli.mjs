@@ -354,14 +354,17 @@ function parseEvidenceFlags(text) {
 }
 function refusedOnAg(args, cmd) {
   const rootOpts = rootOptsFor(args);
-  if (rootOpts === null) { console.error(PLATFORM_USAGE); process.exitCode = 1; return true; }
+  if (rootOpts === null) { console.error(PLATFORM_USAGE); addedSentences(cmd); process.exitCode = 1; return true; }
   if (rootOpts.platform === 'antigravity') {
     console.error(`[CoalWash] ${cmd} acts on Claude Code's store and does not run on Antigravity (--platform antigravity refused)`);
+    addedSentences(cmd);
     process.exitCode = 1;
     return true;
   }
   return false;
 }
+// order 1592 (R7 C): every refusal of the three commands that change the user's own store carries the added sentences, on their own line.
+function addedSentences(cmd) { const s = changesSentence(cmd); if (s) console.error(s); }
 // 29h F415-1: the AG route's state lives in the AG namespace, so a CLI read of it goes through that namespace, and the namespace is reset after.
 function withStateNamespace(platform, fn) {
   if (platform !== 'antigravity') return fn();
@@ -428,9 +431,73 @@ function estateQueryWords(args) {
   }
   return words;
 }
+// order 1590 (page2.md, the seven lines): THE WORDS OF EACH COMMAND, one table, checked before any branch reads a store. A command that
+// changes a file refuses a word it does not know (naming the words it knows) and changes nothing; `--help` and `-h` print the usage,
+// exit 0, behind every command. `value` words take the next word, `flag` words take none, `bare` is how many bare words it takes,
+// `stands` is a pair where the first word is given in place of the second (`bare` = the bare word).
+// `value` maps a word to the form of the value it takes (the usage line's own), `name` is the bare word as the usage line writes it.
+const PLATFORM_FORM = '<antigravity|claude-code>';
+export const WORDS = Object.freeze({
+  recover: { value: { '--platform': PLATFORM_FORM }, flag: ['--json'], bare: 0, look: 'gauge' },
+  restore: { value: { '--from': '<file>' }, flag: ['--to-temp'], bare: 1, name: '<id>', stands: [['--from', 'bare']] },
+  'writeguard-restore': { value: { '--platform': PLATFORM_FORM, '--from': '<file>', '--out': '<file>' }, flag: [], bare: 1, name: '<snapName>', stands: [['--from', 'bare']] },
+  estate: { value: { '--platform': PLATFORM_FORM }, flag: ['--json'], bare: 0 },
+  'estate-run': { value: { '--platform': PLATFORM_FORM, '--session': '<id>' }, flag: [], bare: 0, look: 'estate-scan' },
+  'retier-run': { value: { '--platform': PLATFORM_FORM }, flag: [], bare: 0, look: 'retier-scan' },
+  'estate-restore': { value: { '--platform': PLATFORM_FORM, '--to': '<dir>', '--to-file': '<file>', '--generation': '<N>' }, flag: [], bare: 1, name: '<sessionId>', stands: [['--to-file', '--to']] },
+  'dig-gauge': { value: { '--session': '<id>', '--from': '<file>' }, flag: ['--json'], bare: Infinity, name: '<path...>', stands: [['--from', 'bare']] },
+});
+const READ_ONLY_WORDS = ['gauge', 'config-status', 'writeguard-list', 'anchor-diff', 'estate-scan', 'estate-search', 'estate-evidence', 'retier-scan'];
+// The added sentences of the three commands that change the user's own store ('' for every other command).
+const changesSentence = (cmd) => (WORDS[cmd]?.look ? `${cmd} changes files. It has no trial form and is run only after the user has chosen it. The look that changes nothing is ${WORDS[cmd].look}.` : '');
+const helpLines = (cmd) => [USAGE, ...(changesSentence(cmd) ? [changesSentence(cmd)] : [])];
+// Returns null when every word is known and in its place, else the refusal text (stderr, exit 1). Every refusal has one shape.
+export function wordRefusal(cmd, rest) {
+  const row = WORDS[cmd];
+  const values = Object.keys(row.value);
+  const known = [...(row.name ? [row.name] : []), ...values.map((w) => `${w} ${row.value[w]}`), ...row.flag].join(', ');
+  const no = (what) => [`[CoalWash] ${cmd}: ${what}; nothing was read or changed. It knows: ${known}.`, changesSentence(cmd)].filter(Boolean).join('\n');
+  const shown = (w) => `'${oneLine(w, 120)}'`;
+  const seen = new Set();
+  const bare = [];
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    const eq = row.value['--platform'] && a.startsWith('--platform=');
+    const word = eq ? '--platform' : a;
+    if (eq || values.includes(a) || row.flag.includes(a)) {
+      if (seen.has(word)) return no(`${shown(word)} is written twice`);
+      seen.add(word);
+      if (eq || row.flag.includes(a)) continue; // a blank --platform= is answered by the branch's own PLATFORM_USAGE
+      const v = rest[i + 1];
+      if (v === undefined || v.trim() === '' || v.startsWith('--')) {
+        if (a === '--platform') continue; // no value: PLATFORM_USAGE from the branch
+        return no(`${shown(a)} has a missing value`);
+      }
+      i++;
+      continue;
+    }
+    if (a.startsWith('-') && !(cmd === 'writeguard-restore' && SNAP_NAME_SHAPE.test(a))) return no(`${shown(a)} is not a word it knows`);
+    bare.push(a);
+  }
+  if (bare.length > row.bare) return no(`${shown(bare[row.bare])} is one word too many`);
+  for (const [x, y] of row.stands || []) {
+    if (!seen.has(x)) continue;
+    if (y === 'bare' ? bare.length > 0 : seen.has(y)) return no(`${shown(x)} and ${y === 'bare' ? shown(bare[0]) : shown(y)} are both given`);
+  }
+  return null;
+}
 function main() {
   const args = process.argv.slice(2);
   const cmd = args[0];
+  // R5: `--help` and `-h` with no command are the usage on stdout, exit 0.
+  if (cmd === '--help' || cmd === '-h') { console.log(USAGE); process.exitCode = 0; return; }
+  if (cmd !== undefined && (Object.hasOwn(WORDS, cmd) || READ_ONLY_WORDS.includes(cmd))) {
+    if (args.slice(1).some((a) => a === '--help' || a === '-h')) { for (const l of helpLines(cmd)) console.log(l); process.exitCode = 0; return; }
+  }
+  if (cmd !== undefined && Object.hasOwn(WORDS, cmd)) {
+    const refusal = wordRefusal(cmd, args.slice(1));
+    if (refusal !== null) { console.error(refusal); process.exitCode = 1; return; }
+  }
   if (cmd === 'gauge') {
     const gaugeRoot = rootOptsFor(args);
     if (!gaugeRoot) { console.error(PLATFORM_USAGE); process.exitCode = 1; return; }
@@ -446,7 +513,7 @@ function main() {
     }
   } else if (cmd === 'recover') {
     const root = rootOptsFor(args);
-    if (!root) { console.error(PLATFORM_USAGE); process.exitCode = 1; return; }
+    if (!root) { console.error(PLATFORM_USAGE); addedSentences('recover'); process.exitCode = 1; return; }
     try {
       const r = recover(root);
       console.log(args.includes('--json') ? escapeJsonText(JSON.stringify(r, null, 1)) : escapeRawControls(recoverLine(r)));

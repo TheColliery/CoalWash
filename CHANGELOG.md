@@ -2,6 +2,20 @@
 
 All notable changes to CoalWash are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/) (the version lives in `.claude-plugin/plugin.json`).
 
+## [2.0.2] - 2027-01-02
+
+A command that can change a file refuses a word it does not know, and `--help` prints the usage
+
+### Changed
+
+- A command that can change a file refuses a word it does not know, names the words it knows, and changes nothing. A word written twice, a missing value, or one word too many is refused too.
+- `--help` and `-h` print the usage and the command does not run. Behind `recover`, `estate-run` and `retier-run`, the help and each refusal also say that the command changes files, has no trial form, and name the look that changes nothing.
+- `cli.mjs --help` and `cli.mjs -h` with no command exit 0; the exit code was 1.
+- `estate-restore` no longer takes `--session`.
+- If `estate-run` ran when you did not mean it to: `estate-restore <sessionId>` brings one session back with the same bytes, one a command, into a new folder unless `--to` names one.
+- If `retier-run` ran when you did not mean it to: `estate-restore <retier-id>` brings an archived note back, one a command. The index's earlier text is in the snapshot folder the run named; copy it by hand.
+- If `recover` ran when you did not mean it to: the files hold the text they had before the cut-off run, and that run's own new text is in no file of the store.
+
 ## [2.0.1] - 2026-12-29
 
 A security fix; update now, on every system

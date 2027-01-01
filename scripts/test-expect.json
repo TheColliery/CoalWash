@@ -16,6 +16,7 @@
     "scripts/lib/keeps.test.mjs": 80,
     "scripts/lib/retention-policy.test.mjs": 22,
     "scripts/lib/cli.test.mjs": 70,
+    "scripts/lib/cli-words.test.mjs": 71,
     "scripts/lib/dig-gauge.test.mjs": 14,
     "scripts/lib/explode.test.mjs": 126,
     "scripts/lib/detonate.test.mjs": 54,
