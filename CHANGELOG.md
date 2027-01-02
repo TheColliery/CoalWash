@@ -4,17 +4,18 @@ All notable changes to CoalWash are documented here. Format: [Keep a Changelog](
 
 ## [2.0.2] - 2027-01-02
 
-A command that can change a file refuses a word it does not know, and `--help` prints the usage
+A command that can change a file refuses a word it does not know
 
 ### Changed
 
 - A command that can change a file refuses a word it does not know, names the words it knows, and changes nothing. A word written twice, a missing value, or one word too many is refused too.
+- A run that was asked to narrow itself never does more because the narrowing was not understood: `estate-run --session` takes the id of a session of this project only, and a value that begins with a dash is refused.
 - `--help` and `-h` print the usage and the command does not run. Behind `recover`, `estate-run` and `retier-run`, the help and each refusal also say that the command changes files, has no trial form, and name the look that changes nothing.
 - `cli.mjs --help` and `cli.mjs -h` with no command exit 0; the exit code was 1.
 - `estate-restore` no longer takes `--session`.
 - If `estate-run` ran when you did not mean it to: `estate-restore <sessionId>` brings one session back with the same bytes, one a command, into a new folder unless `--to` names one.
 - If `retier-run` ran when you did not mean it to: `estate-restore <retier-id>` brings an archived note back, one a command. The index's earlier text is in the snapshot folder the run named; copy it by hand.
-- If `recover` ran when you did not mean it to: the files hold the text they had before the cut-off run, and that run's own new text is in no file of the store.
+- If `recover` ran when you did not mean it to: each file holds the text it had before the cut-off run, and the run's own new text in those files is gone. A file that run had made is in the recovery bin: take its id from `.claude/coalwash/fat-bin/index.json`, and `restore --from <file> --to-temp` brings it back.
 
 ## [2.0.1] - 2026-12-29
 

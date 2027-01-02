@@ -136,14 +136,15 @@ test('row 4: restore --from -h is help, exit 0, nothing changed', () => {
   assert.equal(r.status, 0); assert.match(r.stdout, /^usage: cli\.mjs/); assert.deepEqual(r.changed, []);
 });
 // ROW 5: --dry-run on the others that change a file is refused, and no file or mark is made.
+const ID1 = '11111111-1111-4111-8111-111111111111', ID2 = '22222222-2222-4222-8222-222222222222', NO_ID = '99999999-9999-4999-8999-999999999999';
 const row5 = [
-  ['estate', '--dry-run'], ['dig-gauge', '--dry-run', '/made-up/path/one.md'], ['estate-restore', '11111111-1111-4111-8111-111111111111', '--dry-run'],
-  ['writeguard-restore', 'name.md--0123', '--dry-run', '--out', 'out.md'], ['restore', '11111111-1111-4111-8111-111111111111', '--dry-run', '--to-temp'],
+  ['estate', '--dry-run'], ['dig-gauge', '--dry-run', '/made-up/path/one.md'], ['estate-restore', ID1, '--dry-run'],
+  ['writeguard-restore', 'name.md--0123', '--dry-run', '--out', 'out.md'], ['restore', ID1, '--dry-run', '--to-temp'],
 ];
 for (const args of row5) {
   test(`row 5: ${args.join(' ')} is refused, exit 1, nothing made`, () => {
     const c = cell(); const r = call(c, args);
-    assert.equal(r.status, 1); assert.equal(r.stdout, ''); assert.match(r.stderr, /is not a word it knows|usage:/);
+    assert.equal(r.status, 1); assert.equal(r.stdout, ''); assert.ok(r.stderr.includes("'--dry-run' is not a word it knows"), r.stderr);
     assert.deepEqual(r.changed, []);
   });
 }
@@ -151,7 +152,7 @@ for (const args of row5) {
 const row6 = [
   [['estate-run', '--session'], 'missing value'], [['estate-run', '--session', '--platform'], 'missing value'],
   [['estate-run', '--session', ''], 'missing value'], [['estate-run', '--session', ' '], 'missing value'],
-  [['estate-run', '--session=abc'], '--session <id>'], [['estate-run', '--session', 'a', '--session', 'b'], 'written twice'],
+  [['estate-run', '--session=abc'], '--session <id>'], [['estate-run', '--session', '11111111-1111-4111-8111-111111111111', '--session', '22222222-2222-4222-8222-222222222222'], 'written twice'],
 ];
 for (const [args, want] of row6) {
   test(`row 6: ${JSON.stringify(args)} is refused, exit 1, nothing changed`, () => {
@@ -160,32 +161,32 @@ for (const [args, want] of row6) {
   });
 }
 // ROW 7: a bare word where none is taken.
-for (const args of [['retier-run', 'now'], ['recover', 'now'], ['estate-restore', '11111111-1111-4111-8111-111111111111', 'other']]) {
+for (const args of [['retier-run', 'now'], ['recover', 'now'], ['estate-restore', ID1, 'other'], ['writeguard-restore', 'a.md--0123', 'b.md--0123']]) {
   test(`row 7: ${args.join(' ')} is refused, exit 1, nothing changed`, () => {
     const c = cell(); const r = call(c, args);
-    assert.equal(r.status, 1); assert.deepEqual(r.changed, []);
+    assert.equal(r.status, 1); assert.deepEqual(r.changed, []); assert.ok(r.stderr.includes(`'${args.at(-1)}' is one word too many`), r.stderr);
   });
 }
 // ROW 8: a word of another command.
 for (const args of [['estate-run', '--json'], ['recover', '--session', 'x']]) {
   test(`row 8: ${args.join(' ')} is refused, exit 1, nothing changed`, () => {
     const c = cell(); const r = call(c, args);
-    assert.equal(r.status, 1); assert.deepEqual(r.changed, []);
+    assert.equal(r.status, 1); assert.deepEqual(r.changed, []); assert.ok(r.stderr.includes(`'${args[1]}' is not a word it knows`), r.stderr);
   });
 }
 // ROW 9: two sources for one thing.
 test('row 9: dig-gauge --from <list> <path> is refused, exit 1', () => {
   const c = cell(); const list = path.join(c.T, 'list.txt'); fs.writeFileSync(list, '/made/up/a.md\n');
-  const r = call(c, ['dig-gauge', '--from', list, '/made/up/b.md']); assert.equal(r.status, 1); assert.deepEqual(r.changed, []);
+  const r = call(c, ['dig-gauge', '--from', list, '/made/up/b.md']); assert.equal(r.status, 1); assert.deepEqual(r.changed, []); assert.ok(r.stderr.includes('are both given'), r.stderr);
 });
 test('row 9: writeguard-restore <name> --from <file> is refused, exit 1', () => {
   const c = cell(); const f = path.join(c.T, 'name.txt'); fs.writeFileSync(f, 'x.md--0123\n');
-  const r = call(c, ['writeguard-restore', 'x.md--0123', '--from', f]); assert.equal(r.status, 1); assert.deepEqual(r.changed, []);
+  const r = call(c, ['writeguard-restore', 'x.md--0123', '--from', f]); assert.equal(r.status, 1); assert.deepEqual(r.changed, []); assert.ok(r.stderr.includes('are both given'), r.stderr);
 });
 test('row 9: estate-restore <id> --to <d> --to-file <f> is refused, exit 1', () => {
   const c = cell(); const f = path.join(c.T, 'to.txt'); fs.writeFileSync(f, c.T + '\n');
-  const r = call(c, ['estate-restore', '11111111-1111-4111-8111-111111111111', '--to', c.T, '--to-file', f]);
-  assert.equal(r.status, 1); assert.deepEqual(r.changed, []);
+  const r = call(c, ['estate-restore', ID1, '--to', c.T, '--to-file', f]);
+  assert.equal(r.status, 1); assert.deepEqual(r.changed, []); assert.ok(r.stderr.includes('are both given'), r.stderr);
 });
 // ROW 10: a word with a line break and an escape character, and one of 10,000 characters: one printed line, cut.
 test('row 10: a hostile word prints one line, no raw control character, cut', () => {
@@ -263,6 +264,89 @@ test('R6a: estate-restore does not know --session', () => {
   assert.equal(r.status, 1); assert.ok(r.stderr.includes("'--session' is not a word it knows"), r.stderr); assert.deepEqual(r.changed, []);
 });
 
+// order 1597, THE TABLE (main): a run asked to narrow itself never does more because the narrowing was not understood. Every flag of the
+// three commands that narrows, limits or only shows: a value that names nothing, an empty one, the flag twice, the flag at the line's end.
+// A project setting that prints a notice when the settings are read stands in every cell, so a silent stderr beside the refusal shows that
+// the run stopped before them.
+const NOTICE = 'the project config';
+function tabled() {
+  const c = cell();
+  fs.writeFileSync(path.join(c.P, '.claude', '.coalwash.json'), JSON.stringify({ estate: { archiveDir: path.join(c.C, 'elsewhere'), compressAfterDays: 1 } }));
+  return c;
+}
+const no = (what) => `${what}; nothing was read or changed`;
+const USE = '--platform takes antigravity or claude-code';
+const TABLE = [];
+for (const cmd of CHANGE_WORDS) {
+  TABLE.push([[cmd, '--platform', 'foo'], "'foo'"], [[cmd, '--platform', ''], no("'' is one word too many")], [[cmd, '--platform='], USE],
+    [[cmd, '--platform', 'claude-code', '--platform', 'antigravity'], no("'--platform' is written twice")], [[cmd, '--platform'], USE],
+    [[cmd, '--help=1'], no("'--help=1' is not a word it knows")], [[cmd, '-H'], no("'-H' is not a word it knows")]);
+}
+TABLE.push([['recover', '--json=x'], no("'--json=x' is not a word it knows")], [['recover', '--json='], no("'--json=' is not a word it knows")],
+  [['recover', '--json', '--json'], no("'--json' is written twice")], [['recover', '--json', 'x'], no("'x' is one word too many")]);
+TABLE.push([['estate-run', '--session', NO_ID], no(`'${NO_ID}' names no session of this project`)], [['estate-run', '--session', 'dry-run'], no("'dry-run' is no session id")],
+  [['estate-run', '--session', 'estate-scan'], no("'estate-scan' is no session id")], [['estate-run', '--session', ID1 + '.jsonl'], no(`'${ID1}.jsonl' is no session id`)],
+  [['estate-run', '--session', 'AAAAAAAA-1111-4111-8111-111111111111'], 'is no session id'], [['estate-run', '--session', ''], "'--session' has a missing value"],
+  [['estate-run', '--session', ID1, '--session', ID2], no("'--session' is written twice")], [['estate-run', '--session'], no("'--session' has a missing value")]);
+for (const [args, want] of TABLE) {
+  test(`table: ${args.map((a) => JSON.stringify(a)).join(' ')} is refused, nothing read or changed`, () => {
+    const c = tabled(); const r = call(c, args);
+    assert.equal(r.status, 1); assert.equal(r.stdout, ''); assert.deepEqual(r.changed, []);
+    assert.ok(r.stderr.includes(want), r.stderr); assert.ok(r.stderr.includes(ADDED(args[0])), r.stderr);
+    assert.ok(!r.stderr.includes(NOTICE), r.stderr);
+  });
+}
+test('table (green): estate-run --session <a session of this project> keeps that one, which the same run otherwise archives', () => {
+  for (const [named, kept] of [[ID1, true], [ID2, false]]) {
+    const c = tabled(); const r = call(c, ['estate-run', '--session', named]);
+    assert.equal(r.status, 0, r.stderr); assert.ok(r.stderr.includes(NOTICE), 'the notice that marks the settings read');
+    assert.equal(fs.existsSync(path.join(c.H, '.claude', 'projects', c.slug, ID1 + '.jsonl')), kept, r.stdout);
+  }
+});
+// S1 (a): a value that begins with one dash is no value, for every value word.
+const S1 = [['estate-run', '--session', '-n'], ['estate-run', '--session', '-dry-run'], ['restore', '--from', '-x'], ['writeguard-restore', '--from', '-x'],
+  ['writeguard-restore', 'name.md--0123', '--out', '-n.restored'], ['estate-restore', ID1, '--to', '-n'], ['estate-restore', ID1, '--to-file', '-n'],
+  ['estate-restore', ID1, '--generation', '-1'], ['dig-gauge', '/made/up/a.md', '--session', '-json'], ['dig-gauge', '--from', '-x']];
+for (const args of S1) {
+  test(`S1: ${args.join(' ')} is refused, the value named, nothing changed`, () => {
+    const c = cell(); const r = call(c, args);
+    assert.equal(r.status, 1); assert.deepEqual(r.changed, []); assert.ok(r.stderr.includes(`'${args.at(-2)}' has a missing value ('${args.at(-1)}' begins with a dash)`), r.stderr);
+  });
+}
+// S2: the refused value is named.
+for (const args of [['estate', '--platform', 'foo'], ['recover', '--platform=foo'], ['writeguard-restore', 'name.md--0123', '--platform', 'foo'], ['estate-restore', ID1, '--platform', 'foo'], ['gauge', '--platform', 'foo']]) {
+  test(`S2: ${args.join(' ')} names foo, nothing changed`, () => {
+    const c = cell(); const r = call(c, args);
+    assert.equal(r.status, 1); assert.deepEqual(r.changed, []); assert.ok(r.stderr.includes("'foo'"), r.stderr);
+  });
+}
+test('S2: estate-restore <id> --generation abc names abc, from the table, before the settings are read', () => {
+  const c = tabled(); const r = call(c, ['estate-restore', ID1, '--generation', 'abc']);
+  assert.equal(r.status, 1); assert.deepEqual(r.changed, []); assert.ok(r.stderr.includes(no("--generation takes a whole number from 1 up, not 'abc'")), r.stderr);
+  assert.ok(!r.stderr.includes(NOTICE), r.stderr);
+});
+// S3: a dash look-alike at the start of a word is a dash. Written by code point.
+const LOOKALIKE = [0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xfe58, 0xfe63, 0xff0d].map((n) => String.fromCodePoint(n));
+test('S3: every look-alike is refused as a word and as a value, in the check itself', () => {
+  for (const d of LOOKALIKE) {
+    for (const cmd of THE_EIGHT) assert.match(String(wordRefusal(cmd, [d + 'session'])), /is not a word it knows/, cmd + ' ' + d.codePointAt(0).toString(16));
+    assert.match(String(wordRefusal('dig-gauge', ['a.md', '--session', d + 'n'])), /has a missing value/);
+  }
+  assert.equal(wordRefusal('dig-gauge', ['a-b.md', 'x' + LOOKALIKE[4] + 'y']), null);
+});
+test('S3: dig-gauge <path> <em dash>session abc is refused, nothing changed', () => {
+  const c = cell(); const r = call(c, ['dig-gauge', path.join(c.P, 'MEMORY.md'), LOOKALIKE[4] + 'session', 'abc']);
+  assert.equal(r.status, 1); assert.deepEqual(r.changed, []); assert.ok(r.stderr.includes('is not a word it knows'), r.stderr);
+});
+// S4: the word named is the first one that is wrong.
+for (const [args, want] of [[['estate-run', 'now', '--force'], "'now' is one word too many"], [['recover', 'foo', '--jsn', '--bar'], "'foo' is one word too many"],
+  [['restore', '--from', 'f', 'b', '--bogus'], "'--from' and 'b' are both given"]]) {
+  test(`S4: ${args.join(' ')} names the first wrong word`, () => {
+    const c = cell(); const r = call(c, args);
+    assert.equal(r.status, 1); assert.deepEqual(r.changed, []); assert.ok(r.stderr.includes(want), r.stderr);
+  });
+}
+
 // ROW 16 (R7 A): every word of the usage line is in WORDS and the other way round, but for --platform on the four that refuse Antigravity.
 const NO_PLATFORM_IN_USAGE = ['estate', 'estate-run', 'retier-run', 'estate-restore'];
 const ALL_CMDS = [...THE_EIGHT, ...READ_ONLY];
@@ -288,7 +372,7 @@ test('row 16: the usage line and the words table agree both ways', () => {
 function textCalls(text) {
   const found = [];
   for (const raw of text.split(/\r?\n/)) {
-    const line = raw.replace(/\$\{[^}]*\}/g, 'x').replace(/\[FILE\]/g, 'x').replace(/<[^<>]*>/g, 'x');
+    const line = raw.replace(/--session (?:<[^<>]*>|\$\{[^}]*\})/g, '--session 11111111-1111-4111-8111-111111111111').replace(/--generation (?:<N>|N(?![\w-])|\$\{[^}]*\})/g, '--generation 1').replace(/\$\{[^}]*\}/g, 'x').replace(/\[FILE\]/g, 'x').replace(/<[^<>]*>/g, 'x');
     // A call starts after `cli.mjs`, a backtick or a filled ${CLI}, or is a command followed directly by a filled word or a flag (the
     // printed hints that name no cli.mjs). `cmd:` is the start of the tool's own message, not a call.
     const names = ALL_CMDS.join('|');
@@ -297,8 +381,8 @@ function textCalls(text) {
       const without = (t) => { let p; do { p = t; t = t.replace(/\[[^\[\]]*\]/g, ''); } while (p !== t); return t; };
       for (const tail of [m[3].replace(/[\[\]]/g, ' '), without(m[3])]) {
         const words = [];
-        for (const t of tail.trim().split(/\s+/).map((w) => w.replace(/^"+|["\\.,:]+$/g, '')).filter(Boolean)) {
-          if (!/^(--[a-z][a-z-]*(=\S*)?|x\S*|antigravity|claude-code|N)$/.test(t)) break;
+        for (const t of tail.trim().split(/\s+/).map((w) => w.replace(/^"+|["\\\].,:]+$/g, '')).filter(Boolean)) {
+          if (!/^(--[a-z][a-z-]*(=\S*)?|x\S*|antigravity|claude-code|1|11111111-[0-9a-f-]{27})$/.test(t)) break;
           words.push(t);
         }
         found.push({ cmd: m[1] || m[2], words });
@@ -310,7 +394,7 @@ function textCalls(text) {
 const refusedOf = (calls) => calls.filter((k) => WORDS[k.cmd] && wordRefusal(k.cmd, k.words) !== null);
 function shippedTexts() {
   const dir = (d, re) => fs.readdirSync(path.join(REPO, d)).filter((f) => re.test(f)).map((f) => path.join(REPO, d, f));
-  return [path.join(REPO, 'README.md'), path.join(REPO, 'SECURITY.md'), path.join(REPO, 'skills', 'coalwash', 'SKILL.md'),
+  return [path.join(REPO, 'README.md'), path.join(REPO, 'SECURITY.md'), path.join(REPO, 'plugin-src', 'README.md'), path.join(REPO, 'skills', 'coalwash', 'SKILL.md'),
     ...dir('skills/coalwash/references', /\.md$/), ...dir('commands', /\.md$/), ...dir('hooks', /\.js$/), ...dir('platform-configs', /./),
     ...dir('scripts/lib', /(?<!\.test)\.mjs$/)];
 }
