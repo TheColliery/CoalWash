@@ -83,7 +83,7 @@ import { digGaugeOffer } from './ask.mjs';
 import { runLookup, renderFrame, billLine } from './estate-evidence.mjs';
 import { FAT_BIN_NAME, STORE_OLD_NAME, listBin, binItemOutcome, BIN_ID_SHAPE } from './tailings.mjs';
 import { listWriteguard, readWriteguardSnapshot, SNAP_NAME_SHAPE } from './writeguard.mjs';
-import { loadMergedConfig, loadMergedConfigReport, globalConfigPath, findProjectRoot, projectRootFor, projectConfigResolution, discoverIgnoredConfigs, PROJECT_BOUNDED_KEYS, rejectedNotice, ignoredNotice, shownRejectedValue, claudeBaseDir } from './config-load.mjs';
+import { loadMergedConfig, loadMergedConfigReport, globalConfigPath, findProjectRoot, projectRootFor, projectConfigResolution, discoverIgnoredConfigs, PROJECT_BOUNDED_KEYS, rejectedNotice, ignoredNotice, shownRejectedValue, claudeBaseDir, physicalDir } from './config-load.mjs';
 import { clampedRead } from './config-schema.mjs';
 import { anchorDiff, anchorDiffLine } from './anchor-diff.mjs';
 import { estateReport } from './estate.mjs';
@@ -465,12 +465,13 @@ function dashed(word) {
 // The id Claude Code gives a session, which is also its transcript's name: lower-case only, as the run compares it character for character.
 const SESSION_ID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const shownWord = (w) => `'${oneLine(w, 120)}'`;
-function refusalText(cmd, what) {
+function refusalText(cmd, what, then = '') {
   const row = WORDS[cmd];
   const known = [...(row.name ? [row.name] : []), ...Object.keys(row.value).map((w) => `${w} ${row.value[w]}`), ...row.flag].join(', ');
-  return [`[CoalWash] ${cmd}: ${what}; nothing was read or changed. It knows: ${known}.`, changesSentence(cmd)].filter(Boolean).join('\n');
+  return [`[CoalWash] ${cmd}: ${what}; nothing was read or changed.${then ? ` ${then}` : ''} It knows: ${known}.`, changesSentence(cmd)].filter(Boolean).join('\n');
 }
 // Returns null when every word is known and in its place, else the refusal text (stderr, exit 1), naming the first word that is wrong.
+// A --platform value is judged later, by the command itself, so a bad one is named only when the words around it pass.
 export function wordRefusal(cmd, rest) {
   const row = WORDS[cmd];
   const values = Object.keys(row.value);
@@ -510,12 +511,23 @@ export function wordRefusal(cmd, rest) {
   }
   return bothGiven();
 }
-// 2.0.2: does a transcript of this NAME stand in the folder an estate run of this project reads? The name is looked at and nothing is
-// opened or listed; a look that fails answers no, so the run does not start.
+// 2.0.2: the folders a session may have been started in and still be a session of this project: the start and each folder above it, up to
+// the project's root. A climb that never meets the root (two spellings of one disk) asks the root alone.
+export function foldersToAsk(start, root) {
+  const chain = [];
+  for (let d = start; ; d = path.dirname(d)) {
+    chain.push(d);
+    if (d === root) return chain;
+    if (d === path.dirname(d)) return [root];
+  }
+}
+// Does a transcript of this NAME stand under one of those folders' store names? The name is looked at and nothing is opened or listed; a
+// look that fails answers no, so the run does not start.
 function hasTranscript(id) {
   const home = os.homedir();
-  const file = path.join(claudeBaseDir(home), 'projects', ccProjectSlug(findProjectRoot(process.cwd(), home)), `${id}.jsonl`);
-  try { return fs.lstatSync(file).isFile(); } catch { return false; }
+  return foldersToAsk(physicalDir(process.cwd()), findProjectRoot(process.cwd(), home)).some((d) => {
+    try { return fs.lstatSync(path.join(claudeBaseDir(home), 'projects', ccProjectSlug(d), `${id}.jsonl`)).isFile(); } catch { return false; }
+  });
 }
 function main() {
   const args = process.argv.slice(2);
@@ -795,7 +807,13 @@ function main() {
     if (refusedOnAg(args, 'estate-run')) return;
     try {
       const named = argAfter(args, '--session');
-      if (named && !hasTranscript(named)) { console.error(refusalText('estate-run', `${shownWord(named)} names no session of this project`)); process.exitCode = 1; return; }
+      // The id the host gives this session is the caller's own wherever its transcript stands. The variable is compared, never printed.
+      if (named && named !== process.env.CLAUDE_CODE_SESSION_ID && !hasTranscript(named)) {
+        console.error(refusalText('estate-run', `no session named ${shownWord(named)} stands in the folders from here up to the project's root`,
+          'To keep the session you are in, run it without --session: a session written to in the last 14 days, unless set otherwise, is never moved. An older session of this project is NOT held that way: check its id first.'));
+        process.exitCode = 1;
+        return;
+      }
       const opts = estateOpts(args);
       for (const line of projectBoundHints(opts)) console.error(line);
       const res = runEstate(opts);

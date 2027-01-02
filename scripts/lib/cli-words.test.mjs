@@ -9,7 +9,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { WORDS, wordRefusal } from './cli.mjs';
+import * as cli from './cli.mjs';
 import { globalLockPath } from './apply.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -24,9 +24,9 @@ const THE_EIGHT = ['recover', 'restore', 'writeguard-restore', 'estate', 'estate
 const READ_ONLY = ['gauge', 'config-status', 'writeguard-list', 'anchor-diff', 'estate-scan', 'estate-search', 'estate-evidence', 'retier-scan'];
 
 let cellNo = 0;
-function cell() {
+function cell(inHome = false) {
   const C = path.join(ROOT, 'c' + cellNo++);
-  const H = path.join(C, 'h'), P = path.join(C, 'p'), T = path.join(C, 't');
+  const H = path.join(C, 'h'), P = inHome ? path.join(H, 'p') : path.join(C, 'p'), T = path.join(C, 't');
   const slug = P.replace(/[^A-Za-z0-9]/g, '-');
   const S = path.join(H, '.claude', 'projects', slug), M = path.join(S, 'memory');
   for (const d of [H, P, T, path.join(P, '.git'), path.join(P, '.claude'), M]) fs.mkdirSync(d, { recursive: true });
@@ -76,13 +76,13 @@ function walk(d, out = []) {
 function snap(c) {
   return new Map([...walk(c.H), ...walk(c.P)].map((p) => [p, crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex')]));
 }
-function run(c, args) {
-  return spawnSync(process.execPath, ['--max-old-space-size=2048', CLI, ...args], { cwd: c.P, env: c.env, encoding: 'utf8', timeout: 60000 });
+function run(c, args, cwd = c.P) {
+  return spawnSync(process.execPath, ['--max-old-space-size=2048', CLI, ...args], { cwd, env: c.env, encoding: 'utf8', timeout: 60000 });
 }
 // Runs the call and returns its result with the bytes it changed (anything at all, in the home or the project).
-function call(c, args) {
+function call(c, args, cwd) {
   const before = snap(c);
-  const r = run(c, args);
+  const r = run(c, args, cwd);
   const after = snap(c);
   const changed = [...new Set([...before.keys(), ...after.keys()])].filter((p) => before.get(p) !== after.get(p));
   return { ...r, changed };
@@ -236,6 +236,7 @@ test('row 14 (green): writeguard-restore --out before the name is not refused as
   assert.ok(!r.stderr.includes('is not a word it knows'), r.stderr);
 });
 // order 1592, points 3 and 4, the verdict's C and D: every refusal of the three carries the added sentences; a word written twice; the forms.
+const { WORDS, wordRefusal } = cli;
 const ADDED = (cmd) => `${cmd} changes files. It has no trial form and is run only after the user has chosen it.`;
 for (const args of [['recover', '--platform'], ['recover', '--platform', 'bogus'], ['estate-run', '--platform'], ['estate-run', '--platform', 'antigravity'], ['retier-run', '--platform', 'bogus'], ['retier-run', '--platform', 'antigravity'], ['recover', '--platform=']]) {
   test(`C: ${args.join(' ')} is refused with the older first line and the added sentences, nothing changed`, () => {
@@ -269,8 +270,8 @@ test('R6a: estate-restore does not know --session', () => {
 // A project setting that prints a notice when the settings are read stands in every cell, so a silent stderr beside the refusal shows that
 // the run stopped before them.
 const NOTICE = 'the project config';
-function tabled() {
-  const c = cell();
+function tabled(inHome) {
+  const c = cell(inHome);
   fs.writeFileSync(path.join(c.P, '.claude', '.coalwash.json'), JSON.stringify({ estate: { archiveDir: path.join(c.C, 'elsewhere'), compressAfterDays: 1 } }));
   return c;
 }
@@ -284,7 +285,7 @@ for (const cmd of CHANGE_WORDS) {
 }
 TABLE.push([['recover', '--json=x'], no("'--json=x' is not a word it knows")], [['recover', '--json='], no("'--json=' is not a word it knows")],
   [['recover', '--json', '--json'], no("'--json' is written twice")], [['recover', '--json', 'x'], no("'x' is one word too many")]);
-TABLE.push([['estate-run', '--session', NO_ID], no(`'${NO_ID}' names no session of this project`)], [['estate-run', '--session', 'dry-run'], no("'dry-run' is no session id")],
+TABLE.push([['estate-run', '--session', NO_ID], no(`no session named '${NO_ID}' stands in the folders from here up to the project's root`)], [['estate-run', '--session', 'dry-run'], no("'dry-run' is no session id")],
   [['estate-run', '--session', 'estate-scan'], no("'estate-scan' is no session id")], [['estate-run', '--session', ID1 + '.jsonl'], no(`'${ID1}.jsonl' is no session id`)],
   [['estate-run', '--session', 'AAAAAAAA-1111-4111-8111-111111111111'], 'is no session id'], [['estate-run', '--session', ''], "'--session' has a missing value"],
   [['estate-run', '--session', ID1, '--session', ID2], no("'--session' is written twice")], [['estate-run', '--session'], no("'--session' has a missing value")]);
@@ -346,6 +347,78 @@ for (const [args, want] of [[['estate-run', 'now', '--force'], "'now' is one wor
     assert.equal(r.status, 1); assert.deepEqual(r.changed, []); assert.ok(r.stderr.includes(want), r.stderr);
   });
 }
+
+// order 1601: WHICH SESSION --session may name. A transcript of that name under the folder one stands in or a folder above it, up to the project's
+// root; or the id the host gives this session. `plant` puts a transcript under the store name of any folder.
+const OWN = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', YOUNG = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+function plant(c, folder, id, age = 0) {
+  const S = path.join(c.H, '.claude', 'projects', folder.replace(/[^A-Za-z0-9]/g, '-'));
+  fs.mkdirSync(S, { recursive: true });
+  const f = path.join(S, id + '.jsonl');
+  fs.writeFileSync(f, JSON.stringify({ type: 'user', sessionId: id, message: { role: 'user', content: 'x' } }) + '\n');
+  const at = (Date.now() - age * DAY) / 1000; fs.utimesSync(f, at, at);
+  return f;
+}
+function sub(c, name = 'sub') { const d = path.join(c.P, name); fs.mkdirSync(d, { recursive: true }); return d; }
+const oldOne = (c, id = ID1) => path.join(c.H, '.claude', 'projects', c.slug, id + '.jsonl');
+const REFUSED = (id) => `[CoalWash] estate-run: no session named '${id}' stands in the folders from here up to the project's root; nothing was read or changed.`;
+// [name, set up (returns the cwd), the variable, the id typed, what is wanted: 'runs' (the 60-day session goes), 'keeps' (it stays), 'refused']
+const WHO = [
+  ['R1 the own id from a subfolder, the host gives it', (c) => { const d = sub(c); plant(c, d, OWN); return d; }, OWN, OWN, 'runs'],
+  ['R2 the own id with no transcript anywhere', (c) => c.P, OWN, OWN, 'runs'],
+  ['R3 the own id from the subfolder it was started in, no variable', (c) => { const d = sub(c); plant(c, d, OWN); return d; }, null, OWN, 'runs'],
+  ['R3b the own id from a folder below it, no variable', (c) => { plant(c, sub(c), OWN); return sub(c, path.join('sub', 'deep')); }, null, OWN, 'runs'],
+  ['W the main folder\'s session typed in a worktree, the host gives it', (c) => { const d = sub(c, 'wt'); fs.writeFileSync(path.join(d, '.git'), 'gitdir: ../.git/worktrees/wt\n'); return d; }, ID1, ID1, 'keeps'],
+  ['W2 the main folder\'s session typed in a worktree, no variable', (c) => { const d = sub(c, 'wt'); fs.writeFileSync(path.join(d, '.git'), 'gitdir: ../.git/worktrees/wt\n'); return d; }, null, ID1, 'refused'],
+  ['N1 an id of nothing from a subfolder', (c) => sub(c), null, NO_ID, 'refused'],
+  ['N2 an id from above the root', (c) => { const d = sub(c, 'a'); fs.writeFileSync(path.join(d, 'CLAUDE.md'), '# nested\n'); return d; }, null, ID1, 'refused'],
+  ['N5 an old session of the project named from a subfolder', (c) => sub(c), null, ID1, 'keeps'],
+  ['R4 another project\'s id, the variable set', (c) => { plant(c, path.join(c.C, 'other'), YOUNG); return c.P; }, OWN, YOUNG, 'refused'],
+  ['R4b another project\'s id, no variable', (c) => { plant(c, path.join(c.C, 'other'), YOUNG); return c.P; }, null, YOUNG, 'refused'],
+  ['N6 a subfolder\'s session typed from the root, the variable set', (c) => { plant(c, sub(c), YOUNG); return c.P; }, OWN, YOUNG, 'refused'],
+  ['N6b a subfolder\'s session typed from the root, no variable', (c) => { plant(c, sub(c), YOUNG); return c.P; }, null, YOUNG, 'refused'],
+  ['R5 an old session of the project, the variable another', (c) => c.P, OWN, ID1, 'keeps'],
+  ['N7 a folder of that name is no transcript', (c) => { fs.mkdirSync(path.join(c.H, '.claude', 'projects', c.slug, NO_ID + '.jsonl')); return c.P; }, null, NO_ID, 'refused'],
+];
+for (const [name, setUp, own, typed, want] of WHO) {
+  test(`who: ${name}`, () => {
+    const c = tabled(true); const cwd = setUp(c); // in home: the walk up from a subfolder finds the project's root only there on Windows
+    if (own !== null) c.env.CLAUDE_CODE_SESSION_ID = own;
+    const r = call(c, ['estate-run', '--session', typed], cwd);
+    if (want === 'refused') { assert.equal(r.status, 1, r.stdout); assert.deepEqual(r.changed, []); assert.ok(r.stderr.startsWith(REFUSED(typed)), r.stderr); return; }
+    assert.equal(r.status, 0, r.stderr);
+    // a worktree is its own project: the run there has no session of its own to move
+    if (!name.startsWith('W ')) assert.equal(fs.existsSync(oldOne(c)), want === 'keeps', r.stdout);
+    else assert.deepEqual(r.changed.filter((f) => f.endsWith('.jsonl')), []);
+  });
+}
+test('who: an old id beside a young session leaves both', () => {
+  const c = tabled(); const young = plant(c, c.P, YOUNG);
+  const r = call(c, ['estate-run', '--session', ID1]);
+  assert.equal(r.status, 0, r.stderr); assert.ok(fs.existsSync(young)); assert.ok(fs.existsSync(oldOne(c)));
+});
+test('who: R6 a variable that is no id does not make it one', () => {
+  const c = tabled(); c.env.CLAUDE_CODE_SESSION_ID = 'dry-run';
+  const r = call(c, ['estate-run', '--session', 'dry-run']);
+  assert.equal(r.status, 1); assert.deepEqual(r.changed, []); assert.ok(r.stderr.includes("'dry-run' is no session id"), r.stderr);
+});
+test('who: ../<id> is no session id', () => {
+  const c = tabled(); const r = call(c, ['estate-run', '--session', '../' + ID1]);
+  assert.equal(r.status, 1); assert.deepEqual(r.changed, []); assert.ok(r.stderr.includes('is no session id'), r.stderr);
+});
+test('who: R7 the refusal says the way out with its bound, and names no folder and no setting', () => {
+  const c = tabled(); const r = call(c, ['estate-run', '--session', NO_ID]);
+  assert.ok(r.stderr.startsWith(REFUSED(NO_ID) + ' To keep the session you are in, run it without --session: a session written to in the last 14 days, unless set otherwise, is never moved. An older session of this project is NOT held that way: check its id first. It knows: '), r.stderr);
+  assert.ok(r.stderr.includes(ADDED('estate-run')), r.stderr);
+  assert.ok(!r.stderr.includes(c.C) && !r.stderr.includes(c.slug) && !r.stderr.includes(NOTICE), r.stderr);
+});
+test('who: the climb ends at the root, and where it never meets the root it asks the root alone', () => {
+  const root = path.join(ROOT, 'r'), deep = path.join(root, 'a', 'b');
+  assert.deepEqual(cli.foldersToAsk(deep, root), [deep, path.join(root, 'a'), root]);
+  assert.deepEqual(cli.foldersToAsk(root, root), [root]);
+  const other = '\\\\server\\share\\r';
+  assert.deepEqual(cli.foldersToAsk(deep, other), [other]);
+});
 
 // ROW 16 (R7 A): every word of the usage line is in WORDS and the other way round, but for --platform on the four that refuse Antigravity.
 const NO_PLATFORM_IN_USAGE = ['estate', 'estate-run', 'retier-run', 'estate-restore'];
