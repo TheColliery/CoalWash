@@ -2,6 +2,22 @@
 
 All notable changes to CoalWash are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/) (the version lives in `.claude-plugin/plugin.json`).
 
+## [2.0.2] - 2027-01-02
+
+A command that can change a file refuses a word it does not know
+
+### Changed
+
+- A command that can change a file refuses a word it does not know, names the words it knows, and changes nothing. A word written twice, a missing value, or one word too many is refused too.
+- `estate-run --session` names the session to leave alone: the running one, where the host gives the session its id, or one kept under the name of the folder you stand in or of a folder above it, up to the project's folder. Any other value is refused before anything moves. The id of a session started anywhere else is refused, a subfolder's typed from the project's folder among them: by its name it cannot be told from another project's. A value that begins with a dash is refused by every command that can change a file, but for the full name of a snapshot behind `writeguard-restore`.
+- A setting of `estate` that is not understood is still passed over; that is next.
+- `--help` and `-h` print the usage and the command does not run. Behind `recover`, `estate-run` and `retier-run`, the help and the refusal of a word also say that the command changes files, has no trial form, and name the look that changes nothing.
+- `cli.mjs --help` and `cli.mjs -h` with no command exit 0; the exit code was 1.
+- `estate-restore` no longer takes `--session`.
+- If `estate-run` ran when you did not mean it to: `estate-restore <sessionId>` brings one session back with the same bytes, one a command, into a new folder unless `--to` names one.
+- If `retier-run` ran when you did not mean it to: `estate-search <word from the note's name>` lists the archived note with its id, which begins with `retier-`, and `estate-restore <that id>` writes it into a new folder, one note a command; copy it back to where it was, under its old name. With `estate.indexEnabled` off, the search does not list it: the id is the start of its file name under `~/.claude/coal/coalwash/estate-archive` (or `estate.archiveDir`), up to the first dot. The index's earlier text is in the snapshot folder the run named; copy it by hand too.
+- If `recover` ran when you did not mean it to: read what it printed first. Where it says `refusing to replay`, it changed no file. Where it put files back, each holds the text it had before the cut-off run, and the run's own new text in those files is gone. A file that run had made is in the recovery bin, or still in its place if the answer says so: take its id from `.claude/coalwash/fat-bin/index.json`, put the id alone on one line of a text file, and `restore --from <that text file> --to-temp` brings it back.
+
 ## [2.0.1] - 2026-12-29
 
 A security fix; update now, on every system

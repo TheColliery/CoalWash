@@ -31,7 +31,9 @@ test('neutralScan: measures files/bytes/tokens but returns NO band/BMI/verdict f
     const s = neutralScan({ projectRoot: proj, home });
     assert.strictEqual(s.platform, 'claude-code');
     assert.ok(s.measure.alwaysLoaded.tokensEst > 0, 'real measurement happened');
-    assert.strictEqual(JSON.stringify(s).toLowerCase().includes('bmi'), false, 'no bmi anywhere in the neutral-entry shape');
+    const fields = []; // names only: a value can hold a folder's random name
+    JSON.stringify(s, (k, v) => { fields.push(k); return v; });
+    assert.strictEqual(fields.some((k) => /bmi/i.test(k)), false, 'no bmi field anywhere in the neutral-entry shape');
     assert.strictEqual(Object.keys(s).includes('verdict'), false);
     assert.strictEqual(Object.keys(s).includes('band'), false);
   } finally { clean(home, proj); }

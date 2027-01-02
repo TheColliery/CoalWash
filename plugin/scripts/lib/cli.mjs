@@ -83,7 +83,7 @@ import { digGaugeOffer } from './ask.mjs';
 import { runLookup, renderFrame, billLine } from './estate-evidence.mjs';
 import { FAT_BIN_NAME, STORE_OLD_NAME, listBin, binItemOutcome, BIN_ID_SHAPE } from './tailings.mjs';
 import { listWriteguard, readWriteguardSnapshot, SNAP_NAME_SHAPE } from './writeguard.mjs';
-import { loadMergedConfig, loadMergedConfigReport, globalConfigPath, findProjectRoot, projectRootFor, projectConfigResolution, discoverIgnoredConfigs, PROJECT_BOUNDED_KEYS, rejectedNotice, ignoredNotice, shownRejectedValue } from './config-load.mjs';
+import { loadMergedConfig, loadMergedConfigReport, globalConfigPath, findProjectRoot, projectRootFor, projectConfigResolution, discoverIgnoredConfigs, PROJECT_BOUNDED_KEYS, rejectedNotice, ignoredNotice, shownRejectedValue, claudeBaseDir, physicalDir } from './config-load.mjs';
 import { clampedRead } from './config-schema.mjs';
 import { anchorDiff, anchorDiffLine } from './anchor-diff.mjs';
 import { estateReport } from './estate.mjs';
@@ -352,16 +352,24 @@ function parseEvidenceFlags(text) {
     return { file: f.file, range: f.range, text: f.text };
   });
 }
+// 2.0.2: the refused value is named, where one was given.
+function platformUsage(args) {
+  const value = platformValue(args);
+  return value ? `${PLATFORM_USAGE}; ${shownWord(value)} is neither` : PLATFORM_USAGE;
+}
 function refusedOnAg(args, cmd) {
   const rootOpts = rootOptsFor(args);
-  if (rootOpts === null) { console.error(PLATFORM_USAGE); process.exitCode = 1; return true; }
+  if (rootOpts === null) { console.error(platformUsage(args)); addedSentences(cmd); process.exitCode = 1; return true; }
   if (rootOpts.platform === 'antigravity') {
     console.error(`[CoalWash] ${cmd} acts on Claude Code's store and does not run on Antigravity (--platform antigravity refused)`);
+    addedSentences(cmd);
     process.exitCode = 1;
     return true;
   }
   return false;
 }
+// order 1592 (R7 C): every refusal of the three commands that change the user's own store carries the added sentences, on their own line.
+function addedSentences(cmd) { const s = changesSentence(cmd); if (s) console.error(s); }
 // 29h F415-1: the AG route's state lives in the AG namespace, so a CLI read of it goes through that namespace, and the namespace is reset after.
 function withStateNamespace(platform, fn) {
   if (platform !== 'antigravity') return fn();
@@ -428,12 +436,114 @@ function estateQueryWords(args) {
   }
   return words;
 }
+// order 1590 (page2.md, the seven lines): THE WORDS OF EACH COMMAND, one table, checked before any branch reads a store. A command that
+// changes a file refuses a word it does not know (naming the words it knows) and changes nothing; `--help` and `-h` print the usage,
+// exit 0, behind every command. `value` words take the next word, `flag` words take none, `bare` is how many bare words it takes,
+// `stands` is a pair where the first word is given in place of the second (`bare` = the bare word).
+// `value` maps a word to the form of the value it takes (the usage line's own), `name` is the bare word as the usage line writes it.
+const PLATFORM_FORM = '<antigravity|claude-code>';
+export const WORDS = Object.freeze({
+  recover: { value: { '--platform': PLATFORM_FORM }, flag: ['--json'], bare: 0, look: 'gauge' },
+  restore: { value: { '--from': '<file>' }, flag: ['--to-temp'], bare: 1, name: '<id>', stands: [['--from', 'bare']] },
+  'writeguard-restore': { value: { '--platform': PLATFORM_FORM, '--from': '<file>', '--out': '<file>' }, flag: [], bare: 1, name: '<snapName>', stands: [['--from', 'bare']] },
+  estate: { value: { '--platform': PLATFORM_FORM }, flag: ['--json'], bare: 0 },
+  'estate-run': { value: { '--platform': PLATFORM_FORM, '--session': '<id>' }, flag: [], bare: 0, look: 'estate-scan' },
+  'retier-run': { value: { '--platform': PLATFORM_FORM }, flag: [], bare: 0, look: 'retier-scan' },
+  'estate-restore': { value: { '--platform': PLATFORM_FORM, '--to': '<dir>', '--to-file': '<file>', '--generation': '<N>' }, flag: [], bare: 1, name: '<sessionId>', stands: [['--to-file', '--to']] },
+  'dig-gauge': { value: { '--session': '<id>', '--from': '<file>' }, flag: ['--json'], bare: Infinity, name: '<path...>', stands: [['--from', 'bare']] },
+});
+const READ_ONLY_WORDS = ['gauge', 'config-status', 'writeguard-list', 'anchor-diff', 'estate-scan', 'estate-search', 'estate-evidence', 'retier-scan'];
+// The added sentences of the three commands that change the user's own store ('' for every other command).
+const changesSentence = (cmd) => (WORDS[cmd]?.look ? `${cmd} changes files. It has no trial form and is run only after the user has chosen it. The look that changes nothing is ${WORDS[cmd].look}.` : '');
+const helpLines = (cmd) => [USAGE, ...(changesSentence(cmd) ? [changesSentence(cmd)] : [])];
+// 2.0.2: a word that opens with a hyphen, or with a character that looks like one (an editor or a chat puts those in), is an option, never a
+// name, a path or a value. The look-alikes are written as code points.
+function dashed(word) {
+  const c = word.charCodeAt(0);
+  return c === 0x2d || (c >= 0x2010 && c <= 0x2015) || c === 0x2212 || c === 0xfe58 || c === 0xfe63 || c === 0xff0d;
+}
+// The id Claude Code gives a session, which is also its transcript's name: lower-case only, as the run compares it character for character.
+const SESSION_ID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const shownWord = (w) => `'${oneLine(w, 120)}'`;
+function refusalText(cmd, what, then = '') {
+  const row = WORDS[cmd];
+  const known = [...(row.name ? [row.name] : []), ...Object.keys(row.value).map((w) => `${w} ${row.value[w]}`), ...row.flag].join(', ');
+  return [`[CoalWash] ${cmd}: ${what}; nothing was read or changed.${then ? ` ${then}` : ''} It knows: ${known}.`, changesSentence(cmd)].filter(Boolean).join('\n');
+}
+// Returns null when every word is known and in its place, else the refusal text (stderr, exit 1), naming the first word that is wrong.
+// A --platform value is judged later, by the command itself, so a bad one is named only when the words around it pass.
+export function wordRefusal(cmd, rest) {
+  const row = WORDS[cmd];
+  const values = Object.keys(row.value);
+  const no = (what) => refusalText(cmd, what);
+  const seen = new Set();
+  const bare = [];
+  const bothGiven = () => {
+    for (const [x, y] of row.stands || []) {
+      if (seen.has(x) && (y === 'bare' ? bare.length > 0 : seen.has(y))) return no(`${shownWord(x)} and ${shownWord(y === 'bare' ? bare[0] : y)} are both given`);
+    }
+    return null;
+  };
+  for (let i = 0; i < rest.length; i++) {
+    const early = bothGiven();
+    if (early) return early;
+    const a = rest[i];
+    const eq = row.value['--platform'] && a.startsWith('--platform=');
+    const word = eq ? '--platform' : a;
+    if (eq || values.includes(a) || row.flag.includes(a)) {
+      if (seen.has(word)) return no(`${shownWord(word)} is written twice`);
+      seen.add(word);
+      if (eq || row.flag.includes(a)) continue; // a blank --platform= is answered by the branch's own PLATFORM_USAGE
+      const v = rest[i + 1];
+      if (v === undefined || v.trim() === '' || dashed(v)) {
+        if (a === '--platform') continue; // no value: PLATFORM_USAGE from the branch
+        return no(`${shownWord(a)} has a missing value${v !== undefined && dashed(v) ? ` (${shownWord(v)} begins with a dash)` : ''}`);
+      }
+      if (cmd === 'estate-run' && a === '--session' && !SESSION_ID_SHAPE.test(v)) return no(`${shownWord(v)} is no session id`);
+      // The usage line stands under this one, as this refusal has always shown it.
+      if (a === '--generation' && !/^[1-9][0-9]{0,5}$/.test(v)) return `${no(`--generation takes a whole number from 1 up, not ${shownWord(v)}`)}\n${USAGE}`;
+      i++;
+      continue;
+    }
+    if (dashed(a) && !(cmd === 'writeguard-restore' && SNAP_NAME_SHAPE.test(a))) return no(`${shownWord(a)} is not a word it knows`);
+    bare.push(a);
+    if (bare.length > row.bare) return no(`${shownWord(a)} is one word too many`);
+  }
+  return bothGiven();
+}
+// 2.0.2: the folders a session may have been started in and still be a session of this project: the start and each folder above it, up to
+// the project's root. A climb that never meets the root (two spellings of one disk) asks the root alone.
+export function foldersToAsk(start, root) {
+  const chain = [];
+  for (let d = start; ; d = path.dirname(d)) {
+    chain.push(d);
+    if (d === root) return chain;
+    if (d === path.dirname(d)) return [root];
+  }
+}
+// Does a transcript of this NAME stand under one of those folders' store names? The name is looked at and nothing is opened or listed; a
+// look that fails answers no, so the run does not start.
+function hasTranscript(id) {
+  const home = os.homedir();
+  return foldersToAsk(physicalDir(process.cwd()), findProjectRoot(process.cwd(), home)).some((d) => {
+    try { return fs.lstatSync(path.join(claudeBaseDir(home), 'projects', ccProjectSlug(d), `${id}.jsonl`)).isFile(); } catch { return false; }
+  });
+}
 function main() {
   const args = process.argv.slice(2);
   const cmd = args[0];
+  // R5: `--help` and `-h` with no command are the usage on stdout, exit 0.
+  if (cmd === '--help' || cmd === '-h') { console.log(USAGE); process.exitCode = 0; return; }
+  if (cmd !== undefined && (Object.hasOwn(WORDS, cmd) || READ_ONLY_WORDS.includes(cmd))) {
+    if (args.slice(1).some((a) => a === '--help' || a === '-h')) { for (const l of helpLines(cmd)) console.log(l); process.exitCode = 0; return; }
+  }
+  if (cmd !== undefined && Object.hasOwn(WORDS, cmd)) {
+    const refusal = wordRefusal(cmd, args.slice(1));
+    if (refusal !== null) { console.error(refusal); process.exitCode = 1; return; }
+  }
   if (cmd === 'gauge') {
     const gaugeRoot = rootOptsFor(args);
-    if (!gaugeRoot) { console.error(PLATFORM_USAGE); process.exitCode = 1; return; }
+    if (!gaugeRoot) { console.error(platformUsage(args)); process.exitCode = 1; return; }
     try {
       const g = gauge(gaugeRoot);
       // T-36C-N4 (order 1089): the gauge prints paths from disk (projectRoot, the recovery's lock and journal notes, the measured entries), so
@@ -446,7 +556,7 @@ function main() {
     }
   } else if (cmd === 'recover') {
     const root = rootOptsFor(args);
-    if (!root) { console.error(PLATFORM_USAGE); process.exitCode = 1; return; }
+    if (!root) { console.error(platformUsage(args)); addedSentences('recover'); process.exitCode = 1; return; }
     try {
       const r = recover(root);
       console.log(args.includes('--json') ? escapeJsonText(JSON.stringify(r, null, 1)) : escapeRawControls(recoverLine(r)));
@@ -458,7 +568,7 @@ function main() {
   } else if (cmd === 'config-status') {
     // 29j (ruling 5): --platform antigravity reads the config from the repository root the AG route measures; without it, the CC walk.
     const statusRoot = rootOptsFor(args);
-    if (statusRoot === null) { console.error(PLATFORM_USAGE); process.exitCode = 1; return; }
+    if (statusRoot === null) { console.error(platformUsage(args)); process.exitCode = 1; return; }
     try {
       const home = os.homedir();
       const cwd = process.cwd();
@@ -541,7 +651,7 @@ function main() {
     }
   } else if (cmd === 'writeguard-list') {
     const rootOpts = rootOptsFor(args);
-    if (!rootOpts) { console.error(PLATFORM_USAGE); process.exitCode = 1; return; }
+    if (!rootOpts) { console.error(platformUsage(args)); process.exitCode = 1; return; }
     try {
       const rows = listWriteguard(projectRootFor(process.cwd(), os.homedir(), rootOpts), { home: os.homedir() });
       if (!rows.length) { console.log('[CoalWash] no write-guard snapshots this session.'); return; }
@@ -565,7 +675,7 @@ function main() {
       try { name = lineFromFile(argAfter(args, '--from'), SNAP_NAME_SHAPE); } catch (e) { console.error(`writeguard-restore: ${escapeRawControls(String(e.message))}`); process.exitCode = 1; return; }
     }
     const rootOpts = rootOptsFor(args);
-    if (!rootOpts) { console.error(PLATFORM_USAGE); process.exitCode = 1; return; }
+    if (!rootOpts) { console.error(platformUsage(args)); process.exitCode = 1; return; }
     // --out <file>: the file this command CREATES, after the bytes verify. A missing value, or another flag in its place, is a usage error.
     const outGiven = args.includes('--out');
     const outPath = outGiven ? argAfter(args, '--out') : null;
@@ -696,6 +806,14 @@ function main() {
   } else if (cmd === 'estate-run') {
     if (refusedOnAg(args, 'estate-run')) return;
     try {
+      const named = argAfter(args, '--session');
+      // The id the host gives this session is the caller's own wherever its transcript stands. The variable is compared, never printed.
+      if (named && named !== process.env.CLAUDE_CODE_SESSION_ID && !hasTranscript(named)) {
+        console.error(refusalText('estate-run', `no session named ${shownWord(named)} stands in the folders from here up to the project's root`,
+          'To keep the session you are in, run it without --session: a session written to in the last 14 days, unless set otherwise, is never moved. An older session of this project is NOT held that way: check its id first.'));
+        process.exitCode = 1;
+        return;
+      }
       const opts = estateOpts(args);
       for (const line of projectBoundHints(opts)) console.error(line);
       const res = runEstate(opts);
@@ -790,12 +908,7 @@ function main() {
       let toValue = argAfter(args, '--to');
       if (args.includes('--to-file')) toValue = lineFromFile(argAfter(args, '--to-file'), null); // 653: the folder comes from a file the agent wrote
       // 29gt fire 750: --generation N restores an earlier copy a re-archive kept; without it, the newest copy.
-      let generation = null;
-      if (args.includes('--generation')) {
-        const g = argAfter(args, '--generation');
-        if (!g || !/^[1-9][0-9]{0,5}$/.test(g)) { console.error(`estate-restore: --generation takes a whole number from 1 up\n${USAGE}`); process.exitCode = 1; return; }
-        generation = Number(g);
-      }
+      const generation = args.includes('--generation') ? Number(argAfter(args, '--generation')) : null; // wordRefusal has taken digits only
       const r = restoreSession(sessionId, { archiveDir: resolveArchiveDir(estate, home), to: toValue, generation, tombstones });
       if (!r.ok) {
         console.error(`estate-restore: ${escapeRawControls(String(r.error))}`);
