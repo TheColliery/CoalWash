@@ -35,6 +35,7 @@ const TESTS = [
   'scripts/lib/keeps.test.mjs',
   'scripts/lib/retention-policy.test.mjs',
   'scripts/lib/cli.test.mjs',
+  'scripts/lib/cli-words.test.mjs', // order 1590: the words of cli.mjs (red first, then the one check); made-up homes only
   'scripts/lib/dig-gauge.test.mjs',
   'scripts/lib/explode.test.mjs',
   'scripts/lib/detonate.test.mjs',

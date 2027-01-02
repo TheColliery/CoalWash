@@ -332,12 +332,14 @@ test('writeguard-restore --out: a snapshot failing integrity verification create
   } finally { clean(home, proj); }
 });
 
+// order 1592 (R7 B): changed in its own step. The one check now answers a missing value before the branch, with the word's name and
+// the words the command knows, not with the usage line; this test was of the old answer.
 test('writeguard-restore --out with no value is a usage error that names the flag', () => {
   const { home, proj } = sandbox();
   try {
     const r = run(proj, home, ['writeguard-restore', 'no-such-snap', '--out']);
     assert.strictEqual(r.status, 1, r.stderr);
-    assert.match(r.stderr, /usage: .*writeguard-restore .*--out/, r.stderr);
+    assert.match(r.stderr, /'--out' has a missing value; nothing was read or changed\./, r.stderr);
   } finally { clean(home, proj); }
 });
 
@@ -1058,11 +1060,14 @@ test('F432-2 --platform=antigravity behaves like --platform antigravity; --platf
 
 // 29i fire 440, item (h) (INSPECT 432 F432-1, ruling 2): RE-TIER and ULTRA act on Claude Code's store. Given --platform antigravity they are
 // refused by name, never silently run or silently ignoring the flag.
+// order 1592 (R7 B): changed in its own step. A bare word where a command takes none is now refused by the one check before the
+// platform answer, so the `x` is given only to the two that take a word (estate-search, estate-restore).
 test('(h) RE-TIER and ULTRA commands refuse --platform antigravity by name', () => {
   const { home, proj } = sandbox();
   try {
     for (const cmd of ['retier-scan', 'retier-run', 'estate', 'estate-scan', 'estate-run', 'estate-search', 'estate-restore']) {
-      const r = run(proj, home, [cmd, '--platform', 'antigravity', 'x']);
+      const word = cmd === 'estate-search' || cmd === 'estate-restore' ? ['x'] : [];
+      const r = run(proj, home, [cmd, '--platform', 'antigravity', ...word]);
       assert.notStrictEqual(r.status, 0, `${cmd} --platform antigravity exits non-zero`);
       assert.ok(/does not run on Antigravity/.test(r.stderr), `${cmd} refuses by name: ${r.stderr.slice(0, 140)}`);
     }
